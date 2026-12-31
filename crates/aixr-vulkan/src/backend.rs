@@ -495,6 +495,117 @@ impl VulkanBackend {
         Ok(out)
     }
 
+    /// Upload canonical rank-one/two compact F16/BF16 input bits. Reject
+    /// nonfinite encodings and BF16 subnormal values before device upload.
+    pub fn upload_compact_tensor(
+        &self,
+        tensor: &aixr_precision::CompactTensor,
+    ) -> Result<crate::GpuCompactTensor> {
+        use crate::compact::{packed_words, validate_compact};
+        validate_compact(tensor)?;
+        let bytes = memory::f32_buffer_bytes(
+            tensor.numel().div_ceil(2),
+            self.info().max_storage_buffer_range,
+        )?;
+        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        if !tensor.is_empty() {
+            let words = packed_words(tensor.bits())?;
+            let mut staging =
+                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            staging.write_u32(&words)?;
+            self.copy_upload(&staging, &allocation, bytes)?;
+            add_counter(&self.stats.tensor_upload_bytes, bytes);
+        }
+        Ok(crate::GpuCompactTensor {
+            allocation,
+            shape: tensor.shape().to_vec(),
+            elements: tensor.numel(),
+            format: tensor.format(),
+        })
+    }
+
+    /// Compact/mixed rank-2 matmul: A[M,K] × B[K,N] -> F32 [M,N].
+    /// At least one operand is compact. Compact shape metadata must match;
+    /// dense operand shape is determined by explicit dimensions and length.
+    pub fn compact_matmul_buffers(
+        &self,
+        lhs: crate::GpuCompactOperand<'_>,
+        rhs: crate::GpuCompactOperand<'_>,
+        rows: usize,
+        inner: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.compact_product(lhs, rhs, rows, inner, cols, false)
+    }
+
+    /// Mixed/compact A[M,K] × vector[K] -> F32 [M]. Compact vector
+    /// metadata must be rank one (not silently reshaped).
+    pub fn compact_matvec_buffers(
+        &self,
+        lhs: crate::GpuCompactOperand<'_>,
+        rhs: crate::GpuCompactOperand<'_>,
+        rows: usize,
+        inner: usize,
+    ) -> Result<GpuBuffer> {
+        self.compact_product(lhs, rhs, rows, inner, 1, true)
+    }
+
+    fn compact_product(
+        &self,
+        lhs: crate::GpuCompactOperand<'_>,
+        rhs: crate::GpuCompactOperand<'_>,
+        rows: usize,
+        inner: usize,
+        cols: usize,
+        vector: bool,
+    ) -> Result<GpuBuffer> {
+        use crate::GpuCompactOperand;
+        self.check_health()?;
+        for operand in [lhs, rhs] {
+            if !Arc::ptr_eq(&operand.allocation().ctx, &self.ctx) {
+                return Err(Error::ForeignBuffer);
+            }
+        }
+        if lhs.tag() == 0 && rhs.tag() == 0 {
+            return Err(Error::Unsupported(
+                "compact execution requires at least one compact operand".into(),
+            ));
+        }
+        let m = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        let k = u32::try_from(inner).map_err(|_| Error::Overflow)?;
+        let n = u32::try_from(cols).map_err(|_| Error::Overflow)?;
+        lhs.check_shape(&[rows, inner], checked_count(m, k)?)?;
+        if vector {
+            rhs.check_shape(&[inner], checked_count(k, n)?)?;
+        } else {
+            rhs.check_shape(&[inner, cols], checked_count(k, n)?)?;
+        }
+        let count = checked_count(m, n)?;
+        memory::f32_buffer_bytes(count, self.info().max_storage_buffer_range)?;
+        let groups = [groups_for(n, 8), groups_for(m, 8), 1];
+        if count != 0 {
+            Kernel::CompactMatmul.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        // Compact handles already prove finiteness. Dense resident inputs
+        // are checked using GPU flag scans, even when output is empty.
+        for operand in [lhs, rhs] {
+            if let GpuCompactOperand::F32(input) = operand {
+                self.require_finite(input, "compact dense operand")?;
+            }
+        }
+        let output = self.empty_or_output(count)?;
+        self.dispatch_allocations(
+            Kernel::CompactMatmul,
+            &[lhs.allocation(), rhs.allocation()],
+            &output,
+            &[m, k, n, lhs.tag(), rhs.tag(), 0, 0, 0],
+            groups,
+        )?;
+        self.require_finite(&output, "compact accumulation")?;
+        Ok(output)
+    }
+
     /// Upload canonical packed [N,K] weights once into compact device storage.
     /// This accepts only already validated aixr-quant::PackedWeights.
     pub fn upload_quantized_weights(
@@ -529,7 +640,7 @@ impl VulkanBackend {
 
     /// Strict finite check of a resident F32 tensor. Only a 4-byte flag
     /// is read back; no tensor data is copied to host for validation.
-    fn require_finite_quantized(&self, input: &GpuBuffer, operation: &'static str) -> Result<()> {
+    fn require_finite(&self, input: &GpuBuffer, operation: &'static str) -> Result<()> {
         self.check(input)?;
         if input.is_empty() {
             return Ok(());
@@ -591,7 +702,7 @@ impl VulkanBackend {
             check_dispatch(groups, self.info().max_compute_work_group_count)?;
         }
         // Even if N=0, the CPU strict contract rejects nonfinite inputs.
-        self.require_finite_quantized(input, "quantized activation")?;
+        self.require_finite(input, "quantized activation")?;
         let result = self.empty_or_output(out_count)?;
         self.dispatch_allocations(
             Kernel::QuantizedMatmul,
@@ -613,7 +724,7 @@ impl VulkanBackend {
             ],
             groups,
         )?;
-        self.require_finite_quantized(&result, "quantized accumulation")?;
+        self.require_finite(&result, "quantized accumulation")?;
         Ok(result)
     }
 

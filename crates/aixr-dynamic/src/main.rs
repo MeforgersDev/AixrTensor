@@ -1,0 +1,47 @@
+use aixr_graph::{
+    io::{load_inputs, read_bounded},
+    oracle::{compare_outputs, reference_outputs},
+    Limits,
+};
+use std::path::Path;
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(true) => std::process::ExitCode::SUCCESS,
+        Ok(false) => std::process::ExitCode::from(3),
+        Err(e) => {
+            eprintln!("aixr-dynamic: {e}");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+fn run() -> Result<bool, Box<dyn std::error::Error>> {
+    let a: Vec<_> = std::env::args_os().skip(1).collect();
+    if a.len() != 3 {
+        return Err("usage: aixr-dynamic specialize|run|verify GRAPH INPUTS".into());
+    }
+    let l = Limits::default();
+    let g = aixr_dynamic::parse(&read_bounded(Path::new(&a[1]), l.graph_file_bytes)?, &l)?;
+    let inputs = load_inputs(Path::new(&a[2]), &l)?;
+    let s = aixr_dynamic::specialize(&g, &inputs, &l)?;
+    match a[0].to_str() {
+        Some("specialize") => {
+            println!("{}", serde_json::to_string_pretty(&s)?);
+            Ok(true)
+        }
+        Some("run") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&aixr_graph::execute(&s.graph, &inputs, &l)?)?
+            );
+            Ok(true)
+        }
+        Some("verify") => {
+            let r = aixr_graph::execute(&s.graph, &inputs, &l)?;
+            let check =
+                compare_outputs(&r.outputs, &reference_outputs(&s.graph, &inputs, &l)?, None)?;
+            println!("{}", serde_json::to_string_pretty(&check)?);
+            Ok(check.passed)
+        }
+        _ => Err("unsupported command".into()),
+    }
+}

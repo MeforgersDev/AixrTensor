@@ -37,6 +37,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-decoder"
+version = "0.1.0"
+
+[[package]]
+name = "aixr-dynamic"
+version = "0.1.0"
+dependencies = [
+ "aixr-graph",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aixr-formula"
 version = "0.1.0"
 dependencies = [
@@ -70,6 +83,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-integer"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
+
+[[package]]
 name = "aixr-iterative"
 version = "0.1.0"
 dependencies = [
@@ -87,6 +107,14 @@ dependencies = [
 [[package]]
 name = "aixr-memory"
 version = "0.1.0"
+
+[[package]]
+name = "aixr-model-loader"
+version = "0.1.0"
+dependencies = [
+ "aixr-decoder",
+ "aixr-gguf",
+]
 
 [[package]]
 name = "aixr-nn"
@@ -192,6 +220,7 @@ name = "aixr-vulkan"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-precision",
  "aixr-quant",
  "ash",
 ]

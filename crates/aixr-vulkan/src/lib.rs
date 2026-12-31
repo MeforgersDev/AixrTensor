@@ -7,6 +7,7 @@
 //! streaming attention and compact Q4/Q8 linear products are also available.
 
 mod backend;
+mod compact;
 mod context;
 mod error;
 mod instance;
@@ -18,6 +19,7 @@ pub use backend::{
     AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp, ExecutionStats,
     RowReduction, UnaryOp, VulkanBackend,
 };
+pub use compact::{GpuCompactOperand, GpuCompactTensor};
 pub use error::{Error, Result};
 pub use instance::{
     enumerate_devices, AdapterKind, AdapterPolicy, AdapterSelector, DeviceInfo, MemoryHeap,

@@ -1,0 +1,57 @@
+#version 450
+// A[M,K] B[K,N] -> C[M,N], packed IEEE F16/BF16 or dense F32
+// for each operand. Decode only the two shared tiles; no storage16,
+// arithmetic16 or BF16 extension is required.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer A { uint words[]; } a;
+layout(set=0,binding=1,std430) readonly buffer B { uint words[]; } b;
+layout(set=0,binding=2,std430) writeonly buffer C { float values[]; } c;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } p;
+shared float tile_a[8][8];
+shared float tile_b[8][8];
+
+float decode_word(uint word, uint index, uint tag) {
+    if (tag == 0u) return uintBitsToFloat(word);
+    uint bits = (word >> (16u * (index & 1u))) & 0xffffu;
+    if (tag == 2u) return uintBitsToFloat(bits << 16u);
+    // Binary16 finite conversion. Normalize a subnormal via its highest
+    // set fraction bit; all nonzero finite F16 are normal in binary32.
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exp = (bits >> 10u) & 31u;
+    uint frac = bits & 1023u;
+    if (exp == 0u) {
+        if (frac == 0u) return uintBitsToFloat(sign);
+        uint highest = uint(findMSB(frac));
+        return uintBitsToFloat(sign | ((highest + 103u) << 23u)
+                               | ((frac << (23u - highest)) & 0x7fffffu));
+    }
+    return uintBitsToFloat(sign | ((exp + 112u) << 23u) | (frac << 13u));
+}
+float load_a(uint idx, uint tag) {
+    return decode_word(a.words[tag == 0u ? idx : idx / 2u],idx,tag);
+}
+float load_b(uint idx, uint tag) {
+    return decode_word(b.words[tag == 0u ? idx : idx / 2u],idx,tag);
+}
+void main() {
+    uint m=p.values[0], k=p.values[1], n=p.values[2];
+    uint a_tag=p.values[3], b_tag=p.values[4];
+    uint row=gl_GlobalInvocationID.y, col=gl_GlobalInvocationID.x;
+    uint lx=gl_LocalInvocationID.x, ly=gl_LocalInvocationID.y;
+    precise float acc=0.0;
+    uint tiles=k/8u + uint(k%8u != 0u);
+    for (uint t=0u; t<tiles; ++t) {
+        uint ka=t*8u+lx, kb=t*8u+ly;
+        tile_a[ly][lx]= row<m && ka<k ? load_a(row*k+ka,a_tag) : 0.0;
+        tile_b[ly][lx]= col<n && kb<k ? load_b(kb*n+col,b_tag) : 0.0;
+        barrier();
+        for(uint j=0u;j<8u;++j) {
+            if(t*8u+j<k) {
+                precise float prod=tile_a[ly][j]*tile_b[j][lx];
+                acc+=prod;
+            }
+        }
+        barrier();
+    }
+    if(row<m && col<n) c.values[row*n+col]=acc;
+}

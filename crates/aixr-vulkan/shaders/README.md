@@ -1,6 +1,6 @@
 # Reproducible native Vulkan kernels
 
-The eleven SPIR-V modules in spv/ are generated directly from the GLSL
+The twelve SPIR-V modules in spv/ are generated directly from the GLSL
 compute sources in this directory. The runtime embeds these modules; Cargo
 does not require Python, GLSL tooling, an external tensor engine, or a driver
 just to compile the crate.
@@ -94,3 +94,14 @@ reduces one scalar flag used for strict input/output validation. It uses
 four bindings (the second input is an unused alias), four parameter words
 [count,0,0,0], and 256 bytes of shared scratch. See QUANTIZED_OPERATIONS.md
 for transfer accounting and limitations.
+
+## Compact floating products (Wave 6)
+
+compact_matmul.comp reads contiguous F16/BF16 words using pairs of u16
+encodings packed in u32 SSBO elements. A dense F32 operand is also allowed.
+IEEE conversion occurs per element in two shared 8×8 F32 tiles, and
+precise F32 multiplies/additions follow contraction index order. It uses
+four SSBOs [lhs, rhs, output, parameters], eight parameter words
+[M,K,N,lhs_tag,rhs_tag,0,0,0], tags 0/1/2 F32/F16/BF16. The finite-scan
+kernel from Wave 4 validates dense input and final output with scalar
+flags. See COMPACT_OPERATIONS.md for domain and transfer contract.

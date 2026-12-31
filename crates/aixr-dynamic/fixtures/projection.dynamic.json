@@ -1,0 +1,16 @@
+{
+  "version":1,
+  "inputs":[
+    {"id":"X","shape":[{"symbol":"B"},{"symbol":"K"}],"dtype":"f32"},
+    {"id":"W","shape":[{"symbol":"K"},{"symbol":"N"}],"dtype":"f32"},
+    {"id":"bias","shape":[{"symbol":"N"}],"dtype":"f32"}
+  ],
+  "constraints":[{"kind":"broadcast","left":{"fixed":1},"right":{"symbol":"N"},"result":{"symbol":"N"}}],
+  "nodes":[
+    {"id":"P","op":"matmul","inputs":["X","W"],"expect_shape":[{"symbol":"B"},{"symbol":"N"}]},
+    {"id":"Y","op":"add","inputs":["P","bias"]},
+    {"id":"R","op":"relu","inputs":["Y"]},
+    {"id":"flat","op":"reshape","inputs":["R"],"reshape":["infer"]}
+  ],
+  "outputs":["R","flat"]
+}

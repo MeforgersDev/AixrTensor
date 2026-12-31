@@ -87,3 +87,16 @@ C ABI and the independent golden vectors. Linux ABI symbol enumeration
 matched 41 header functions. This does not establish ORT provider/session
 or full ggml graph/API compatibility. Windows native C linker/harness is
 not qualified; the Rust workspace has a separate Windows CI lane.
+
+## Model decode, dynamic shapes, integer and compact precision
+
+| Area | Pinned source and native comparison | Evidence / limitation |
+|---|---|---|
+| Decoder and KV cache | [llama.cpp Llama architecture](https://github.com/ggml-org/llama.cpp/blob/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1/src/models/llama.cpp), [decoder](../crates/aixr-decoder/README.md), MIT. RoPE, QKV, norms, attention, FFN and KV cache. | Native 92 seeded F64/F32 model fixtures, exact incremental/full prefill agreement, independent scalar oracle. Full upstream runtime identical-model execution NOT_RUN. |
+| GGUF model execution | [llama.cpp model loader](https://github.com/ggml-org/llama.cpp/blob/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1/src/llama-model.cpp), [Aixr model loader](../crates/aixr-model-loader/README.md). | Actual tiny Aixr-dialect GGUF file read and tokens run in CLI, exact logits vs directly constructed model and independent closed form. Dense F32 conversion disclosed. Not arbitrary Llama checkpoints. |
+| Dynamic shape inference | [Candle shape source](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/shape.rs), [aixr-dynamic](../crates/aixr-dynamic/README.md), MIT OR Apache-2.0. | Actual Candle matmul, bias, ReLU and flatten in four shapes, 50 output elements exact. Native 150 shape cases incl zero extents; specialization to checked static native graph, not full general dynamic operator support. |
+| Native integer/bool arithmetic | [Candle CPU kernels](https://github.com/huggingface/candle/tree/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/cpu_backend), [aixr-integer](../crates/aixr-integer/README.md). | 243 exact values in 9 executed Candle operations, 9,000 native checked/wrapping/saturating host cases and 90 random strided shape cases. Reference comparison excludes different overflow policies. |
+| Packed FP16/BF16 Vulkan | [ggml Vulkan shader source](https://github.com/ggml-org/llama.cpp/tree/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1/ggml/src/ggml-vulkan/vulkan-shaders), [compact operators](../crates/aixr-vulkan/COMPACT_OPERATIONS.md). | Actual compact GPU command execution on software adapter, independent F64 and native F32 math. Input storage 1,044 vs 2,080 dense F32 bytes in the fixture. Upstream Vulkan runtime and physical accelerator timing NOT_RUN. |
+
+Read the per-crate comparison reports for full names, fixture details,
+reference execution instructions, and explicit unsupported semantics.

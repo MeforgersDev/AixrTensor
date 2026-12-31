@@ -57,6 +57,13 @@ Python, NumPy, PyTorch or another tensor execution framework.
 - Native typed formula compiler with ordered CSE, bounded domains, pointwise
   execution and first-order JVP/VJP; independent numerical conformance.
 - Native C ABI with 41 exports, checked handle namespaces and independent C caller tests.
+- Native single-sequence decoder with RoPE, grouped-query attention, RMSNorm,
+  SwiGLU and causal KV cache; checked synthetic GGUF model loader for the
+  explicitly supported Aixr dialect.
+- Native integer and boolean tensors with explicit arithmetic overflow policies.
+- Bounded symbolic/dynamic graph specialization and actual native execution.
+- Compact native Vulkan FP16/BF16 and mixed F32 products with explicit transfer
+  accounting and no full dense compact-input expansion.
 - Deterministic input benchmarks, numerical checks and measured timing.
 
 The project is in early development. In particular, a physical Intel Arc or
