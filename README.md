@@ -87,6 +87,15 @@ Python, NumPy, PyTorch or another tensor execution framework.
   CPU arena and reusable worker backend, per-context native allocation ledger,
   async C ABI, same-file checked GGUF tokenizer+compact inference and deterministic
   training checkpoint/resume.
+- Native six-dtype typed CPU graph and reusable typed job sessions, exact
+  I64/BOOL results and typed tensor/graph C ABI.
+- Explicit heterogeneous CPU/Vulkan stage DAG and capability-based partition
+  policy, with real stage execution and host-staged boundary accounting.
+- Native strict static graph reverse-mode training lowering and data-only resume.
+- Native resumable text sessions with greedy or explicit deterministic
+  temperature/top-k/top-p sampling.
+- Native Vulkan grouped Conv2D, max/average pooling and extended elementwise
+  graph lowering with checked shape/work admission.
 - Deterministic input benchmarks, numerical checks and measured timing.
 
 The project is in early development. In particular, a physical Intel Arc or

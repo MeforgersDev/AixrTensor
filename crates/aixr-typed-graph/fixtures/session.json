@@ -1,0 +1,14 @@
+{
+ "version":1,
+ "inputs":[
+  {"id":"x","shape":[2],"dtype":"i64"},
+  {"id":"delta","shape":[2],"dtype":"i64","constant":{"dtype":"i64","values":[1,2]}},
+  {"id":"zero","shape":[],"dtype":"i64","constant":{"dtype":"i64","values":[0]}}
+ ],
+ "nodes":[
+  {"id":"y","inputs":["x","delta"],"op":{"kind":"integer_binary","op":"add","overflow":"checked"}},
+  {"id":"positive","inputs":["y","zero"],"op":{"kind":"compare","op":"gt"}},
+  {"id":"nonzero","inputs":["y"],"op":{"kind":"cast","to":"bool","mode":"truthy"}}
+ ],
+ "outputs":["y","positive","nonzero"]
+}

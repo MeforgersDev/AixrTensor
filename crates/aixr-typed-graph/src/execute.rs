@@ -1,0 +1,450 @@
+use crate::{
+    bad, Binary, CastMode, Compare, DType, Data, FloatScalar, Graph, IntegerBinary, IntegerReduce,
+    Limits, Literal, Op, Result, TensorSet, ValidatedGraph,
+};
+use aixr_core::{ops, Tensor};
+use aixr_integer::{
+    Arithmetic, BoolOp, BoolTensor, I32Tensor, I64Tensor, Int, OverflowPolicy, Reduction,
+    TypedTensor, U8Tensor,
+};
+use serde::Serialize;
+use std::collections::BTreeMap;
+#[derive(Debug, Clone)]
+enum Value {
+    Float(Tensor),
+    I32(I32Tensor),
+    I64(I64Tensor),
+    U8(U8Tensor),
+    Bool(BoolTensor),
+}
+impl Value {
+    fn shape(&self) -> &[usize] {
+        match self {
+            Self::Float(t) => t.shape(),
+            Self::I32(t) => t.shape(),
+            Self::I64(t) => t.shape(),
+            Self::U8(t) => t.shape(),
+            Self::Bool(t) => t.shape(),
+        }
+    }
+    fn dtype(&self) -> DType {
+        match self {
+            Self::Float(t) => match t.dtype() {
+                aixr_core::DType::F32 => DType::F32,
+                aixr_core::DType::F64 => DType::F64,
+            },
+            Self::I32(_) => DType::I32,
+            Self::I64(_) => DType::I64,
+            Self::U8(_) => DType::U8,
+            Self::Bool(_) => DType::Bool,
+        }
+    }
+    fn read(shape: &[usize], d: &Data) -> Result<Self> {
+        Ok(match d {
+            Data::F32(v) => Self::Float(Tensor::from_f32(
+                v.iter().map(|x| x.value() as f32).collect(),
+                shape,
+            )?),
+            Data::F64(v) => Self::Float(Tensor::from_f64(
+                v.iter().map(|x| x.value()).collect(),
+                shape,
+            )?),
+            Data::I32(v) => Self::I32(I32Tensor::from_vec(v.clone(), shape)?),
+            Data::I64(v) => Self::I64(I64Tensor::from_vec(v.clone(), shape)?),
+            Data::U8(v) => Self::U8(U8Tensor::from_vec(v.clone(), shape)?),
+            Data::Bool(v) => Self::Bool(BoolTensor::from_vec(v.clone(), shape)?),
+        })
+    }
+    fn literal(&self) -> Result<Literal> {
+        let data = match self {
+            Self::Float(t) => {
+                let v = t
+                    .to_vec_f64()?
+                    .into_iter()
+                    .map(FloatScalar::from_value)
+                    .collect();
+                if t.dtype() == aixr_core::DType::F32 {
+                    Data::F32(v)
+                } else {
+                    Data::F64(v)
+                }
+            }
+            Self::I32(t) => Data::I32(t.to_vec()?),
+            Self::I64(t) => Data::I64(t.to_vec()?),
+            Self::U8(t) => Data::U8(t.to_vec()?),
+            Self::Bool(t) => Data::Bool(t.to_vec()?),
+        };
+        Ok(Literal {
+            shape: self.shape().to_vec(),
+            data,
+        })
+    }
+}
+fn mismatch() -> crate::GraphError {
+    bad("internal native dispatch dtype mismatch")
+}
+fn floats(a: &Value) -> Result<&Tensor> {
+    if let Value::Float(t) = a {
+        Ok(t)
+    } else {
+        Err(mismatch())
+    }
+}
+fn bools(a: &Value) -> Result<&BoolTensor> {
+    if let Value::Bool(t) = a {
+        Ok(t)
+    } else {
+        Err(mismatch())
+    }
+}
+fn ids(a: &Value) -> Result<&I64Tensor> {
+    if let Value::I64(t) = a {
+        Ok(t)
+    } else {
+        Err(mismatch())
+    }
+}
+fn host_ids(ids: &I64Tensor) -> Result<Vec<usize>> {
+    ids.to_vec()?
+        .into_iter()
+        .map(|x| usize::try_from(x).map_err(|_| bad("negative or unrepresentable index")))
+        .collect()
+}
+fn int_binary(op: IntegerBinary) -> Arithmetic {
+    match op {
+        IntegerBinary::Add => Arithmetic::Add,
+        IntegerBinary::Sub => Arithmetic::Sub,
+        IntegerBinary::Mul => Arithmetic::Mul,
+        IntegerBinary::Div => Arithmetic::Div,
+        IntegerBinary::Rem => Arithmetic::Rem,
+        IntegerBinary::Min => Arithmetic::Min,
+        IntegerBinary::Max => Arithmetic::Max,
+    }
+}
+fn int_reduce(op: IntegerReduce) -> Reduction {
+    match op {
+        IntegerReduce::Sum => Reduction::Sum,
+        IntegerReduce::Product => Reduction::Product,
+        IntegerReduce::Min => Reduction::Min,
+        IntegerReduce::Max => Reduction::Max,
+    }
+}
+fn compare(op: Compare) -> aixr_integer::Compare {
+    match op {
+        Compare::Eq => aixr_integer::Compare::Eq,
+        Compare::Ne => aixr_integer::Compare::Ne,
+        Compare::Lt => aixr_integer::Compare::Lt,
+        Compare::Le => aixr_integer::Compare::Le,
+        Compare::Gt => aixr_integer::Compare::Gt,
+        Compare::Ge => aixr_integer::Compare::Ge,
+    }
+}
+fn cast_int<T: Int>(a: &TypedTensor<T>, to: DType, mode: CastMode) -> Result<Value> {
+    let policy = match mode {
+        CastMode::Saturating => OverflowPolicy::Saturating,
+        CastMode::Wrapping => OverflowPolicy::Wrapping,
+        _ => OverflowPolicy::Checked,
+    };
+    Ok(match to {
+        DType::I32 => Value::I32(a.cast(policy)?),
+        DType::I64 => Value::I64(a.cast(policy)?),
+        DType::U8 => Value::U8(a.cast(policy)?),
+        DType::Bool => Value::Bool(a.truthy()?),
+        DType::F32 | DType::F64 => Value::Float(a.to_float_exact(to.float()?)?),
+    })
+}
+fn cast(a: &Value, to: DType, mode: CastMode) -> Result<Value> {
+    if a.dtype() == to {
+        return Ok(a.clone());
+    }
+    match a {
+        Value::I32(a) => cast_int(a, to, mode),
+        Value::I64(a) => cast_int(a, to, mode),
+        Value::U8(a) => cast_int(a, to, mode),
+        Value::Bool(a) => Ok(match to {
+            DType::I32 => Value::I32(a.to_integer()?),
+            DType::I64 => Value::I64(a.to_integer()?),
+            DType::U8 => Value::U8(a.to_integer()?),
+            _ => return Err(mismatch()),
+        }),
+        Value::Float(a) => Ok(match to {
+            DType::F32 | DType::F64 => Value::Float(a.cast(to.float()?)?),
+            DType::I32 => Value::I32(I32Tensor::from_float_exact(a)?),
+            DType::I64 => Value::I64(I64Tensor::from_float_exact(a)?),
+            DType::U8 => Value::U8(U8Tensor::from_float_exact(a)?),
+            _ => return Err(mismatch()),
+        }),
+    }
+}
+fn float_mask(t: Tensor) -> Result<BoolTensor> {
+    // Core comparison emits exact numeric 0/1. Explicit integer conversion
+    // and truthiness preserve mask without introducing a mixed-type op.
+    Ok(U8Tensor::from_float_exact(&t)?.truthy()?)
+}
+fn float_compare(a: &Tensor, b: &Tensor, op: Compare) -> Result<BoolTensor> {
+    Ok(match op {
+        Compare::Eq => float_mask(ops::equal(a, b)?)?,
+        Compare::Ne => float_mask(ops::equal(a, b)?)?.not()?,
+        Compare::Gt => float_mask(ops::greater(a, b)?)?,
+        Compare::Lt => float_mask(ops::greater(b, a)?)?,
+        Compare::Ge => {
+            float_mask(ops::greater(a, b)?)?.logical(&float_mask(ops::equal(a, b)?)?, BoolOp::Or)?
+        }
+        Compare::Le => {
+            float_mask(ops::greater(b, a)?)?.logical(&float_mask(ops::equal(a, b)?)?, BoolOp::Or)?
+        }
+    })
+}
+macro_rules! unary_int {
+    ($a:expr,$name:ident,$($arg:expr),*)=>{match $a{
+        Value::I32(x)=>Value::I32(x.$name($($arg),*)?),
+        Value::I64(x)=>Value::I64(x.$name($($arg),*)?),
+        Value::U8(x)=>Value::U8(x.$name($($arg),*)?),
+        _=>return Err(mismatch())
+    }};
+}
+macro_rules! binary_int {
+    ($a:expr,$b:expr,$name:ident,$($arg:expr),*)=>{match ($a,$b){
+        (Value::I32(x),Value::I32(y))=>Value::I32(x.$name(y,$($arg),*)?),
+        (Value::I64(x),Value::I64(y))=>Value::I64(x.$name(y,$($arg),*)?),
+        (Value::U8(x),Value::U8(y))=>Value::U8(x.$name(y,$($arg),*)?),
+        _=>return Err(mismatch())
+    }};
+}
+macro_rules! shape_op {
+    ($a:expr,$name:ident,$arg:expr) => {
+        match $a {
+            Value::Float(x) => Value::Float(x.$name($arg)?),
+            Value::I32(x) => Value::I32(x.$name($arg)?),
+            Value::I64(x) => Value::I64(x.$name($arg)?),
+            Value::U8(x) => Value::U8(x.$name($arg)?),
+            Value::Bool(x) => Value::Bool(x.$name($arg)?),
+        }
+    };
+}
+fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
+    use Op::*;
+    let a = args[0];
+    Ok(match *op {
+        FloatBinary { op } => {
+            let (a, b) = (floats(a)?, floats(args[1])?);
+            Value::Float(match op {
+                Binary::Add => ops::add(a, b),
+                Binary::Sub => ops::sub(a, b),
+                Binary::Mul => ops::mul(a, b),
+                Binary::Div => ops::div(a, b),
+                Binary::Min => ops::minimum(a, b),
+                Binary::Max => ops::maximum(a, b),
+            }?)
+        }
+        FloatUnary { op } => {
+            let a = floats(a)?;
+            Value::Float(match op {
+                crate::FloatUnary::Neg => ops::neg(a),
+                crate::FloatUnary::Abs => ops::abs(a),
+                crate::FloatUnary::Relu => ops::relu(a),
+                crate::FloatUnary::Exp => ops::exp(a),
+                crate::FloatUnary::Log => ops::log(a),
+                crate::FloatUnary::Sqrt => ops::sqrt(a),
+            }?)
+        }
+        FloatReduce { op, axis } => {
+            let a = floats(a)?;
+            let axes: Vec<_> = if let Some(i) = axis {
+                vec![i]
+            } else {
+                (0..a.rank()).collect()
+            };
+            Value::Float(match op {
+                crate::FloatReduce::Sum => ops::sum(a, &axes, false),
+                crate::FloatReduce::Mean => ops::mean(a, &axes, false),
+                crate::FloatReduce::Min => ops::min(a, &axes, false),
+                crate::FloatReduce::Max => ops::max(a, &axes, false),
+            }?)
+        }
+        FloatMatmul => Value::Float(ops::matmul(floats(a)?, floats(args[1])?)?),
+        IntegerBinary { op, overflow } => {
+            binary_int!(a, args[1], arithmetic, int_binary(op), overflow.native())
+        }
+        IntegerUnary { op, overflow } => match op {
+            crate::IntegerUnary::Neg => unary_int!(a, negate, overflow.native()),
+            crate::IntegerUnary::Abs => unary_int!(a, abs, overflow.native()),
+        },
+        IntegerReduce { op, axis, overflow } => {
+            unary_int!(a, reduce, axis, int_reduce(op), overflow.native())
+        }
+        Compare { op } => Value::Bool(match (a, args[1]) {
+            (Value::Float(x), Value::Float(y)) => float_compare(x, y, op)?,
+            (Value::I32(x), Value::I32(y)) => x.compare(y, compare(op))?,
+            (Value::I64(x), Value::I64(y)) => x.compare(y, compare(op))?,
+            (Value::U8(x), Value::U8(y)) => x.compare(y, compare(op))?,
+            _ => return Err(mismatch()),
+        }),
+        Logical { op } => Value::Bool(bools(a)?.logical(
+            bools(args[1])?,
+            match op {
+                crate::Logical::And => BoolOp::And,
+                crate::Logical::Or => BoolOp::Or,
+                crate::Logical::Xor => BoolOp::Xor,
+            },
+        )?),
+        Not => Value::Bool(bools(a)?.not()?),
+        BoolReduce { op, axis } => Value::Bool(match op {
+            crate::BoolReduce::All => bools(a)?.all(axis)?,
+            crate::BoolReduce::Any => bools(a)?.any(axis)?,
+        }),
+        Cast { to, mode } => cast(a, to, mode)?,
+        Gather { axis } => {
+            let ix = ids(args[1])?;
+            match a {
+                Value::Float(x) => Value::Float(ops::gather(x, axis, &host_ids(ix)?, ix.shape())?),
+                Value::Bool(x) => Value::Bool(x.gather(axis, ix)?),
+                _ => unary_int!(a, gather, axis, ix),
+            }
+        }
+        IntegerScatterAdd { axis, overflow } => {
+            let ix = ids(args[1])?;
+            match (a, args[2]) {
+                (Value::I32(x), Value::I32(y)) => {
+                    Value::I32(x.scatter_add(axis, ix, y, overflow.native())?)
+                }
+                (Value::I64(x), Value::I64(y)) => {
+                    Value::I64(x.scatter_add(axis, ix, y, overflow.native())?)
+                }
+                (Value::U8(x), Value::U8(y)) => {
+                    Value::U8(x.scatter_add(axis, ix, y, overflow.native())?)
+                }
+                _ => return Err(mismatch()),
+            }
+        }
+        FloatScatterAdd { axis } => Value::Float(ops::scatter_add(
+            floats(a)?,
+            axis,
+            &host_ids(ids(args[1])?)?,
+            floats(args[2])?,
+        )?),
+        ScatterSet { axis } => {
+            let ix = ids(args[1])?;
+            match (a, args[2]) {
+                (Value::I32(x), Value::I32(y)) => Value::I32(x.scatter(axis, ix, y)?),
+                (Value::I64(x), Value::I64(y)) => Value::I64(x.scatter(axis, ix, y)?),
+                (Value::U8(x), Value::U8(y)) => Value::U8(x.scatter(axis, ix, y)?),
+                (Value::Bool(x), Value::Bool(y)) => Value::Bool(x.scatter(axis, ix, y)?),
+                _ => return Err(mismatch()),
+            }
+        }
+        Reshape { ref shape } => match a {
+            Value::Float(x) => Value::Float(x.contiguous()?.reshape(shape)?),
+            _ => shape_op!(a, reshape, shape),
+        },
+        Permute { ref axes } => shape_op!(a, permute, axes),
+        Broadcast { ref shape } => shape_op!(a, broadcast_to, shape),
+    })
+}
+#[derive(Debug, Serialize)]
+pub struct ExecutionReport {
+    pub device: &'static str,
+    pub fallback_used: bool,
+    pub executed_nodes: usize,
+    pub validated_logical_bytes: usize,
+    pub outputs: TensorSet,
+}
+pub fn execute(g: &Graph, external: &TensorSet, l: &Limits) -> Result<ExecutionReport> {
+    execute_validated(&crate::validate(g, l)?, external)
+}
+pub fn execute_validated(g: &ValidatedGraph, external: &TensorSet) -> Result<ExecutionReport> {
+    validate_external(g, external, None)?;
+    execute_checked(g, external, None)
+}
+fn checkpoint(cancel: Option<&aixr_cpu_executor::CancellationToken>) -> Result<()> {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        Err(bad("execution cancelled"))
+    } else {
+        Ok(())
+    }
+}
+/// External validation is separate so a session can reject invalid ownership
+/// before admission. Constants were validated in the immutable graph snapshot.
+pub(crate) fn validate_external(
+    g: &ValidatedGraph,
+    external: &TensorSet,
+    cancel: Option<&aixr_cpu_executor::CancellationToken>,
+) -> Result<()> {
+    checkpoint(cancel)?;
+    for id in external.keys() {
+        checkpoint(cancel)?;
+        if !g
+            .graph
+            .inputs
+            .iter()
+            .any(|i| i.id == *id && i.constant.is_none())
+        {
+            return Err(bad(format!("unexpected input {id} or constant override")));
+        }
+    }
+    for inp in &g.graph.inputs {
+        checkpoint(cancel)?;
+        if inp.constant.is_some() {
+            continue;
+        }
+        let x = external
+            .get(&inp.id)
+            .ok_or_else(|| bad(format!("missing external input {}", inp.id)))?;
+        let meta = &g.values[&inp.id];
+        if x.shape != meta.shape {
+            return Err(bad("external input shape differs"));
+        }
+        crate::validate::data_valid(&x.data, meta)?;
+    }
+    checkpoint(cancel)
+}
+/// Call only with externally validated immutable inputs. Native operations
+/// are not interruptible internally; checkpoints guard node and output boundaries.
+pub(crate) fn execute_checked(
+    g: &ValidatedGraph,
+    external: &TensorSet,
+    cancel: Option<&aixr_cpu_executor::CancellationToken>,
+) -> Result<ExecutionReport> {
+    checkpoint(cancel)?;
+    let mut values = BTreeMap::new();
+    for inp in &g.graph.inputs {
+        checkpoint(cancel)?;
+        let meta = &g.values[&inp.id];
+        let data = if let Some(d) = &inp.constant {
+            d
+        } else {
+            &external
+                .get(&inp.id)
+                .ok_or_else(|| bad("missing validated input"))?
+                .data
+        };
+        values.insert(inp.id.clone(), Value::read(&meta.shape, data)?);
+    }
+    for &i in &g.order {
+        checkpoint(cancel)?;
+        let n = &g.graph.nodes[i];
+        let args: Vec<_> = n.inputs.iter().map(|id| &values[id]).collect();
+        let out = dispatch(&n.op, &args).map_err(|e| bad(format!("node {}: {e}", n.id)))?;
+        checkpoint(cancel)?;
+        let v = &g.values[&n.id];
+        if out.dtype() != v.dtype || out.shape() != v.shape {
+            return Err(bad(
+                "native dispatch result differs from validated metadata",
+            ));
+        }
+        values.insert(n.id.clone(), out);
+    }
+    let mut outputs = TensorSet::new();
+    for id in &g.graph.outputs {
+        checkpoint(cancel)?;
+        outputs.insert(id.clone(), values[id].literal()?);
+    }
+    checkpoint(cancel)?;
+    Ok(ExecutionReport {
+        device: "cpu:typed_native",
+        fallback_used: false,
+        executed_nodes: g.order.len(),
+        validated_logical_bytes: g.total_logical_bytes(),
+        outputs,
+    })
+}

@@ -9,7 +9,8 @@ use crate::{
 };
 use aixr_vulkan::{
     AdapterPolicy, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, AxisShape,
-    BinaryOp, DeviceInfo, GpuBuffer, RowReduction, UnaryOp, VulkanBackend,
+    BinaryOp, Conv2dOptions, DeviceInfo, GpuBuffer, Pool2dOptions, PoolKind, RowReduction,
+    SpatialWorkLimit, UnaryOp, VulkanBackend,
 };
 #[path = "vulkan_session.rs"]
 mod session;
@@ -31,6 +32,22 @@ enum Command {
     Binary(BinaryOp),
     BroadcastBinary(BinaryOp),
     Alias,
+    Clamp {
+        lo: f64,
+        hi: f64,
+    },
+    Conv2d {
+        input_shape: [usize; 4],
+        weight_shape: [usize; 4],
+        options: Conv2dOptions,
+        limit: SpatialWorkLimit,
+    },
+    Pool2d {
+        shape: [usize; 4],
+        options: Pool2dOptions,
+        kind: PoolKind,
+        limit: SpatialWorkLimit,
+    },
     BroadcastView,
     PermuteView,
     TransposeMatrix {
@@ -265,14 +282,25 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
                     mask_layout,
                 }
             }
-            Operation::Add | Operation::Sub | Operation::Mul | Operation::Div => {
+            Operation::Add
+            | Operation::Sub
+            | Operation::Mul
+            | Operation::Div
+            | Operation::Maximum
+            | Operation::Minimum
+            | Operation::Equal
+            | Operation::Greater => {
                 let b = meta(1)?;
                 if a.shape == b.shape {
                     Command::Binary(match node.op {
                         Operation::Add => BinaryOp::Add,
                         Operation::Sub => BinaryOp::Sub,
                         Operation::Mul => BinaryOp::Mul,
-                        _ => BinaryOp::Div,
+                        Operation::Div => BinaryOp::Div,
+                        Operation::Maximum => BinaryOp::Maximum,
+                        Operation::Minimum => BinaryOp::Minimum,
+                        Operation::Equal => BinaryOp::Equal,
+                        _ => BinaryOp::Greater,
                     })
                 } else if node.op == Operation::Add
                     && a.shape.len() == 2
@@ -311,7 +339,11 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
                         Operation::Add => BinaryOp::Add,
                         Operation::Sub => BinaryOp::Sub,
                         Operation::Mul => BinaryOp::Mul,
-                        _ => BinaryOp::Div,
+                        Operation::Div => BinaryOp::Div,
+                        Operation::Maximum => BinaryOp::Maximum,
+                        Operation::Minimum => BinaryOp::Minimum,
+                        Operation::Equal => BinaryOp::Equal,
+                        _ => BinaryOp::Greater,
                     })
                 }
             }
@@ -435,6 +467,106 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
                     start,
                     end,
                     step,
+                }
+            }
+            Operation::Silu => Command::Unary(UnaryOp::Silu),
+            Operation::Clamp => Command::Clamp {
+                lo: node
+                    .attrs
+                    .lo
+                    .ok_or_else(|| unsupported(&node.id, "missing clamp lo"))?
+                    .value(),
+                hi: node
+                    .attrs
+                    .hi
+                    .ok_or_else(|| unsupported(&node.id, "missing clamp hi"))?
+                    .value(),
+            },
+            Operation::Conv2d => {
+                let w = meta(1)?;
+                let input_shape: [usize; 4] = a
+                    .shape
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| unsupported(&node.id, "NCHW input rank"))?;
+                let weight_shape: [usize; 4] = w
+                    .shape
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| unsupported(&node.id, "OIHW weight rank"))?;
+                let options = Conv2dOptions {
+                    stride: node.attrs.stride.unwrap_or([1, 1]),
+                    dilation: node.attrs.dilation.unwrap_or([1, 1]),
+                    padding: node.attrs.padding.unwrap_or([[0, 0], [0, 0]]),
+                    groups: node.attrs.groups.unwrap_or(1),
+                };
+                let limit = SpatialWorkLimit {
+                    max_taps: limits
+                        .max_scalar_work
+                        .min(SpatialWorkLimit::DEFAULT.max_taps),
+                };
+                let bias_len = if node.inputs.len() == 3 {
+                    Some(meta(2)?.elements)
+                } else {
+                    None
+                };
+                let shape = aixr_vulkan::preflight_conv2d(
+                    input_shape,
+                    weight_shape,
+                    a.elements,
+                    w.elements,
+                    bias_len,
+                    options,
+                    limit,
+                )
+                .map_err(|e| unsupported(&node.id, &e.to_string()))?;
+                if output.shape != shape {
+                    return Err(E::Validation("native conv output shape mismatch".into()));
+                }
+                Command::Conv2d {
+                    input_shape,
+                    weight_shape,
+                    options,
+                    limit,
+                }
+            }
+            Operation::MaxPool2d | Operation::AvgPool2d => {
+                let shape: [usize; 4] = a
+                    .shape
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| unsupported(&node.id, "NCHW pool input rank"))?;
+                let options = Pool2dOptions {
+                    kernel: node
+                        .attrs
+                        .kernel
+                        .ok_or_else(|| unsupported(&node.id, "missing pool kernel"))?,
+                    stride: node.attrs.stride.unwrap_or([2, 2]),
+                    dilation: node.attrs.dilation.unwrap_or([1, 1]),
+                    padding: node.attrs.padding.unwrap_or([[0, 0], [0, 0]]),
+                    count_include_pad: node.attrs.count_include_pad.unwrap_or(false),
+                };
+                let kind = if node.op == Operation::MaxPool2d {
+                    PoolKind::Maximum
+                } else {
+                    PoolKind::Average
+                };
+                let limit = SpatialWorkLimit {
+                    max_taps: limits
+                        .max_scalar_work
+                        .min(SpatialWorkLimit::DEFAULT.max_taps),
+                };
+                let native_shape =
+                    aixr_vulkan::preflight_pool2d(shape, a.elements, options, kind, limit)
+                        .map_err(|e| unsupported(&node.id, &e.to_string()))?;
+                if output.shape != native_shape {
+                    return Err(E::Validation("native pool output shape mismatch".into()));
+                }
+                Command::Pool2d {
+                    shape,
+                    options,
+                    kind,
+                    limit,
                 }
             }
             Operation::Neg => Command::Unary(UnaryOp::Neg),
@@ -817,6 +949,44 @@ fn execute_prepared(
                     step,
                 } => backend.slice_axis_buffer(args[0], source, start, end, step),
                 Command::Unary(op) => backend.unary_buffer(op, args[0]),
+                Command::Clamp { lo, hi } => backend.clamp_buffer(args[0], lo, hi),
+                Command::Conv2d {
+                    input_shape,
+                    weight_shape,
+                    options,
+                    limit,
+                } => {
+                    let (out, shape) = backend.conv2d_buffers(
+                        args[0],
+                        args[1],
+                        input_shape,
+                        weight_shape,
+                        args.get(2).copied(),
+                        options,
+                        limit,
+                    )?;
+                    if out_info.shape != shape {
+                        return Err(aixr_vulkan::Error::Internal(
+                            "native conv output shape mismatch".into(),
+                        ));
+                    }
+                    Ok(out)
+                }
+                Command::Pool2d {
+                    shape,
+                    options,
+                    kind,
+                    limit,
+                } => {
+                    let (out, shape) =
+                        backend.pool2d_buffer(args[0], shape, options, kind, limit)?;
+                    if out_info.shape != shape {
+                        return Err(aixr_vulkan::Error::Internal(
+                            "native pool output shape mismatch".into(),
+                        ));
+                    }
+                    Ok(out)
+                }
                 Command::Matmul { rows, inner, cols } => {
                     backend.matmul_buffers(args[0], args[1], rows, inner, cols)
                 }
@@ -1084,7 +1254,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, E::Unsupported(_)));
         let mut g = test_graph();
-        g.nodes[1].op = Operation::Maximum;
+        g.nodes[2].op = Operation::LogSumExp;
+        g.nodes[2].attrs = Attributes {
+            axes: Some(vec![1]),
+            ..Default::default()
+        };
         let err = execute_vulkan(&g, &TensorSet::new(), &Limits::default(), usize::MAX, false)
             .unwrap_err();
         assert!(matches!(err, E::Unsupported(_)));

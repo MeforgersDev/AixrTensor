@@ -53,7 +53,7 @@ fn exhaustive_catalog_has_unique_schema_names_and_matching_arity() {
     }
     assert_eq!(OPERATIONS.len(), 44);
     assert_eq!(
-        operation_capability(Operation::Silu).vulkan,
+        operation_capability(Operation::LogSumExp).vulkan,
         Support::Unsupported
     );
     assert_eq!(
@@ -76,8 +76,11 @@ fn host_only_preflight_distinguishes_available_and_unsupported() {
     };
     assert_eq!(gpu.admission, expected);
     assert!(!gpu.opens_device && !gpu.fallback_allowed);
-    g.nodes[0].op = Operation::Silu;
-    g.nodes[0].attrs = Attributes::default();
+    g.nodes[0].op = Operation::LogSumExp;
+    g.nodes[0].attrs = Attributes {
+        axes: Some(vec![0]),
+        ..Attributes::default()
+    };
     let gpu = inspect_backend(&g, &l, Backend::Vulkan).unwrap();
     if cfg!(feature = "vulkan") {
         assert_eq!(gpu.admission, Admission::Unsupported);

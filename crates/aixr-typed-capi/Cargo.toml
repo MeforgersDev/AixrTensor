@@ -1,0 +1,13 @@
+[package]
+name = "aixr-typed-capi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native typed CPU tensor C ABI with explicit conversions and overflow"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+aixr-integer = { path = "../aixr-integer" }

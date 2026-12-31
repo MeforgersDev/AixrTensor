@@ -1,0 +1,19 @@
+{
+ "version":1,
+ "inputs":[{"id":"A","shape":[2,3],"dtype":"f32"},{"id":"B","shape":[3,2],"dtype":"f32"}],
+ "stages":[
+  {"id":"post","backend":"cpu","graph":{
+   "version":1,"inputs":[{"id":"X","shape":[2,2],"dtype":"f32"},{"id":"two","shape":[],"dtype":"f64","data":[2]}],
+   "nodes":[{"id":"D","op":"cast","inputs":["X"],"attrs":{"dtype":"f64"}},{"id":"F","op":"mul","inputs":["D","two"]}],"outputs":["F"]},
+   "bindings":[{"input":"X","from":{"source":"stage","stage":"gpu","output":"R"}}]},
+  {"id":"gpu","backend":{"vulkan":"accel"},"graph":{
+   "version":1,"inputs":[{"id":"P","shape":[2,2],"dtype":"f32"},{"id":"bias","shape":[2],"dtype":"f32","data":[5,-4]}],
+   "nodes":[{"id":"S","op":"add","inputs":["P","bias"]},{"id":"R","op":"relu","inputs":["S"]}],"outputs":["R"]},
+   "bindings":[{"input":"P","from":{"source":"stage","stage":"pre","output":"P"}}]},
+  {"id":"pre","backend":"cpu","graph":{
+   "version":1,"inputs":[{"id":"X","shape":[2,3],"dtype":"f32"},{"id":"W","shape":[3,2],"dtype":"f32"}],
+   "nodes":[{"id":"P","op":"matmul","inputs":["X","W"]}],"outputs":["P"]},
+   "bindings":[{"input":"X","from":{"source":"input","id":"A"}},{"input":"W","from":{"source":"input","id":"B"}}]}
+ ],
+ "outputs":[{"id":"final","from":{"source":"stage","stage":"post","output":"F"}},{"id":"activation","from":{"source":"stage","stage":"gpu","output":"R"}}]
+}

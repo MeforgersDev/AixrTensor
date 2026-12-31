@@ -22,6 +22,10 @@ pub enum BinaryOp {
     Sub = 1,
     Mul = 2,
     Div = 3,
+    Maximum = 4,
+    Minimum = 5,
+    Equal = 6,
+    Greater = 7,
 }
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +38,7 @@ pub enum UnaryOp {
     Sqrt = 5,
     Tanh = 6,
     Sigmoid = 7,
+    Silu = 8,
 }
 
 /// Reductions along the last dimension of a contiguous row-major matrix.
@@ -562,6 +567,112 @@ impl VulkanBackend {
             groups,
         )?;
         Ok(out)
+    }
+
+    /// Native F32 clamp with inclusive bounds, matching core's F64 bound
+    /// validation before conversion to F32. NaN/reversed bounds fail even
+    /// for an empty input; infinities are valid interval endpoints.
+    pub fn clamp_buffer(&self, input: &GpuBuffer, lo: f64, hi: f64) -> Result<GpuBuffer> {
+        self.check(input)?;
+        let (lo_bits, hi_bits) = clamp_bounds(lo, hi)?;
+        let count = u32::try_from(input.len()).map_err(|_| Error::Overflow)?;
+        let groups = [groups_for(count, 64), 1, 1];
+        if count != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(input.len())?;
+        self.dispatch(
+            Kernel::Unary,
+            input,
+            input,
+            &out,
+            [count, 9, lo_bits, hi_bits],
+            groups,
+        )?;
+        Ok(out)
+    }
+
+    /// Explicit host convenience wrapper; validation precedes upload.
+    pub fn clamp(&self, values: &[f32], lo: f64, hi: f64) -> Result<Vec<f32>> {
+        clamp_bounds(lo, hi)?;
+        let input = self.upload(values)?;
+        let output = self.clamp_buffer(&input, lo, hi)?;
+        self.download(&output)
+    }
+
+    /// Native contiguous NCHW/OIHW grouped Conv2D (cross-correlation).
+    /// Returns F32 resident output and checked NCHW output shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_buffers(
+        &self,
+        input: &GpuBuffer,
+        weights: &GpuBuffer,
+        input_shape: [usize; 4],
+        weight_shape: [usize; 4],
+        bias: Option<&GpuBuffer>,
+        options: crate::Conv2dOptions,
+        limit: crate::SpatialWorkLimit,
+    ) -> Result<(GpuBuffer, [usize; 4])> {
+        self.check(input)?;
+        self.check(weights)?;
+        if let Some(b) = bias {
+            self.check(b)?;
+        }
+        let plan = crate::spatial::ConvPlan::new(
+            input_shape,
+            weight_shape,
+            input.len(),
+            weights.len(),
+            bias.map(GpuBuffer::len),
+            options,
+            limit,
+        )?;
+        let groups = [groups_for(plan.output_count as u32, 64), 1, 1];
+        if plan.output_count != 0 {
+            Kernel::Conv2d.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let result = self.empty_or_output(plan.output_count)?;
+        self.dispatch_allocations(
+            Kernel::Conv2d,
+            &[
+                &input.allocation,
+                &weights.allocation,
+                &bias.unwrap_or(input).allocation,
+            ],
+            &result,
+            &plan.params,
+            groups,
+        )?;
+        Ok((result, plan.output_shape))
+    }
+
+    /// Native contiguous NCHW maximum/average pooling. Explicit floor
+    /// extents, asymmetric padding and dilation follow aixr-core.
+    pub fn pool2d_buffer(
+        &self,
+        input: &GpuBuffer,
+        shape: [usize; 4],
+        options: crate::Pool2dOptions,
+        kind: crate::PoolKind,
+        limit: crate::SpatialWorkLimit,
+    ) -> Result<(GpuBuffer, [usize; 4])> {
+        self.check(input)?;
+        let plan = crate::spatial::PoolPlan::new(shape, input.len(), options, kind, limit)?;
+        let groups = [groups_for(plan.output_count as u32, 64), 1, 1];
+        if plan.output_count != 0 {
+            Kernel::Pool2d.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let output = self.empty_or_output(plan.output_count)?;
+        self.dispatch_allocations(
+            Kernel::Pool2d,
+            &[&input.allocation, &input.allocation],
+            &output,
+            &plan.params,
+            groups,
+        )?;
+        Ok((output, plan.output_shape))
     }
 
     /// Row-major, rank-2 F32 matmul: A[rows,inner] * B[inner,cols].
@@ -1472,6 +1583,12 @@ impl VulkanBackend {
     }
 }
 
+fn clamp_bounds(lo: f64, hi: f64) -> Result<(u32, u32)> {
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return Err(Error::InvalidShape("invalid clamp bounds".into()));
+    }
+    Ok(((lo as f32).to_bits(), (hi as f32).to_bits()))
+}
 fn checked_count(a: u32, b: u32) -> Result<usize> {
     let count = a.checked_mul(b).ok_or(Error::Overflow)?;
     usize::try_from(count).map_err(|_| Error::Overflow)

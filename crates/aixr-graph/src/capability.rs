@@ -56,11 +56,9 @@ pub fn operation_capability(op: Operation) -> OperatorCapability {
     use Operation::*;
     use Support::*;
     let (family,vulkan,constraints)=match op {
-        Add | Sub | Mul | Div => (Elementwise,Lowered,
+        Add | Sub | Mul | Div | Maximum | Minimum | Equal | Greater => (Elementwise,Lowered,
             "equal shape native; row Add bias fast path; other validated F32 broadcasts use resident integer-remap gather"),
-        Maximum | Minimum | Equal | Greater | Clamp | Silu => (Elementwise,Unsupported,
-            "no strict graph kernel registered"),
-        Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Tanh => (Elementwise,Native,
+        Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Tanh | Silu | Clamp => (Elementwise,Native,
             "native F32 logical contiguous elementwise buffer"),
         Matmul => (Matrix,Native,
             "rank >= 2, equal leading batch dimensions; no vector matmul or batch broadcasting"),
@@ -79,7 +77,7 @@ pub fn operation_capability(op: Operation) -> OperatorCapability {
         Permute | Transpose | BroadcastTo => (View,Lowered,
             "rank-two transpose specialized; general valid permutation/broadcast materializes via resident gather; bounded u32 map"),
         Slice => (View,Native,"checked positive-step slice materializes logical F32 result"),
-        Conv2d | MaxPool2d | AvgPool2d => (Spatial,Unsupported,"no strict Vulkan graph spatial kernel"),
+        Conv2d | MaxPool2d | AvgPool2d => (Spatial,Native,"contiguous NCHW, grouped OIHW convolution and floor-extent pooling, checked tap budget and adapter limits"),
         Operation::Attention => (Family::Attention,Native,
             "identical leading batch/head dimensions; shared or full exact mask; nonnegative finite normal scale or zero; work budget"),
     };

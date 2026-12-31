@@ -1,6 +1,6 @@
 # Reproducible native Vulkan kernels
 
-The fifteen SPIR-V modules in spv/ are generated directly from the GLSL
+The seventeen SPIR-V modules in spv/ are generated directly from the GLSL
 compute sources in this directory. The runtime embeds these modules; Cargo
 does not require Python, GLSL tooling, an external tensor engine, or a driver
 just to compile the crate.
@@ -119,3 +119,27 @@ uses five SSBOs (base,indices,updates,out,params) and [count,dest_width,
 update_width,inner]. One invocation owns each destination and adds
 duplicates sequentially; no float atomics. See INDEXING_OPERATIONS.md
 for validation, bounds, finite value, order and transfer contracts.
+
+## Expanded elementwise F32 operations (Wave 10)
+
+The binary and unary descriptor ABI remains unchanged (two readonly
+inputs, output, four u32 parameter words). Binary tags 4–7 are maximum,
+minimum, ordered equality and ordered greater-than. Unary tag 8 is SiLU;
+private unary tag 9 is clamp, using parameters[2:4] as F32 lower/upper
+bound bits. The new elementwise_common.glsl includes row_common.glsl
+and implements bit-level NaN contagion and IEEE numerical ordering,
+including signed zeros and subnormals. SiLU handles tiny input by exact
+integer significand halving with ties-even and explicitly handles
+infinities/NaNs. See ELEMENTWISE_OPERATIONS.md for contract and tests.
+
+## Direct spatial convolution and pooling (Wave 11)
+
+conv2d.comp and pool2d.comp use independent output-cell invocations in
+64-lane 1-D workgroups. No im2col, scratch tensor or subgroup dependency.
+spatial_common.glsl provides explicit nonfinite F32 product/add and
+bitwise contagious max handling. Conv has five SSBOs and 20 parameter
+words [count,ci,ih,iw,co,oh,ow,group_inputs,group_outputs,kh,kw,sy,sx,
+dy,dx,pad_top,pad_left,has_bias,0,0]. Pool has four SSBOs (second input
+unused alias), 16 parameter words [count,channels,ih,iw,oh,ow,kh,kw,sy,sx,
+dy,dx,pad_top,pad_left,average_flag,count_include_pad]. Explicit checked
+host shape/work limits apply. See SPATIAL_OPERATIONS.md.

@@ -1,0 +1,32 @@
+//! Separate, explicitly typed native CPU DAG dialect.
+#![forbid(unsafe_code)]
+mod execute;
+mod schema;
+mod session;
+pub use aixr_cpu_executor::{CancellationToken, PoolConfig as WorkerConfig};
+pub use session::{
+    JobReport, LogicalReservation, SessionConfig, SessionError, SessionResult, SessionStats,
+    TypedSession,
+};
+mod validate;
+pub use execute::{execute, execute_validated, ExecutionReport};
+pub use schema::*;
+use std::fmt;
+pub use validate::{validate, ValidatedGraph, ValueInfo};
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphError(String);
+impl fmt::Display for GraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for GraphError {}
+impl From<aixr_core::Error> for GraphError {
+    fn from(e: aixr_core::Error) -> Self {
+        Self(e.to_string())
+    }
+}
+pub type Result<T> = std::result::Result<T, GraphError>;
+fn bad(s: impl Into<String>) -> GraphError {
+    GraphError(s.into())
+}

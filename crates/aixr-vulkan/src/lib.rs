@@ -16,6 +16,7 @@ mod ledger;
 mod memory;
 mod pipeline;
 mod quantized;
+mod spatial;
 mod transfer;
 
 pub use backend::{
@@ -31,4 +32,7 @@ pub use instance::{
 pub use ledger::{MemoryBudget, MemoryCategoryUsage, MemoryUsage};
 pub use memory::{GpuBuffer, GpuMask};
 pub use quantized::GpuQuantizedWeights;
+pub use spatial::{
+    preflight_conv2d, preflight_pool2d, Conv2dOptions, Pool2dOptions, PoolKind, SpatialWorkLimit,
+};
 pub use transfer::{TransferAdapter, TransferBudget, TransferPath, TransferReport};

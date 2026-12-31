@@ -9,5 +9,4 @@ ash = { version = "=0.38.0", default-features = false, features = ["loaded", "st
 aixr-quant = { path = "../aixr-quant" }
 aixr-precision = { path = "../aixr-precision" }
 
-[dev-dependencies]
 aixr-core = { path = "../aixr-core" }

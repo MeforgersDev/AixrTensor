@@ -128,7 +128,16 @@ fn elementwise_chain_and_transcendentals() {
     let b: Vec<f32> = (0..131).map(|i| (i % 13 + 1) as f32 / 4.0).collect();
     let a_buf = gpu.upload(&a).unwrap();
     let b_buf = gpu.upload(&b).unwrap();
-    for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul, BinaryOp::Div] {
+    for op in [
+        BinaryOp::Add,
+        BinaryOp::Sub,
+        BinaryOp::Mul,
+        BinaryOp::Div,
+        BinaryOp::Maximum,
+        BinaryOp::Minimum,
+        BinaryOp::Equal,
+        BinaryOp::Greater,
+    ] {
         let output = gpu.binary_buffers(op, &a_buf, &b_buf).unwrap();
         let expected: Vec<f64> = a
             .iter()
@@ -140,6 +149,22 @@ fn elementwise_chain_and_transcendentals() {
                     BinaryOp::Sub => x - y,
                     BinaryOp::Mul => x * y,
                     BinaryOp::Div => x / y,
+                    BinaryOp::Maximum => x.max(y),
+                    BinaryOp::Minimum => x.min(y),
+                    BinaryOp::Equal => {
+                        if x == y {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    BinaryOp::Greater => {
+                        if x > y {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
                 }
             })
             .collect();
@@ -154,6 +179,7 @@ fn elementwise_chain_and_transcendentals() {
         UnaryOp::Sqrt,
         UnaryOp::Tanh,
         UnaryOp::Sigmoid,
+        UnaryOp::Silu,
     ] {
         let output = gpu.unary_buffer(op, &a_buf).unwrap();
         let expected: Vec<f64> = a
@@ -169,6 +195,7 @@ fn elementwise_chain_and_transcendentals() {
                     UnaryOp::Sqrt => x.sqrt(),
                     UnaryOp::Tanh => x.tanh(),
                     UnaryOp::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+                    UnaryOp::Silu => x / (1.0 + (-x).exp()),
                 }
             })
             .collect();

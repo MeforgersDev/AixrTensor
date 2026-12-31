@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "spatial_common.glsl"
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Input { uint values[]; } src;
+layout(set=0,binding=1,std430) readonly buffer Unused { uint values[]; } unused_input;
+layout(set=0,binding=2,std430) writeonly buffer Output { uint values[]; } outbuf;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } p;
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=p.values[0]) return;
+    uint channels=p.values[1], ih=p.values[2], iw=p.values[3], oh=p.values[4], ow=p.values[5];
+    uint kh=p.values[6], kw=p.values[7], sy=p.values[8], sx=p.values[9], dy=p.values[10], dx=p.values[11], py=p.values[12], px=p.values[13];
+    bool avg=p.values[14]!=0u;
+    uint ox=i%ow, oy=(i/ow)%oh, channel=(i/ow/oh)%channels, batch=i/ow/oh/channels;
+    uint value=avg?0u:NEG_INF_BITS, valid=0u;
+    for(uint ky=0u;ky<kh;++ky){
+        uint padded_y=oy*sy+ky*dy;
+        if(padded_y<py || padded_y-py>=ih) continue;
+        uint y=padded_y-py;
+        for(uint kx=0u;kx<kw;++kx){
+            uint padded_x=ox*sx+kx*dx;
+            if(padded_x<px || padded_x-px>=iw) continue;
+            uint x=padded_x-px;
+            uint s=((batch*channels+channel)*ih+y)*iw+x;
+            value=avg?sum_bits(value,src.values[s]):max_bits(value,src.values[s]);
+            ++valid;
+        }
+    }
+    if(avg){
+        uint divisor=p.values[15]!=0u?kh*kw:valid;
+        if(divisor==0u) value=QUIET_NAN_BITS;
+        else if(finite_bits(value)){
+            precise float mean=uintBitsToFloat(value)/float(divisor);
+            value=floatBitsToUint(mean);
+        }
+    }
+    outbuf.values[i]=value;
+}

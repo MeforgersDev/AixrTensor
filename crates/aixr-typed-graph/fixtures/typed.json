@@ -1,0 +1,17 @@
+{
+  "version":1,
+  "inputs":[
+    {"id":"a","shape":[2,3],"dtype":"i64","constant":{"dtype":"i64","values":[1,2,3,4,5,6]}},
+    {"id":"b","shape":[3],"dtype":"i64","constant":{"dtype":"i64","values":[2,3,4]}},
+    {"id":"threshold","shape":[],"dtype":"i64","constant":{"dtype":"i64","values":[10]}},
+    {"id":"f","shape":[3,2],"dtype":"f32","constant":{"dtype":"f32","values":[1,2,3,4,5,6]}}
+  ],
+  "nodes":[
+    {"id":"out","inputs":["float","f"],"op":{"kind":"float_matmul"}},
+    {"id":"mul","inputs":["a","b"],"op":{"kind":"integer_binary","op":"mul","overflow":"checked"}},
+    {"id":"mask","inputs":["mul","threshold"],"op":{"kind":"compare","op":"gt"}},
+    {"id":"float","inputs":["mul"],"op":{"kind":"cast","to":"f32","mode":"exact"}},
+    {"id":"any","inputs":["mask"],"op":{"kind":"bool_reduce","op":"any","axis":1}}
+  ],
+  "outputs":["out","mul","mask","any"]
+}

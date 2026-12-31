@@ -1,0 +1,11 @@
+[package]
+name="aixr-text-session"
+version="0.1.0"
+edition="2021"
+license="MIT"
+[dependencies]
+aixr-text-runtime={path="../aixr-text-runtime"}
+aixr-compact-decoder={path="../aixr-compact-decoder"}
+aixr-tokenizer={path="../aixr-tokenizer"}
+aixr-gguf={path="../aixr-gguf"}
+sha2="0.10"

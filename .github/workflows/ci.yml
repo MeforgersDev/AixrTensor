@@ -36,6 +36,11 @@ jobs:
       - name: Native graph C caller (Linux)
         if: runner.os == 'Linux'
         run: sh crates/aixr-graph-capi/tests/run_c_harness.sh release
+      - name: Native typed tensor and graph C callers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bash crates/aixr-typed-capi/tests/run_c_harness.sh release
+          bash crates/aixr-typed-graph-capi/tests/run_c_harness.sh release
       - name: Native DLPack ABI (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -94,6 +99,21 @@ jobs:
         run: cargo test --locked -p aixr-vulkan --test vulkan_quantized -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan adapter identity and reusable sessions
         run: cargo test --locked -p aixr-vulkan --test vulkan_session -- --ignored --test-threads=1 --nocapture
+      - name: Native Vulkan elementwise and spatial kernels
+        run: cargo test --locked -p aixr-vulkan --test vulkan_elementwise --test vulkan_spatial -- --ignored --test-threads=1 --nocapture
+      - name: Native Vulkan elementwise and spatial graph lowering
+        env:
+          AIXR_VULKAN_TEST_DEVICE: "0"
+          AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
+        run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_spatial_graph -- --ignored --test-threads=1 --nocapture
+      - name: Explicit heterogeneous pipeline and partition
+        env:
+          AIXR_VULKAN_TEST_DEVICE: "0"
+          AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
+        run: |
+          UUID="$(cargo run --locked --quiet -p aixr-graph --features vulkan --bin aixr -- devices --json | jq -er '.[] | select(.id == "vulkan:0" and .adapter.kind == "SoftwareCpu") | .adapter.uuid')"
+          test "${#UUID}" -eq 32
+          AIXR_PIPELINE_TEST_UUID="$UUID" cargo test --locked -p aixr-pipeline-runtime --features vulkan -- --include-ignored --test-threads=1 --nocapture
       - name: Native Vulkan allocation budget and lifetime
         run: cargo test --locked -p aixr-vulkan --test vulkan_memory_budget -- --ignored --test-threads=1 --nocapture
       - name: Native Vulkan indexed and materialized-view graph

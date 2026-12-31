@@ -1,0 +1,5 @@
+[
+ {"x":{"shape":[2],"data":{"dtype":"i64","values":[1,2]}}},
+ {"x":{"shape":[2],"data":{"dtype":"i64","values":[9223372036854775807,0]}}},
+ {"x":{"shape":[2],"data":{"dtype":"i64","values":[3,4]}}}
+]

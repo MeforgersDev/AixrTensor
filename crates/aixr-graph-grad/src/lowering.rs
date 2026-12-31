@@ -1,0 +1,109 @@
+use super::*;
+use aixr_graph::schema::Node;
+
+pub(crate) fn admit(node: &Node, validated: &ValidatedGraph) -> Result<()> {
+    use Operation::*;
+    let reason = match node.op {
+        Matmul
+            if node
+                .inputs
+                .iter()
+                .any(|id| validated.values[id].shape.len() != 2) =>
+        {
+            Some("matmul VJP requires rank-two matrices")
+        }
+        Add | Sub | Mul | Div | Matmul | Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Silu
+        | Tanh | Sum | Mean | Max | Min | Softmax | LogSoftmax | LogSumExp | Concat | Stack
+        | IndexSelect | Gather | ScatterAdd | Reshape | Permute | Transpose | BroadcastTo
+        | Slice | Contiguous | Cast => None,
+        _ => Some("no exact direct Tape lowering implemented"),
+    };
+    if let Some(reason) = reason {
+        return Err(Error::Unsupported {
+            node: node.id.clone(),
+            operation: node.op.name(),
+            reason,
+        });
+    }
+    Ok(())
+}
+pub(crate) fn lower(t: &mut Tape, n: &Node, args: &[Var]) -> Result<Var> {
+    use Operation::*;
+    let a = &args[0];
+    let attr = &n.attrs;
+    // Attributes here are prevalidated by aixr-graph and the owned static
+    // graph cannot mutate. Every match maps exactly to a native Tape op.
+    let v = match n.op {
+        Add => t.add(a, &args[1]),
+        Sub => t.sub(a, &args[1]),
+        Mul => t.mul(a, &args[1]),
+        Div => t.div(a, &args[1]),
+        Matmul => t.matmul(a, &args[1]),
+        Neg => t.neg(a),
+        Abs => t.abs(a),
+        Exp => t.exp(a),
+        Log => t.log(a),
+        Sqrt => t.sqrt(a),
+        Relu => t.relu(a),
+        Sigmoid => t.sigmoid(a),
+        Silu => t.silu(a),
+        Tanh => t.tanh(a),
+        Sum | Mean | Max | Min | LogSumExp => {
+            let axes = attr.axes.as_deref().expect("validated axes");
+            let keep = attr.keepdim.unwrap_or(false);
+            match n.op {
+                Sum => t.sum(a, axes, keep),
+                Mean => t.mean(a, axes, keep),
+                Max => t.max(a, axes, keep),
+                Min => t.min(a, axes, keep),
+                LogSumExp => t.logsumexp(a, axes, keep),
+                _ => unreachable!(),
+            }
+        }
+        Softmax => t.softmax(a, attr.axis.expect("validated axis")),
+        LogSoftmax => t.log_softmax(a, attr.axis.expect("validated axis")),
+        Concat => t.concat(args, attr.axis.expect("validated axis")),
+        Stack => t.stack(args, attr.axis.expect("validated axis")),
+        IndexSelect => t.index_select(
+            a,
+            attr.axis.expect("validated axis"),
+            attr.indices.as_deref().expect("validated indices"),
+        ),
+        Gather => t.gather(
+            a,
+            attr.axis.expect("validated axis"),
+            attr.indices.as_deref().expect("validated indices"),
+            attr.index_shape.as_deref().expect("validated index shape"),
+        ),
+        ScatterAdd => t.scatter_add(
+            a,
+            &args[1],
+            attr.axis.expect("validated axis"),
+            attr.indices.as_deref().expect("validated indices"),
+        ),
+        Reshape => t.reshape(a, attr.shape.as_deref().expect("validated shape")),
+        Permute => t.permute(a, attr.axes.as_deref().expect("validated axes")),
+        Transpose => {
+            let axes = attr.axes.as_deref().expect("validated axes");
+            t.transpose(a, axes[0], axes[1])
+        }
+        BroadcastTo => t.broadcast_to(a, attr.shape.as_deref().expect("validated shape")),
+        Slice => t.slice(
+            a,
+            attr.axis.expect("validated axis"),
+            attr.start.expect("validated start"),
+            attr.end.expect("validated end"),
+            attr.step.unwrap_or(1),
+        ),
+        Contiguous => t.contiguous(a),
+        Cast => t.cast(a, attr.dtype.expect("validated dtype").core()),
+        _ => {
+            return Err(Error::Unsupported {
+                node: n.id.clone(),
+                operation: n.op.name(),
+                reason: "not admitted",
+            });
+        }
+    }?;
+    Ok(v)
+}

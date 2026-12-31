@@ -1,0 +1,383 @@
+use crate::{bad, CastMode, DType, Data, Graph, Limits, Op, Result};
+use aixr_core::Layout;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ValueInfo {
+    pub shape: Vec<usize>,
+    pub dtype: DType,
+    pub elements: usize,
+    pub logical_bytes: usize,
+}
+/// Private validated snapshot: cannot be mutated independently of its metadata.
+#[derive(Debug)]
+pub struct ValidatedGraph {
+    pub(crate) graph: Graph,
+    pub(crate) values: BTreeMap<String, ValueInfo>,
+    pub(crate) order: Vec<usize>,
+    logical_bytes: usize,
+}
+impl ValidatedGraph {
+    pub fn values(&self) -> &BTreeMap<String, ValueInfo> {
+        &self.values
+    }
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+    pub fn total_logical_bytes(&self) -> usize {
+        self.logical_bytes
+    }
+}
+fn info(shape: Vec<usize>, dtype: DType, l: &Limits) -> Result<ValueInfo> {
+    if shape.len() > l.max_rank {
+        return Err(bad("rank limit exceeded"));
+    }
+    let elements = Layout::checked_numel(&shape)?;
+    if elements > l.max_elements {
+        return Err(bad("element limit exceeded"));
+    }
+    let logical_bytes = elements
+        .checked_mul(dtype.bytes())
+        .ok_or_else(|| bad("logical byte overflow"))?;
+    Ok(ValueInfo {
+        shape,
+        dtype,
+        elements,
+        logical_bytes,
+    })
+}
+fn add_budget(total: &mut usize, v: &ValueInfo, l: &Limits) -> Result<()> {
+    *total = total
+        .checked_add(v.logical_bytes)
+        .ok_or_else(|| bad("graph logical byte overflow"))?;
+    if *total > l.max_logical_bytes {
+        return Err(bad("graph logical byte limit exceeded"));
+    }
+    Ok(())
+}
+pub(crate) fn data_valid(d: &Data, v: &ValueInfo) -> Result<()> {
+    if d.dtype() != v.dtype || d.len() != v.elements {
+        return Err(bad("literal dtype/count does not match declaration"));
+    }
+    if let Data::F32(x) | Data::F64(x) = d {
+        for s in x {
+            if let crate::FloatScalar::Number(y) = s {
+                if !y.is_finite() || (v.dtype == DType::F32 && !(*y as f32).is_finite()) {
+                    return Err(bad(
+                        "nonfinite numeric literal or F32 overflow; use explicit special token",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn id_valid(s: &str, l: &Limits) -> Result<()> {
+    if s.is_empty() || s.len() > l.max_id_bytes {
+        Err(bad("invalid value id length"))
+    } else {
+        Ok(())
+    }
+}
+fn arity(op: &Op) -> usize {
+    use Op::*;
+    match op {
+        FloatBinary { .. }
+        | IntegerBinary { .. }
+        | FloatMatmul
+        | Compare { .. }
+        | Logical { .. }
+        | Gather { .. } => 2,
+        IntegerScatterAdd { .. } | FloatScatterAdd { .. } | ScatterSet { .. } => 3,
+        _ => 1,
+    }
+}
+fn broadcast(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+    let rank = a.len().max(b.len());
+    let mut out = vec![1; rank];
+    for (j, d) in out.iter_mut().rev().enumerate() {
+        let x = a.iter().rev().nth(j).copied().unwrap_or(1);
+        let y = b.iter().rev().nth(j).copied().unwrap_or(1);
+        *d = if x == y {
+            x
+        } else if x == 1 {
+            y
+        } else if y == 1 {
+            x
+        } else {
+            return Err(bad("incompatible broadcast dimensions"));
+        };
+    }
+    Ok(out)
+}
+fn reduce(shape: &[usize], axis: Option<usize>) -> Result<Vec<usize>> {
+    if let Some(a) = axis {
+        if a >= shape.len() {
+            return Err(bad("reduction axis outside rank"));
+        }
+        let mut s = shape.to_vec();
+        s.remove(a);
+        Ok(s)
+    } else {
+        Ok(vec![])
+    }
+}
+fn index_check(a: &ValueInfo, b: &ValueInfo, axis: usize) -> Result<()> {
+    if b.dtype != DType::I64 || axis >= a.shape.len() || a.shape.len() != b.shape.len() {
+        return Err(bad("index must be I64 with matching rank/valid axis"));
+    }
+    for i in 0..a.shape.len() {
+        if i != axis && a.shape[i] != b.shape[i] {
+            return Err(bad("index non-axis dimension mismatch"));
+        }
+    }
+    Ok(())
+}
+fn cast_allowed(from: DType, to: DType, mode: CastMode) -> bool {
+    match mode {
+        CastMode::Exact => {
+            from == to
+                || (from.is_integer() && to.is_float())
+                || (from.is_float() && to.is_integer())
+                || (from == DType::Bool && to.is_integer())
+        }
+        CastMode::RoundFloat => from.is_float() && to.is_float(),
+        CastMode::Truthy => from.is_integer() && to == DType::Bool,
+        CastMode::Checked | CastMode::Saturating | CastMode::Wrapping => {
+            from.is_integer() && to.is_integer()
+        }
+    }
+}
+fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
+    use Op::*;
+    let a = args[0];
+    let dt = a.dtype;
+    let (shape, dtype) = match op {
+        FloatBinary { .. } | IntegerBinary { .. } | Compare { .. } | Logical { .. } => {
+            let b = args[1];
+            if dt != b.dtype {
+                return Err(bad("implicit mixed dtype operation forbidden"));
+            }
+            let valid = match op {
+                FloatBinary { .. } => dt.is_float(),
+                IntegerBinary { .. } => dt.is_integer(),
+                Compare { .. } => dt.is_float() || dt.is_integer(),
+                Logical { .. } => dt == DType::Bool,
+                _ => false,
+            };
+            if !valid {
+                return Err(bad("operator dtype mismatch"));
+            }
+            (
+                broadcast(&a.shape, &b.shape)?,
+                if matches!(op, Compare { .. }) {
+                    DType::Bool
+                } else {
+                    dt
+                },
+            )
+        }
+        FloatUnary { .. } | IntegerUnary { .. } | Not => {
+            if !(match op {
+                FloatUnary { .. } => dt.is_float(),
+                IntegerUnary { .. } => dt.is_integer(),
+                Not => dt == DType::Bool,
+                _ => false,
+            }) {
+                return Err(bad("unary dtype mismatch"));
+            }
+            (a.shape.clone(), dt)
+        }
+        FloatReduce { axis, .. } | IntegerReduce { axis, .. } | BoolReduce { axis, .. } => {
+            if !(match op {
+                FloatReduce { .. } => dt.is_float(),
+                IntegerReduce { .. } => dt.is_integer(),
+                BoolReduce { .. } => dt == DType::Bool,
+                _ => false,
+            }) {
+                return Err(bad("reduction dtype mismatch"));
+            }
+            let s = reduce(&a.shape, *axis)?;
+            let width = axis.map(|i| a.shape[i]).unwrap_or(a.elements);
+            let extreme = matches!(
+                op,
+                FloatReduce {
+                    op: crate::FloatReduce::Min | crate::FloatReduce::Max,
+                    ..
+                } | IntegerReduce {
+                    op: crate::IntegerReduce::Min | crate::IntegerReduce::Max,
+                    ..
+                }
+            );
+            if extreme && width == 0 && Layout::checked_numel(&s)? > 0 {
+                return Err(bad("empty extrema have no identity"));
+            }
+            (s, dt)
+        }
+        FloatMatmul => {
+            let b = args[1];
+            if !dt.is_float()
+                || dt != b.dtype
+                || a.shape.len() != 2
+                || b.shape.len() != 2
+                || a.shape[1] != b.shape[0]
+            {
+                return Err(bad(
+                    "float matmul requires same dtype rank-two compatible operands",
+                ));
+            }
+            (vec![a.shape[0], b.shape[1]], dt)
+        }
+        Cast { to, mode } => {
+            if !cast_allowed(dt, *to, *mode) {
+                return Err(bad("unsupported explicit cast mode/dtype pair"));
+            }
+            (a.shape.clone(), *to)
+        }
+        Gather { axis } => {
+            let b = args[1];
+            index_check(a, b, *axis)?;
+            (b.shape.clone(), dt)
+        }
+        IntegerScatterAdd { axis, .. } | FloatScatterAdd { axis } | ScatterSet { axis } => {
+            let b = args[1];
+            let c = args[2];
+            index_check(a, b, *axis)?;
+            if c.dtype != dt || b.shape != c.shape {
+                return Err(bad("scatter source dtype/shape mismatch"));
+            }
+            if !(match op {
+                IntegerScatterAdd { .. } => dt.is_integer(),
+                FloatScatterAdd { .. } => dt.is_float(),
+                ScatterSet { .. } => dt.is_integer() || dt == DType::Bool,
+                _ => false,
+            }) {
+                return Err(bad("scatter dtype mismatch"));
+            }
+            (a.shape.clone(), dt)
+        }
+        Reshape { shape } => {
+            if Layout::checked_numel(shape)? != a.elements {
+                return Err(bad("reshape changes element count"));
+            }
+            (shape.clone(), dt)
+        }
+        Permute { axes } => {
+            if axes.len() != a.shape.len() {
+                return Err(bad("permutation rank mismatch"));
+            }
+            let mut seen = vec![false; axes.len()];
+            let mut s = Vec::with_capacity(axes.len());
+            for &i in axes {
+                if i >= axes.len() || seen[i] {
+                    return Err(bad("invalid permutation"));
+                }
+                seen[i] = true;
+                s.push(a.shape[i]);
+            }
+            (s, dt)
+        }
+        Broadcast { shape } => {
+            if shape.len() > l.max_rank
+                || shape.len() < a.shape.len()
+                || broadcast(&a.shape, shape)? != *shape
+            {
+                return Err(bad("invalid broadcast target"));
+            }
+            (shape.clone(), dt)
+        }
+    };
+    info(shape, dtype, l)
+}
+pub fn validate(g: &Graph, l: &Limits) -> Result<ValidatedGraph> {
+    if g.version != 1 {
+        return Err(bad("unsupported typed graph version"));
+    }
+    if g.inputs.len() > l.max_inputs
+        || g.nodes.len() > l.max_nodes
+        || g.outputs.len() > l.max_outputs
+        || g.outputs.is_empty()
+    {
+        return Err(bad("graph count limit or empty outputs"));
+    }
+    let mut ids = BTreeSet::new();
+    let mut values = BTreeMap::new();
+    let mut total = 0;
+    for i in &g.inputs {
+        id_valid(&i.id, l)?;
+        if !ids.insert(i.id.clone()) {
+            return Err(bad("duplicate id"));
+        }
+        let v = info(i.shape.clone(), i.dtype, l)?;
+        if let Some(d) = &i.constant {
+            data_valid(d, &v)?;
+        }
+        add_budget(&mut total, &v, l)?;
+        values.insert(i.id.clone(), v);
+    }
+    let mut node_ids = BTreeMap::new();
+    for (i, n) in g.nodes.iter().enumerate() {
+        id_valid(&n.id, l)?;
+        if !ids.insert(n.id.clone()) {
+            return Err(bad("duplicate id"));
+        }
+        node_ids.insert(n.id.clone(), i);
+    }
+    let mut degree = vec![0usize; g.nodes.len()];
+    let mut children = vec![Vec::new(); g.nodes.len()];
+    let mut edges = 0usize;
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.inputs.len() != arity(&n.op) {
+            return Err(bad(format!("node {} arity mismatch", n.id)));
+        }
+        edges = edges
+            .checked_add(n.inputs.len())
+            .ok_or_else(|| bad("edge count overflow"))?;
+        if edges > l.max_edges {
+            return Err(bad("edge limit exceeded"));
+        }
+        for id in &n.inputs {
+            if let Some(&j) = node_ids.get(id) {
+                degree[i] += 1;
+                children[j].push(i);
+            } else if !values.contains_key(id) {
+                return Err(bad(format!("missing input {id}")));
+            }
+        }
+    }
+    let mut outputs = BTreeSet::new();
+    for id in &g.outputs {
+        if !ids.contains(id) || !outputs.insert(id) {
+            return Err(bad("missing or duplicate output"));
+        }
+    }
+    let mut ready: BTreeSet<_> = degree
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| if d == 0 { Some(i) } else { None })
+        .collect();
+    let mut order = Vec::with_capacity(g.nodes.len());
+    while let Some(i) = ready.pop_first() {
+        let n = &g.nodes[i];
+        let args: Vec<_> = n.inputs.iter().map(|id| &values[id]).collect();
+        let v = infer(&n.op, &args, l).map_err(|e| bad(format!("node {}: {e}", n.id)))?;
+        add_budget(&mut total, &v, l)?;
+        values.insert(n.id.clone(), v);
+        order.push(i);
+        for &j in &children[i] {
+            degree[j] -= 1;
+            if degree[j] == 0 {
+                ready.insert(j);
+            }
+        }
+    }
+    if order.len() != g.nodes.len() {
+        return Err(bad("graph cycle"));
+    }
+    Ok(ValidatedGraph {
+        graph: g.clone(),
+        values,
+        order,
+        logical_bytes: total,
+    })
+}

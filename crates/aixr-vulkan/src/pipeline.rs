@@ -19,6 +19,8 @@ pub(crate) enum Kernel {
     CheckIndices,
     Indexing,
     ScatterAdd,
+    Conv2d,
+    Pool2d,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -38,6 +40,8 @@ impl Kernel {
             Self::CheckIndices => include_bytes!("../shaders/spv/check_indices.comp.spv"),
             Self::Indexing => include_bytes!("../shaders/spv/indexing.comp.spv"),
             Self::ScatterAdd => include_bytes!("../shaders/spv/scatter_add.comp.spv"),
+            Self::Conv2d => include_bytes!("../shaders/spv/conv2d.comp.spv"),
+            Self::Pool2d => include_bytes!("../shaders/spv/pool2d.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {
@@ -45,6 +49,7 @@ impl Kernel {
             Self::Attention => 6,
             Self::QuantizedMatmul => 5,
             Self::ScatterAdd => 5,
+            Self::Conv2d => 5,
             _ => 4,
         }
     }
@@ -307,6 +312,8 @@ mod tests {
             Kernel::CheckIndices,
             Kernel::Indexing,
             Kernel::ScatterAdd,
+            Kernel::Conv2d,
+            Kernel::Pool2d,
         ] {
             assert!(parse_spirv(kernel.code()).unwrap().len() > 5);
         }
