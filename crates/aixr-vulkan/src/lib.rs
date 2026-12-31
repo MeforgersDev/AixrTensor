@@ -12,6 +12,7 @@ mod context;
 mod error;
 mod indexing;
 mod instance;
+mod ledger;
 mod memory;
 mod pipeline;
 mod quantized;
@@ -27,6 +28,7 @@ pub use indexing::{AxisShape, GpuIndices};
 pub use instance::{
     enumerate_devices, AdapterKind, AdapterPolicy, AdapterSelector, DeviceInfo, MemoryHeap,
 };
+pub use ledger::{MemoryBudget, MemoryCategoryUsage, MemoryUsage};
 pub use memory::{GpuBuffer, GpuMask};
 pub use quantized::GpuQuantizedWeights;
 pub use transfer::{TransferAdapter, TransferBudget, TransferPath, TransferReport};

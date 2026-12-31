@@ -1,0 +1,11 @@
+[package]
+name = "aixr-text-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+[dependencies]
+aixr-compact-decoder = { path = "../aixr-compact-decoder" }
+aixr-tokenizer = { path = "../aixr-tokenizer" }
+aixr-gguf = { path = "../aixr-gguf" }
+[dev-dependencies]
+aixr-model-loader = { path = "../aixr-model-loader" }

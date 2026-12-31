@@ -10,6 +10,7 @@ pub(crate) struct Allocation {
     pub(crate) bytes: vk::DeviceSize,
     pub(crate) allocation_bytes: vk::DeviceSize,
     flags: vk::MemoryPropertyFlags,
+    reservation: crate::ledger::Reservation,
 }
 
 impl Allocation {
@@ -19,6 +20,7 @@ impl Allocation {
         usage: vk::BufferUsageFlags,
         required: vk::MemoryPropertyFlags,
         preferred: vk::MemoryPropertyFlags,
+        category: crate::ledger::Category,
     ) -> Result<Self> {
         ctx.check_health()?;
         if bytes == 0 {
@@ -49,6 +51,15 @@ impl Allocation {
                 });
             }
         };
+        let mut reservation = match ctx.ledger.reserve(category, requirements.size) {
+            Ok(value) => value,
+            Err(err) => {
+                if ctx.may_destroy() {
+                    unsafe { ctx.device.destroy_buffer(buffer, None) };
+                }
+                return Err(err);
+            }
+        };
         let allocate_info = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(memory_type_index);
@@ -67,9 +78,12 @@ impl Allocation {
                     ctx.device.destroy_buffer(buffer, None);
                     ctx.device.free_memory(memory, None);
                 }
+            } else {
+                reservation.retain();
             }
             return Err(Error::vk("vkBindBufferMemory", e));
         }
+        reservation.commit();
         Ok(Self {
             ctx,
             buffer,
@@ -77,6 +91,7 @@ impl Allocation {
             bytes,
             allocation_bytes: requirements.size,
             flags,
+            reservation,
         })
     }
 
@@ -89,9 +104,20 @@ impl Allocation {
                 | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::empty(),
+            crate::ledger::Category::Tensor,
         )
     }
 
+    pub(crate) fn parameter_storage(ctx: Arc<Context>, bytes: u64) -> Result<Self> {
+        Self::new(
+            ctx,
+            bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+            crate::ledger::Category::Parameter,
+        )
+    }
     pub(crate) fn staging(
         ctx: Arc<Context>,
         bytes: u64,
@@ -103,6 +129,7 @@ impl Allocation {
             usage,
             vk::MemoryPropertyFlags::HOST_VISIBLE,
             vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+            crate::ledger::Category::Staging,
         )
     }
 
@@ -246,6 +273,8 @@ impl Drop for Allocation {
                 self.ctx.device.destroy_buffer(self.buffer, None);
                 self.ctx.device.free_memory(self.memory, None);
             }
+        } else {
+            self.reservation.retain();
         }
     }
 }

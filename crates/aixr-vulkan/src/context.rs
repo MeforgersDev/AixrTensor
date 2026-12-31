@@ -27,6 +27,7 @@ fn allocate_session_id() -> Result<u64> {
 
 pub(crate) struct Context {
     pub(crate) session_id: u64,
+    pub(crate) ledger: Arc<crate::ledger::MemoryLedger>,
     // Instance retained until device/dispatch-table destruction.
     pub(crate) instance: Option<Arc<InstanceState>>,
     pub(crate) device: Device,
@@ -38,7 +39,11 @@ pub(crate) struct Context {
     health: AtomicU8,
 }
 impl Context {
-    pub(crate) fn new(selector: AdapterSelector, policy: AdapterPolicy) -> Result<Arc<Self>> {
+    pub(crate) fn new(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+    ) -> Result<Arc<Self>> {
         let session_id = allocate_session_id()?;
         let instance = InstanceState::new()?;
         let devices = instance.enumerate()?;
@@ -104,8 +109,10 @@ impl Context {
                 return Err(Error::vk("vkCreateCommandPool", err));
             }
         };
+        let ledger = crate::ledger::MemoryLedger::new(budget, info.max_memory_allocation_count);
         Ok(Arc::new(Self {
             session_id,
+            ledger,
             instance: Some(instance),
             device,
             info,

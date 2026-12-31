@@ -156,3 +156,18 @@ source level and an actual native ORT 1.22.0 CPU session executed equivalent
 2×2 F32 reference model fixtures. Add [6,8,10,12] and MatMul [19,22,43,50]
 match actual Aixr graph C session/golden values. No provider, async, GPU
 C session or arbitrary ONNX model compatibility is claimed.
+
+## Integrated runtime and native generation/training
+
+| Area | Reference/code scope | Executed evidence |
+|---|---|---|
+| Vulkan graph lowering | [graph capabilities](../crates/aixr-graph/CAPABILITIES.md), prior pinned ggml Vulkan indexing review | Actual resident 15-node graph, 22 dispatches, 200 input/index bytes (148 index metadata), 356 download bytes (28 validation); independent oracle exact. 24 repeated multi-rank graph shape/axis/broadcast fixtures. No intermediate tensor readback. |
+| Persistent registered runtime | [runtime](../crates/aixr-runtime/README.md), native graph sessions and arena execution | Real runtime queued repeated Vulkan jobs with 56,0,24,24,24 B input uploads, 15 dispatches, mathematical parity and cancellation/ownership. Opt-in prepared CPU jobs reuse one structural graph/arena under explicit bounds, actual allocation IDs and inputs staged fresh. |
+| Native allocation ledger | [device memory budgets](../crates/aixr-vulkan/DEVICE_MEMORY_BUDGETS.md), pinned ggml/Vulkan source | Software 257-F32 actual driver allocation 1,028 B device +1,028 B staging, peak 2,056 B; clone final release/re-admission, bounded concurrency and rejected pre-transfer destination budget. Graph cache example actual live 56 B, peak 120 B, clear releases native allocations. Not physical free VRAM. |
+| CPU graph prepared execution | [parallel arena](../crates/aixr-execution-plan/PARALLEL.md), prior Candle BarrierPool/source review | Persistent arena and actual CpuPool reused, example 112 B physical arena, four lifetime allocations, zero new per run, independent output check; no blanket speed claim. |
+| Text runtime | [native text generation](../crates/aixr-text-runtime/README.md), supported explicit Aixr GGUF dialect | Same-file tokenizer and compact matrices actual CLI, prompt ab→[256]→[120,120,120] xxx, same-token dense/compact logits exact. Matrix packed 17,500 B, norms 384 B, dense equivalent 95,360 B, not RSS. Trained external model inference NOT_RUN. |
+| Training | [native training runtime](../crates/aixr-training-runtime/REFERENCES.md), pinned PyTorch Adam source | 161 native AdamW steps fixed dataset MSE 0.403038955→0.000260194; saved/recomputed state exact. 640-byte checkpoint resumes 130 steps bitwise. Independent finite differences max 3.909e-12. External end-to-end training NOT_RUN. |
+| Async runtime C ABI | [runtime C ABI report](../crates/aixr-runtime-capi/REFERENCE_COMPARISON.md), [ORT RunAsync C source](https://github.com/microsoft/onnxruntime/blob/f217402897f40ebba457e2421bc0a4702771968e/onnxruntime/core/session/onnxruntime_c_api.cc) MIT | Actual native C asynchronous session/jobs, timeouts/cancel/ownership and official native ORT RunAsync real callback CPU fixture: Add [6,8,10,12], MatMul [19,22,43,50] exact. 29 exported native async C functions; no GPU/provider or Windows C qualification. |
+
+All source comparisons, actual external comparisons, mathematical oracles,
+software device execution and physical hardware gates remain distinct.

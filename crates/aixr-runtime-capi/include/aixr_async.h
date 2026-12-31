@@ -1,0 +1,93 @@
+#ifndef AIXR_ASYNC_RUNTIME_C_API_H
+#define AIXR_ASYNC_RUNTIME_C_API_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* ABI 1.0 native asynchronous CPU runtime. Tokens are distinct opaque structs,
+ * never Rust addresses. A runtime owns sessions and jobs; a taken result
+ * independently owns immutable pooled output storage and survives job/session/
+ * runtime release. Release owning tokens explicitly; no caller memory retained
+ * across submit. Foreign caller guarantees actual type-aligned readable and
+ * writable ranges, nonoverlap, initialization and lifetime. The ABI checks
+ * null/alignment/count/address math, not arbitrary foreign pointer validity.
+ */
+typedef struct{uint64_t token;} aixr_async_runtime_t;
+typedef struct{uint64_t token;} aixr_async_session_t;
+typedef struct{uint64_t token;} aixr_async_job_t;
+typedef struct{uint64_t token;} aixr_async_result_t;
+typedef int32_t aixr_async_status_t;
+enum{
+    AIXR_ASYNC_OK=0,AIXR_ASYNC_NULL=1,AIXR_ASYNC_INVALID=2,AIXR_ASYNC_HANDLE=3,
+    AIXR_ASYNC_FOREIGN=4,AIXR_ASYNC_PARSE=5,AIXR_ASYNC_VALIDATION=6,AIXR_ASYNC_LIMIT=7,
+    AIXR_ASYNC_UNSUPPORTED=8,AIXR_ASYNC_BUSY=9,AIXR_ASYNC_TIMEOUT=10,AIXR_ASYNC_NOT_TERMINAL=11,
+    AIXR_ASYNC_NO_RESULT=12,AIXR_ASYNC_ALREADY_TAKEN=13,AIXR_ASYNC_BOUNDS=14,AIXR_ASYNC_DTYPE=15,
+    AIXR_ASYNC_TOO_SMALL=16,AIXR_ASYNC_OVERFLOW=17,AIXR_ASYNC_EXECUTION=18,AIXR_ASYNC_MEMORY=19,
+    AIXR_ASYNC_SHUTDOWN=20,AIXR_ASYNC_ABI_MISMATCH=21,AIXR_ASYNC_PANIC=22,AIXR_ASYNC_INTERNAL=23
+};
+enum{AIXR_ASYNC_CPU=1};
+enum{AIXR_ASYNC_F32=1,AIXR_ASYNC_F64=2};
+enum{AIXR_ASYNC_NONE=0,AIXR_ASYNC_JSON=1,AIXR_ASYNC_SAFETENSORS=2};
+enum{AIXR_ASYNC_QUEUED=1,AIXR_ASYNC_RUNNING=2,AIXR_ASYNC_SUCCEEDED=3,AIXR_ASYNC_FAILED=4,AIXR_ASYNC_CANCELLED=5};
+enum{AIXR_ASYNC_CANCELLED_QUEUED=1,AIXR_ASYNC_CANCEL_REQUESTED=2,AIXR_ASYNC_ALREADY_TERMINAL=3};
+enum{AIXR_ASYNC_NODE_ID=1,AIXR_ASYNC_NODE_OPERATION=2,AIXR_ASYNC_NODE_BACKEND=3,AIXR_ASYNC_NODE_DEVICE=4,AIXR_ASYNC_NODE_TIMING_SCOPE=5};
+typedef struct{
+    size_t struct_size,host_pool_budget_bytes,workers,max_inflight,max_session_inflight,max_sessions,max_events,max_output_handles;
+    size_t max_graph_bytes,max_input_bytes,max_header_bytes,max_inputs,max_nodes,max_outputs,max_rank,max_dim,max_elements,max_total_elements;
+    uint64_t max_scalar_work;size_t max_graph_logical_bytes;
+} aixr_async_config_t;
+typedef struct{
+    size_t queued,running,inflight,sessions,closing_sessions,event_records,outputs,reserved_output_handles;
+    uint64_t completed_jobs,failed_jobs,cancelled_jobs,rejected_submissions;
+    size_t host_charged_bytes,host_physical_capacity_bytes,host_cached_capacity_bytes,host_live_capacity_bytes,host_reserved_charge_bytes;
+    uint8_t dispatch_paused;
+} aixr_async_runtime_info_t;
+typedef struct{
+    uint32_t phase,backend;int32_t failure_status;size_t output_count,node_count;
+    uint8_t cancel_requested,has_started,has_finished,has_graph_wall;
+    uint64_t submitted_ns,admitted_ns,started_ns,finished_ns,graph_wall_ns;
+    size_t input_capacity_bytes,output_capacity_bytes,admission_charge_bytes,graph_logical_bytes;
+} aixr_async_job_info_t;
+typedef struct{uint32_t dtype;size_t rank,elements,logical_bytes,capacity_bytes;} aixr_async_output_info_t;
+typedef struct{uint64_t actual_host_wall_ns;} aixr_async_node_info_t;
+
+uint32_t aixr_async_abi_version(void);
+aixr_async_status_t aixr_async_last_error_code(void);
+aixr_async_status_t aixr_async_last_error_message(char *out,size_t capacity,size_t *needed);
+aixr_async_status_t aixr_async_config_default(aixr_async_config_t *out);
+aixr_async_status_t aixr_async_runtime_create(const aixr_async_config_t *config,aixr_async_runtime_t *out);
+aixr_async_status_t aixr_async_runtime_destroy(aixr_async_runtime_t runtime);
+aixr_async_status_t aixr_async_runtime_info(aixr_async_runtime_t runtime,aixr_async_runtime_info_t *out);
+aixr_async_status_t aixr_async_runtime_validate_accounting(aixr_async_runtime_t runtime);
+aixr_async_status_t aixr_async_runtime_purge(aixr_async_runtime_t runtime,size_t *out);
+aixr_async_status_t aixr_async_runtime_pause(aixr_async_runtime_t runtime);
+aixr_async_status_t aixr_async_runtime_resume(aixr_async_runtime_t runtime);
+aixr_async_status_t aixr_async_session_open(aixr_async_runtime_t runtime,aixr_async_session_t *out);
+aixr_async_status_t aixr_async_session_close(aixr_async_runtime_t runtime,aixr_async_session_t session);
+aixr_async_status_t aixr_async_submit(aixr_async_runtime_t runtime,aixr_async_session_t session,uint32_t backend,
+    const uint8_t *graph,size_t graph_len,uint32_t format,const uint8_t *input,size_t input_len,aixr_async_job_t *out);
+/* wait timeout is only a wait boundary. Cancel running work is cooperative. */
+aixr_async_status_t aixr_async_job_poll(aixr_async_runtime_t runtime,aixr_async_session_t session,aixr_async_job_t job,aixr_async_job_info_t *out);
+aixr_async_status_t aixr_async_job_wait(aixr_async_runtime_t runtime,aixr_async_session_t session,aixr_async_job_t job,uint64_t timeout_ms,aixr_async_job_info_t *out);
+aixr_async_status_t aixr_async_job_cancel(aixr_async_runtime_t runtime,aixr_async_session_t session,aixr_async_job_t job,uint32_t *out);
+aixr_async_status_t aixr_async_job_error(aixr_async_runtime_t runtime,aixr_async_session_t session,aixr_async_job_t job,char *out,size_t capacity,size_t *needed);
+aixr_async_status_t aixr_async_job_take_result(aixr_async_runtime_t runtime,aixr_async_session_t session,aixr_async_job_t job,aixr_async_result_t *out);
+aixr_async_status_t aixr_async_job_release(aixr_async_runtime_t runtime,aixr_async_session_t session,aixr_async_job_t job);
+aixr_async_status_t aixr_async_result_release(aixr_async_result_t result);
+aixr_async_status_t aixr_async_result_info(aixr_async_result_t result,aixr_async_job_info_t *out);
+aixr_async_status_t aixr_async_result_output_info(aixr_async_result_t result,size_t index,aixr_async_output_info_t *out);
+/* Names/node strings/error text include NUL. All array getters accept
+ * (NULL,0,&needed) length query; too-small output untouched except needed.
+ * Typed copies require exact dtype. Node timing is actual CPU host-wall.
+ */
+aixr_async_status_t aixr_async_result_output_name(aixr_async_result_t result,size_t index,char *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_result_output_shape(aixr_async_result_t result,size_t index,size_t *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_result_read_f32(aixr_async_result_t result,size_t index,float *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_result_read_f64(aixr_async_result_t result,size_t index,double *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_result_node_info(aixr_async_result_t result,size_t index,aixr_async_node_info_t *out);
+aixr_async_status_t aixr_async_result_node_string(aixr_async_result_t result,size_t index,uint32_t field,char *out,size_t cap,size_t *needed);
+#ifdef __cplusplus
+}
+#endif
+#endif

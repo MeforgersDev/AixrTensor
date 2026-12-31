@@ -7,6 +7,12 @@ use aixr_graph::{
 };
 use aixr_memory::{Buffer, BufferPool, PoolConfig, Request};
 use serde::Serialize;
+mod parallel;
+pub use aixr_cpu_executor::{CancellationToken, PoolConfig as WorkerConfig};
+pub use parallel::{
+    ParallelConfig, ParallelEvidence, ParallelNodeTrace, ParallelReport, PreparedExecution,
+    WorkerEvidence,
+};
 use std::{collections::BTreeMap, error::Error, fmt, time::Instant};
 
 #[derive(Debug)]

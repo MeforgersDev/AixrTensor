@@ -169,8 +169,16 @@ impl VulkanBackend {
         Self::open(AdapterSelector::Index(adapter_index), policy)
     }
     pub fn open(selector: AdapterSelector, policy: AdapterPolicy) -> Result<Self> {
+        Self::open_with_memory_budget(selector, policy, crate::MemoryBudget::UNLIMITED)
+    }
+    /// Open an independent native session with explicit buffer-allocation ceilings.
+    pub fn open_with_memory_budget(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+    ) -> Result<Self> {
         Ok(Self {
-            ctx: Context::new(selector, policy)?,
+            ctx: Context::new(selector, policy, budget)?,
             pipelines: Arc::new(Mutex::new(HashMap::new())),
             stats: Arc::new(Stats::default()),
         })
@@ -199,6 +207,10 @@ impl VulkanBackend {
     }
     pub fn info(&self) -> &DeviceInfo {
         &self.ctx.info
+    }
+    /// Consistent snapshot of native VkBuffer memory allocations and reservations.
+    pub fn memory_usage(&self) -> crate::MemoryUsage {
+        self.ctx.ledger.snapshot()
     }
     pub fn stats(&self) -> ExecutionStats {
         self.stats.snapshot()
@@ -410,7 +422,7 @@ impl VulkanBackend {
             return Err(Error::Internal("empty kernel parameters".into()));
         }
         let bytes = memory::f32_buffer_bytes(params.len(), self.info().max_storage_buffer_range)?;
-        let dest = Allocation::device_storage(self.ctx.clone(), bytes)?;
+        let dest = Allocation::parameter_storage(self.ctx.clone(), bytes)?;
         let mut staging =
             Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
         staging.write_u32(params)?;

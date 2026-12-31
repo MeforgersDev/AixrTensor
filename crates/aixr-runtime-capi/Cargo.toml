@@ -1,0 +1,15 @@
+[package]
+name = "aixr-runtime-capi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MeforgersDev/AixrTensor"
+description = "Native asynchronous CPU runtime sessions, jobs and result ownership for C"
+
+[lib]
+crate-type = ["rlib","cdylib","staticlib"]
+
+[dependencies]
+aixr-runtime = { path = "../aixr-runtime" }
+aixr-graph = { path = "../aixr-graph" }
+aixr-memory = { path = "../aixr-memory" }

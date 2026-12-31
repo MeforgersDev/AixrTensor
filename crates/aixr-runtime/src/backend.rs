@@ -1,15 +1,69 @@
-//! Internal strict native dispatch boundary. Each registered Vulkan job uses its
-//! own synchronous graph context because the graph executor owns that context.
+//! Strict native dispatch. Registered Vulkan devices own bounded persistent contexts.
 #[cfg(feature = "vulkan")]
 use crate::VulkanDeviceConfig;
-use crate::{Error, Result, VulkanAdapterInfo, VulkanExecutionTrace};
+use crate::{Error, Result, VulkanAdapterInfo, VulkanContextStats, VulkanExecutionTrace};
 use aixr_graph::schema::TensorSet;
 use aixr_graph::{Graph, Limits, RunReport};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) struct JobCancellation {
+    pub(crate) cpu_token: aixr_execution_plan::CancellationToken,
+    flag: AtomicBool,
+    #[cfg(feature = "vulkan")]
+    token: aixr_graph::vulkan::CancellationToken,
+}
+impl JobCancellation {
+    pub fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            cpu_token: aixr_execution_plan::CancellationToken::new(),
+            #[cfg(feature = "vulkan")]
+            token: aixr_graph::vulkan::CancellationToken::new(),
+        }
+    }
+    pub fn requested(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+    pub fn cancel(&self) {
+        self.cpu_token.cancel();
+        self.flag.store(true, Ordering::Release);
+        #[cfg(feature = "vulkan")]
+        self.token.cancel();
+    }
+}
+pub(crate) struct DispatchOutcome {
+    pub cpu_arena: Option<crate::CpuArenaTrace>,
+    pub report: Option<RunReport>,
+    pub trace: Option<VulkanExecutionTrace>,
+    pub failure: Option<Error>,
+    pub cancelled: bool,
+}
 pub(crate) trait GraphBackend: Send + Sync {
     fn dispatch(&self, graph: &Graph, inputs: &TensorSet, limits: &Limits) -> Result<RunReport>;
-    fn vulkan_trace(&self, _report: &RunReport) -> Result<Option<VulkanExecutionTrace>> {
-        Ok(None)
+    fn dispatch_job(
+        &self,
+        graph: &Graph,
+        inputs: &TensorSet,
+        limits: &Limits,
+        _owner: Option<crate::SessionId>,
+        _cancel: &JobCancellation,
+    ) -> Result<DispatchOutcome> {
+        Ok(DispatchOutcome {
+            cpu_arena: None,
+            report: Some(self.dispatch(graph, inputs, limits)?),
+            trace: None,
+            failure: None,
+            cancelled: false,
+        })
+    }
+    fn preserves_inline(&self) -> bool {
+        false
+    }
+    fn vulkan_statistics(&self) -> Result<Vec<VulkanContextStats>> {
+        Err(Error::UnsupportedDevice("not a Vulkan device".into()))
+    }
+    fn clear_vulkan_cache(&self) -> Result<()> {
+        Err(Error::UnsupportedDevice("not a Vulkan device".into()))
     }
 }
 pub(crate) struct NativeCpu;
@@ -117,18 +171,133 @@ fn uuid_bytes(text: &str) -> Result<[u8; 16]> {
 }
 #[cfg(feature = "vulkan")]
 pub(crate) struct NativeVulkan {
-    pub config: VulkanDeviceConfig,
-    pub adapter: VulkanAdapterInfo,
+    adapter: VulkanAdapterInfo,
+    contexts: Vec<aixr_graph::vulkan::VulkanGraphSession>,
+    // Scheduler admits at most max_contexts active jobs; still enforce
+    // ownership locally so every native session has one exclusive lease.
+    available: std::sync::Mutex<Vec<usize>>,
+    wake: std::sync::Condvar,
+}
+#[cfg(feature = "vulkan")]
+struct ContextLease<'a> {
+    owner: &'a NativeVulkan,
+    index: usize,
+}
+#[cfg(feature = "vulkan")]
+impl Drop for ContextLease<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut free) = self.owner.available.lock() {
+            free.push(self.index);
+            self.owner.wake.notify_one();
+        }
+    }
+}
+#[cfg(feature = "vulkan")]
+fn graph_error(e: aixr_graph::GraphError) -> Error {
+    match e {
+        aixr_graph::GraphError::Unsupported(s) => Error::GraphUnsupported(s),
+        aixr_graph::GraphError::AdapterIdentity(s) => Error::AdapterChanged(s),
+        e => Error::GraphExecution(e.to_string()),
+    }
+}
+#[cfg(feature = "vulkan")]
+fn counters(s: aixr_graph::vulkan::StatsSnapshot) -> crate::VulkanCounters {
+    crate::VulkanCounters {
+        dispatches: s.dispatches,
+        tensor_upload_bytes: s.tensor_upload_bytes,
+        parameter_upload_bytes: s.parameter_upload_bytes,
+        download_bytes: s.download_bytes,
+        validation_download_bytes: s.validation_download_bytes,
+        submissions: s.submissions,
+        host_submit_wait_ns: s.host_submit_wait_ns,
+    }
+}
+#[cfg(feature = "vulkan")]
+fn cache(s: aixr_graph::vulkan::CacheReport) -> crate::VulkanCacheTrace {
+    crate::VulkanCacheTrace {
+        hits: s.hits,
+        misses: s.misses,
+        evictions: s.evictions,
+        retained_entries: s.retained_entries,
+        retained_device_logical_bytes: s.retained_device_logical_bytes,
+        retained_host_key_bytes: s.retained_host_key_bytes,
+    }
 }
 #[cfg(feature = "vulkan")]
 impl NativeVulkan {
-    fn confirm_identity(&self) -> Result<()> {
-        let current = select_vulkan(&self.config, &enumerate_vulkan_adapters()?)?;
-        if current != self.adapter {
-            return Err(Error::AdapterChanged(format!(
-                "registered adapter {}",
-                self.adapter.uuid
-            )));
+    pub fn open(config: &VulkanDeviceConfig, adapter: VulkanAdapterInfo) -> Result<Self> {
+        use aixr_graph::vulkan::{SessionSelector, VulkanGraphSession};
+        let uuid = uuid_bytes(&adapter.uuid)?;
+        let mut contexts = Vec::with_capacity(config.max_contexts);
+        for _ in 0..config.max_contexts {
+            let budget = config.device_memory_budget_per_context.map_or(
+                aixr_vulkan::MemoryBudget::UNLIMITED,
+                |b| aixr_vulkan::MemoryBudget {
+                    max_device_bytes: b.max_device_bytes,
+                    max_staging_bytes: b.max_staging_bytes,
+                    max_total_bytes: b.max_total_bytes,
+                    max_allocations: b.max_allocations,
+                },
+            );
+            let context = VulkanGraphSession::open_with_memory_budget(
+                SessionSelector::ExpectedUuid {
+                    index: adapter.adapter_index,
+                    uuid,
+                },
+                config.allow_software,
+                config.constant_cache_bytes_per_context,
+                config.constant_cache_entries_per_context,
+                budget,
+            )
+            .map_err(graph_error)?;
+            let observed = context.statistics().map_err(graph_error)?.adapter;
+            Self::verify_identity(&adapter, &observed)?;
+            contexts.push(context);
+        }
+        Ok(Self {
+            adapter,
+            contexts,
+            available: std::sync::Mutex::new((0..config.max_contexts).rev().collect()),
+            wake: std::sync::Condvar::new(),
+        })
+    }
+    fn acquire(&self, cancel: &JobCancellation) -> Result<Option<ContextLease<'_>>> {
+        let mut free = self
+            .available
+            .lock()
+            .map_err(|_| Error::Internal("Vulkan context lease lock poisoned"))?;
+        loop {
+            if cancel.requested() {
+                return Ok(None);
+            }
+            if let Some(index) = free.pop() {
+                return Ok(Some(ContextLease { owner: self, index }));
+            }
+            // Defensive timed wait allows cancellation even if admission
+            // is bypassed internally. Normal scheduler never overcommits.
+            free = self
+                .wake
+                .wait_timeout(free, std::time::Duration::from_millis(10))
+                .map_err(|_| Error::Internal("Vulkan context lease lock poisoned"))?
+                .0;
+        }
+    }
+    fn verify_identity(
+        expected: &VulkanAdapterInfo,
+        a: &aixr_graph::execute::VulkanAdapterReport,
+    ) -> Result<()> {
+        if a.uuid != expected.uuid
+            || a.name != expected.name
+            || a.kind != expected.kind
+            || a.vendor_id != expected.vendor_id
+            || a.device_id != expected.device_id
+            || a.api_version != expected.api_version
+            || a.driver_version != expected.driver_version
+            || a.physical_gpu != expected.physical_gpu
+        {
+            return Err(Error::AdapterChanged(
+                "persistent logical context identity differs from registered adapter".into(),
+            ));
         }
         Ok(())
     }
@@ -143,56 +312,136 @@ impl NativeVulkan {
             .vulkan
             .as_ref()
             .ok_or(Error::Internal("Vulkan execution stats absent"))?;
-        let a = &r.adapter;
-        let expected = &self.adapter;
-        if a.uuid != expected.uuid
-            || a.name != expected.name
-            || a.kind != expected.kind
-            || a.vendor_id != expected.vendor_id
-            || a.device_id != expected.device_id
-            || a.api_version != expected.api_version
-            || a.driver_version != expected.driver_version
-            || a.physical_gpu != expected.physical_gpu
-        {
-            return Err(Error::AdapterChanged(
-                "execution report identity differs from registered adapter".into(),
-            ));
-        }
-        Ok(())
+        Self::verify_identity(&self.adapter, &r.adapter)
     }
 }
 #[cfg(feature = "vulkan")]
 impl GraphBackend for NativeVulkan {
     fn dispatch(&self, graph: &Graph, inputs: &TensorSet, limits: &Limits) -> Result<RunReport> {
-        self.confirm_identity()?;
-        let report = aixr_graph::vulkan::execute_vulkan_expected(
-            graph,
-            inputs,
-            limits,
-            self.adapter.adapter_index,
-            self.config.allow_software,
-            uuid_bytes(&self.adapter.uuid)?,
-        )
-        .map_err(|e| match e {
-            aixr_graph::GraphError::Unsupported(s) => Error::GraphUnsupported(s),
-            aixr_graph::GraphError::AdapterIdentity(s) => Error::AdapterChanged(s),
-            e => Error::GraphExecution(e.to_string()),
-        })?;
-        self.verify_report(&report)?;
-        Ok(report)
+        let r = self.dispatch_job(graph, inputs, limits, None, &JobCancellation::new())?;
+        if let Some(e) = r.failure {
+            return Err(e);
+        }
+        r.report
+            .ok_or(Error::Internal("Vulkan job did not produce report"))
     }
-    fn vulkan_trace(&self, report: &RunReport) -> Result<Option<VulkanExecutionTrace>> {
-        self.verify_report(report)?;
-        let r = report.vulkan.as_ref().expect("verified Vulkan report");
-        Ok(Some(VulkanExecutionTrace {
+    fn preserves_inline(&self) -> bool {
+        true
+    }
+    fn dispatch_job(
+        &self,
+        graph: &Graph,
+        inputs: &TensorSet,
+        limits: &Limits,
+        _owner: Option<crate::SessionId>,
+        cancel: &JobCancellation,
+    ) -> Result<DispatchOutcome> {
+        use aixr_graph::vulkan::{JobStatus, SessionState};
+        let Some(lease) = self.acquire(cancel)? else {
+            return Ok(DispatchOutcome {
+                cpu_arena: None,
+                report: None,
+                trace: None,
+                failure: None,
+                cancelled: true,
+            });
+        };
+        let job = self.contexts[lease.index]
+            .run(graph, inputs, limits, &cancel.token)
+            .map_err(graph_error)?;
+        if let Some(report) = &job.report {
+            self.verify_report(report)?;
+        }
+        let trace = job.counters_delta.map(|d| VulkanExecutionTrace {
+            context_index: lease.index,
+            context_job_id: job.id,
+            context_terminal: job.state_after == SessionState::Terminal,
+            before: counters(job.counters_before),
+            after: counters(job.counters_after),
+            cache: cache(job.cache),
             adapter: self.adapter.clone(),
-            dispatches: r.dispatches,
-            tensor_upload_bytes: r.tensor_upload_bytes,
-            parameter_upload_bytes: r.parameter_upload_bytes,
-            download_bytes: r.download_bytes,
-            submissions: r.submissions,
-            host_submit_wait_ns: r.host_submit_wait_ns,
-            fallback_used: report.fallback_used,
-        }))
+            dispatches: d.dispatches,
+            tensor_upload_bytes: d.tensor_upload_bytes,
+            parameter_upload_bytes: d.parameter_upload_bytes,
+            download_bytes: d.download_bytes,
+            validation_download_bytes: d.validation_download_bytes,
+            mask_upload_bytes: job
+                .report
+                .as_ref()
+                .and_then(|r| r.vulkan.as_ref().map(|v| v.mask_upload_bytes)),
+            index_upload_bytes: job
+                .report
+                .as_ref()
+                .and_then(|r| r.vulkan.as_ref().map(|v| v.index_upload_bytes)),
+            submissions: d.submissions,
+            host_submit_wait_ns: d.host_submit_wait_ns,
+            fallback_used: false,
+        });
+        let failure = if job.status == JobStatus::Failed {
+            let message = job
+                .error
+                .unwrap_or_else(|| "Vulkan session job failed".into());
+            Some(if let Some(s) = message.strip_prefix("unsupported: ") {
+                Error::GraphUnsupported(s.into())
+            } else if let Some(s) = message.strip_prefix("adapter identity: ") {
+                Error::AdapterChanged(s.into())
+            } else {
+                Error::GraphExecution(message)
+            })
+        } else {
+            None
+        };
+        if job.status == JobStatus::Completed && (job.report.is_none() || trace.is_none()) {
+            return Err(Error::Internal(
+                "completed Vulkan session lacks report or delta",
+            ));
+        }
+        Ok(DispatchOutcome {
+            cpu_arena: None,
+            report: job.report,
+            trace,
+            failure,
+            cancelled: job.status == JobStatus::Cancelled,
+        })
+    }
+    fn clear_vulkan_cache(&self) -> Result<()> {
+        for context in &self.contexts {
+            context.clear_cache().map_err(graph_error)?;
+        }
+        Ok(())
+    }
+    fn vulkan_statistics(&self) -> Result<Vec<VulkanContextStats>> {
+        self.contexts
+            .iter()
+            .enumerate()
+            .map(|(context_index, context)| {
+                let s = context.statistics().map_err(graph_error)?;
+                Self::verify_identity(&self.adapter, &s.adapter)?;
+                Ok(VulkanContextStats {
+                    context_index,
+                    native_session_id: s.native_session_id,
+                    memory: crate::VulkanMemoryStats {
+                        device_live_bytes: s.memory.device.live_bytes,
+                        staging_live_bytes: s.memory.staging.live_bytes,
+                        total_live_bytes: s.memory.total.live_bytes,
+                        total_pending_bytes: s.memory.total.pending_bytes,
+                        total_peak_reserved_bytes: s.memory.total.peak_reserved_bytes,
+                        total_live_allocations: s.memory.total.live_allocations,
+                        effective_allocation_limit: s.memory.effective_allocation_limit,
+                        denied_reservations: s.memory.denied_reservations,
+                        rolled_back_reservations: s.memory.rolled_back_reservations,
+                        retained_bytes: s.memory.total.retained_bytes,
+                    },
+                    adapter: self.adapter.clone(),
+                    terminal_reason: s.terminal_reason,
+                    jobs_started: s.jobs_started,
+                    jobs_completed: s.jobs_completed,
+                    jobs_failed: s.jobs_failed,
+                    jobs_cancelled: s.jobs_cancelled,
+                    cumulative: counters(s.cumulative),
+                    cache: cache(s.cache),
+                })
+            })
+            .collect()
     }
 }

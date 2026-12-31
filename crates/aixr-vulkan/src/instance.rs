@@ -45,6 +45,7 @@ pub struct DeviceInfo {
     pub max_compute_work_group_size: [u32; 3],
     pub max_compute_work_group_invocations: u32,
     pub max_compute_shared_memory_size: u32,
+    pub max_memory_allocation_count: u32,
     pub shader_float64: bool,
     /// The device-reported heap sizes, not a measured free-memory budget.
     pub memory_heaps: Vec<MemoryHeap>,
@@ -218,6 +219,7 @@ impl InstanceState {
                 .limits
                 .max_compute_work_group_invocations,
             max_compute_shared_memory_size: properties.limits.max_compute_shared_memory_size,
+            max_memory_allocation_count: properties.limits.max_memory_allocation_count,
             shader_float64: features.shader_float64 != 0,
             memory_heaps,
         }
@@ -259,6 +261,7 @@ mod selection_tests {
             max_compute_work_group_size: [0; 3],
             max_compute_work_group_invocations: 0,
             max_compute_shared_memory_size: 0,
+            max_memory_allocation_count: 0,
             shader_float64: false,
             memory_heaps: vec![],
         }

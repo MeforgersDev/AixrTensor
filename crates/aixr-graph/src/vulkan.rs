@@ -8,15 +8,18 @@ use crate::{
     validate::{validate, ValidatedGraph},
 };
 use aixr_vulkan::{
-    AdapterPolicy, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp,
-    DeviceInfo, GpuBuffer, RowReduction, UnaryOp, VulkanBackend,
+    AdapterPolicy, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, AxisShape,
+    BinaryOp, DeviceInfo, GpuBuffer, RowReduction, UnaryOp, VulkanBackend,
 };
 #[path = "vulkan_session.rs"]
 mod session;
+#[path = "vulkan_views.rs"]
+mod views;
 use session::JobHooks;
 pub use session::{
-    CacheReport, CancellationToken, JobStatus, SessionJob, SessionSelector, SessionState,
-    SessionStatistics, StatsSnapshot, VulkanGraphSession,
+    CacheReport, CancellationToken, JobStatus, MemoryCategoryReport, SessionJob,
+    SessionMemoryReport, SessionSelector, SessionState, SessionStatistics, StatsSnapshot,
+    VulkanGraphSession,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,6 +29,35 @@ use std::{
 #[derive(Debug, Copy, Clone)]
 enum Command {
     Binary(BinaryOp),
+    BroadcastBinary(BinaryOp),
+    Alias,
+    BroadcastView,
+    PermuteView,
+    TransposeMatrix {
+        rows: usize,
+        cols: usize,
+    },
+    IndexSelect {
+        source: AxisShape,
+    },
+    Gather {
+        source: AxisShape,
+        index_axis: usize,
+    },
+    Scatter {
+        source: AxisShape,
+        index_axis: usize,
+    },
+    Concat {
+        axis: usize,
+        stack: bool,
+    },
+    Slice {
+        source: AxisShape,
+        start: usize,
+        end: usize,
+        step: usize,
+    },
     Unary(UnaryOp),
     Matmul {
         rows: usize,
@@ -123,21 +155,27 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
             "Vulkan graph execution supports only F32 values".into(),
         ));
     }
-    if plan.values.values().any(|value| !value.contiguous) {
-        return Err(E::Unsupported(
-            "Vulkan graph execution requires contiguous values".into(),
-        ));
-    }
+    // Every resident buffer is stored in logical contiguous order. Supported
+    // CPU view semantics are lowered to native materializing GPU operations.
     let mut result = Vec::with_capacity(plan.node_order.len());
     let mut estimated_work = plan.estimated_scalar_work;
     for &i in &plan.node_order {
         let node = &graph.nodes[i];
+        let capability = crate::capability::operation_capability(node.op);
+        if capability.vulkan == crate::capability::Support::Unsupported {
+            return Err(unsupported(&node.id, capability.vulkan_constraints));
+        }
         let meta = |arg: usize| {
             plan.values
                 .get(&node.inputs[arg])
                 .ok_or_else(|| E::Validation("missing Vulkan input metadata".into()))
         };
         let a = meta(0)?;
+        let output = plan
+            .values
+            .get(&node.id)
+            .ok_or_else(|| E::Validation("missing Vulkan output metadata".into()))?;
+        let mut extra_work = 0u64;
         let command = match node.op {
             Operation::Matmul => {
                 let b = meta(1)?;
@@ -259,10 +297,144 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
                         cols: b.shape[1],
                     }
                 } else {
-                    return Err(unsupported(
-                        &node.id,
-                        "only equal shapes or row broadcast Add bias supported",
-                    ));
+                    // General checked broadcast through explicit integer
+                    // remapping of resident values. Row bias remains the fast path.
+                    for arg in [a, b] {
+                        check_shader_dimensions(&node.id, &[arg.elements, output.elements])?;
+                        if arg.shape != output.shape {
+                            extra_work = extra_work
+                                .checked_add(views::map_work(output)?)
+                                .ok_or_else(|| E::Limit("Vulkan broadcast work overflow".into()))?;
+                        }
+                    }
+                    Command::BroadcastBinary(match node.op {
+                        Operation::Add => BinaryOp::Add,
+                        Operation::Sub => BinaryOp::Sub,
+                        Operation::Mul => BinaryOp::Mul,
+                        _ => BinaryOp::Div,
+                    })
+                }
+            }
+            Operation::Reshape | Operation::Contiguous | Operation::Cast => Command::Alias,
+            Operation::BroadcastTo => {
+                check_shader_dimensions(&node.id, &[a.elements, output.elements])?;
+                extra_work = views::map_work(output)?;
+                Command::BroadcastView
+            }
+            Operation::Transpose | Operation::Permute => {
+                check_shader_dimensions(&node.id, &[a.elements, output.elements])?;
+                let axes = node
+                    .attrs
+                    .axes
+                    .as_deref()
+                    .ok_or_else(|| unsupported(&node.id, "missing permutation"))?;
+                let identity = if node.op == Operation::Transpose {
+                    axes[0] == axes[1]
+                } else {
+                    axes.iter().copied().eq(0..a.shape.len())
+                };
+                if identity {
+                    Command::Alias
+                } else if a.shape.len() == 2 {
+                    Command::TransposeMatrix {
+                        rows: a.shape[0],
+                        cols: a.shape[1],
+                    }
+                } else {
+                    extra_work = views::map_work(output)?;
+                    Command::PermuteView
+                }
+            }
+            Operation::IndexSelect | Operation::Gather | Operation::ScatterAdd => {
+                let axis = node
+                    .attrs
+                    .axis
+                    .ok_or_else(|| unsupported(&node.id, "missing index axis"))?;
+                let source = views::axis_shape(&a.shape, axis)?;
+                let indices = node
+                    .attrs
+                    .indices
+                    .as_ref()
+                    .ok_or_else(|| unsupported(&node.id, "missing indices"))?;
+                check_shader_dimensions(&node.id, &[indices.len()])?;
+                if node.op == Operation::IndexSelect {
+                    views::check_axis_width(source, indices.len())?;
+                    extra_work = indices.len() as u64;
+                    Command::IndexSelect { source }
+                } else if node.op == Operation::Gather {
+                    views::check_axis_width(source, output.shape[axis])?;
+                    extra_work = indices.len() as u64;
+                    Command::Gather {
+                        source,
+                        index_axis: output.shape[axis],
+                    }
+                } else {
+                    let index_axis = meta(1)?.shape[axis];
+                    views::check_axis_width(source, index_axis)?;
+                    // One invocation per destination, scans selected updates.
+                    // Include the full potential loop, not just logical updates.
+                    extra_work = (a.elements as u64)
+                        .checked_mul(index_axis as u64)
+                        .and_then(|n| n.checked_add(indices.len() as u64))
+                        .ok_or_else(|| E::Limit("Vulkan scatter work overflow".into()))?;
+                    Command::Scatter { source, index_axis }
+                }
+            }
+            Operation::Concat | Operation::Stack => {
+                let axis = node
+                    .attrs
+                    .axis
+                    .ok_or_else(|| unsupported(&node.id, "missing concat axis"))?;
+                let stack = node.op == Operation::Stack;
+                let mut shape = a.shape.clone();
+                if stack {
+                    shape.insert(axis, 1);
+                }
+                let base = views::axis_shape(&shape, axis)?;
+                let mut width = base.axis;
+                for arg in 1..node.inputs.len() {
+                    let next = if stack { 1 } else { meta(arg)?.shape[axis] };
+                    views::check_axis_width(base, next)?;
+                    width = width
+                        .checked_add(next)
+                        .ok_or_else(|| E::Limit("Vulkan concat width overflow".into()))?;
+                    views::check_axis_width(base, width)?;
+                    let work = (base.outer as u64)
+                        .checked_mul(width as u64)
+                        .and_then(|n| n.checked_mul(base.inner as u64))
+                        .ok_or_else(|| E::Limit("Vulkan concat work overflow".into()))?;
+                    extra_work = extra_work
+                        .checked_add(work)
+                        .ok_or_else(|| E::Limit("Vulkan concat work overflow".into()))?;
+                }
+                if node.inputs.len() == 1 {
+                    Command::Alias
+                } else {
+                    Command::Concat { axis, stack }
+                }
+            }
+            Operation::Slice => {
+                let axis = node
+                    .attrs
+                    .axis
+                    .ok_or_else(|| unsupported(&node.id, "missing slice axis"))?;
+                let source = views::axis_shape(&a.shape, axis)?;
+                let start = node
+                    .attrs
+                    .start
+                    .ok_or_else(|| unsupported(&node.id, "missing slice start"))?;
+                let end = node
+                    .attrs
+                    .end
+                    .ok_or_else(|| unsupported(&node.id, "missing slice end"))?;
+                let step = node.attrs.step.unwrap_or(1);
+                check_shader_dimensions(&node.id, &[start, end, step])?;
+                views::check_axis_width(source, output.shape[axis])?;
+                Command::Slice {
+                    source,
+                    start,
+                    end,
+                    step,
                 }
             }
             Operation::Neg => Command::Unary(UnaryOp::Neg),
@@ -338,9 +510,25 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
             }
             other => return Err(unsupported(&node.id, other.name())),
         };
+        estimated_work = estimated_work
+            .checked_add(extra_work)
+            .ok_or_else(|| E::Limit("Vulkan work overflow".into()))?;
+        if estimated_work > limits.max_scalar_work {
+            return Err(E::Limit(format!(
+                "Vulkan node {} lowering exceeds work budget",
+                node.id
+            )));
+        }
         result.push(command);
     }
     Ok(result)
+}
+
+/// Host-only strict lowering check; no adapter enumeration, allocations, or dispatch.
+pub fn preflight(graph: &Graph, limits: &Limits) -> Result<ValidatedGraph> {
+    let plan = validate(graph, limits)?;
+    commands(graph, &plan, limits)?;
+    Ok(plan)
 }
 
 pub fn adapter_report(info: &DeviceInfo) -> VulkanAdapterReport {
@@ -442,6 +630,43 @@ fn execute_vulkan_inner(
     )
 }
 
+fn graph_index_upload(
+    backend: &VulkanBackend,
+    indices: &[usize],
+    count: &mut u64,
+) -> aixr_vulkan::Result<aixr_vulkan::GpuIndices> {
+    let before = backend.stats().tensor_upload_bytes;
+    let buf = backend.upload_indices(indices)?;
+    let bytes = backend
+        .stats()
+        .tensor_upload_bytes
+        .checked_sub(before)
+        .ok_or_else(|| aixr_vulkan::Error::Internal("index upload counter underflow".into()))?;
+    *count = count
+        .checked_add(bytes)
+        .ok_or(aixr_vulkan::Error::Overflow)?;
+    Ok(buf)
+}
+fn graph_remap(
+    backend: &VulkanBackend,
+    input: &GpuBuffer,
+    indices: &[usize],
+    count: &mut u64,
+) -> aixr_vulkan::Result<GpuBuffer> {
+    let buf = graph_index_upload(backend, indices, count)?;
+    backend.index_select_buffers(
+        input,
+        &buf,
+        AxisShape {
+            outer: 1,
+            axis: input.len(),
+            inner: 1,
+        },
+    )
+}
+fn lower_err(node: &str, e: E) -> aixr_vulkan::Error {
+    aixr_vulkan::Error::Internal(format!("node {node} mapping: {e}"))
+}
 fn execute_prepared(
     graph: &Graph,
     prepared: Prepared,
@@ -480,6 +705,7 @@ fn execute_prepared(
     }
     let mut trace = Vec::with_capacity(commands.len());
     let mut mask_upload_bytes = 0u64;
+    let mut index_upload_bytes = 0u64;
     for (&index, command) in validation.node_order.iter().zip(commands) {
         hooks.check_cancel()?;
         let node = &graph.nodes[index];
@@ -494,97 +720,186 @@ fn execute_prepared(
             })
             .collect::<Result<_>>()?;
         let timer = Instant::now();
-        let value = match command {
-            Command::Binary(op) => backend.binary_buffers(op, args[0], args[1]),
-            Command::Unary(op) => backend.unary_buffer(op, args[0]),
-            Command::Matmul { rows, inner, cols } => {
-                backend.matmul_buffers(args[0], args[1], rows, inner, cols)
-            }
-            Command::BatchedMatmul {
-                batches,
-                rows,
-                inner,
-                cols,
-            } => backend.batched_matmul_buffers(args[0], args[1], batches, rows, inner, cols),
-            Command::Attention {
-                shape,
-                causal,
-                scale,
-                mask_layout,
-            } => {
-                let mask = if mask_layout.is_some() {
-                    let spec = node
-                        .attrs
-                        .mask
-                        .as_ref()
-                        .ok_or_else(|| E::Validation("missing Vulkan attention mask".into()))?;
-                    let before = backend.stats().tensor_upload_bytes;
-                    let resident =
-                        backend
-                            .upload_attention_mask(&spec.values)
-                            .map_err(|e| E::Execution {
-                                node: node.id.clone(),
-                                detail: e.to_string(),
-                            })?;
-                    let after = backend.stats().tensor_upload_bytes;
-                    mask_upload_bytes = mask_upload_bytes
-                        .checked_add(after.checked_sub(before).ok_or_else(|| {
-                            E::Validation("Vulkan upload counter underflow".into())
-                        })?)
-                        .ok_or_else(|| E::Limit("Vulkan mask transfer counter overflow".into()))?;
-                    Some(resident)
-                } else {
-                    None
-                };
-                let mask = mask
-                    .as_ref()
-                    .zip(mask_layout)
-                    .map(|(buffer, layout)| AttentionMask { buffer, layout });
-                backend.scaled_dot_product_attention_buffers(
-                    args[0],
-                    args[1],
-                    args[2],
+        let source = |arg: usize| -> aixr_vulkan::Result<&crate::validate::ValueInfo> {
+            validation
+                .values
+                .get(&node.inputs[arg])
+                .ok_or_else(|| aixr_vulkan::Error::Internal("missing logical metadata".into()))
+        };
+        let out_info = validation
+            .values
+            .get(&node.id)
+            .ok_or_else(|| E::Validation("missing output metadata".into()))?;
+        let value = (|| -> aixr_vulkan::Result<GpuBuffer> {
+            match command {
+                Command::Binary(op) => backend.binary_buffers(op, args[0], args[1]),
+                Command::BroadcastBinary(op) => {
+                    let mut remapped = Vec::with_capacity(2);
+                    for (i, input) in args.iter().enumerate() {
+                        let src = source(i)?;
+                        let value = if src.shape == out_info.shape {
+                            (*input).clone()
+                        } else {
+                            let indices = views::broadcast_indices(src, out_info)
+                                .map_err(|e| lower_err(&node.id, e))?;
+                            graph_remap(backend, input, &indices, &mut index_upload_bytes)?
+                        };
+                        remapped.push(value);
+                    }
+                    backend.binary_buffers(op, &remapped[0], &remapped[1])
+                }
+                Command::Alias => Ok(args[0].clone()),
+                Command::BroadcastView => {
+                    let indices = views::broadcast_indices(source(0)?, out_info)
+                        .map_err(|e| lower_err(&node.id, e))?;
+                    graph_remap(backend, args[0], &indices, &mut index_upload_bytes)
+                }
+                Command::PermuteView => {
+                    let a = source(0)?;
+                    let mut permutation: Vec<usize> = (0..a.shape.len()).collect();
+                    let axes = node.attrs.axes.as_ref().ok_or_else(|| {
+                        aixr_vulkan::Error::Internal("missing permutation".into())
+                    })?;
+                    if node.op == Operation::Transpose {
+                        permutation.swap(axes[0], axes[1]);
+                    } else {
+                        permutation.clone_from(axes);
+                    }
+                    let indices = views::permutation_indices(a, out_info, &permutation)
+                        .map_err(|e| lower_err(&node.id, e))?;
+                    graph_remap(backend, args[0], &indices, &mut index_upload_bytes)
+                }
+                Command::TransposeMatrix { rows, cols } => {
+                    backend.transpose_matrix_buffer(args[0], rows, cols)
+                }
+                Command::IndexSelect { source }
+                | Command::Gather { source, .. }
+                | Command::Scatter { source, .. } => {
+                    let indices =
+                        node.attrs.indices.as_deref().ok_or_else(|| {
+                            aixr_vulkan::Error::Internal("missing indices".into())
+                        })?;
+                    let resident = graph_index_upload(backend, indices, &mut index_upload_bytes)?;
+                    match command {
+                        Command::IndexSelect { .. } => {
+                            backend.index_select_buffers(args[0], &resident, source)
+                        }
+                        Command::Gather { index_axis, .. } => {
+                            backend.gather_buffers(args[0], &resident, source, index_axis)
+                        }
+                        Command::Scatter { index_axis, .. } => backend
+                            .scatter_add_buffers(args[0], &resident, args[1], source, index_axis),
+                        _ => unreachable!(),
+                    }
+                }
+                Command::Concat { axis, stack } => {
+                    let mut shape = source(0)?.shape.clone();
+                    if stack {
+                        shape.insert(axis, 1);
+                    }
+                    let mut base =
+                        views::axis_shape(&shape, axis).map_err(|e| lower_err(&node.id, e))?;
+                    let mut result = args[0].clone();
+                    for (i, arg) in args.iter().enumerate().skip(1) {
+                        let width = if stack { 1 } else { source(i)?.shape[axis] };
+                        result = backend.concat_axis_buffers(&result, arg, base, width)?;
+                        base.axis = base
+                            .axis
+                            .checked_add(width)
+                            .ok_or(aixr_vulkan::Error::Overflow)?;
+                    }
+                    Ok(result)
+                }
+                Command::Slice {
+                    source,
+                    start,
+                    end,
+                    step,
+                } => backend.slice_axis_buffer(args[0], source, start, end, step),
+                Command::Unary(op) => backend.unary_buffer(op, args[0]),
+                Command::Matmul { rows, inner, cols } => {
+                    backend.matmul_buffers(args[0], args[1], rows, inner, cols)
+                }
+                Command::BatchedMatmul {
+                    batches,
+                    rows,
+                    inner,
+                    cols,
+                } => backend.batched_matmul_buffers(args[0], args[1], batches, rows, inner, cols),
+                Command::Attention {
                     shape,
-                    AttentionOptions {
-                        causal,
-                        scale,
-                        mask,
-                    },
-                )
-            }
-            Command::Bias {
-                matrix,
-                bias,
-                rows,
-                cols,
-            } => backend.add_bias_buffers(args[matrix], args[bias], rows, cols),
-            Command::Reduce { rows, cols, op } => {
-                backend.reduce_rows_buffer(args[0], rows, cols, op)
-            }
-            Command::Softmax {
-                rows,
-                cols,
-                logarithmic,
-            } => {
-                if logarithmic {
-                    backend.log_softmax_rows_buffer(args[0], rows, cols)
-                } else {
-                    backend.softmax_rows_buffer(args[0], rows, cols)
+                    causal,
+                    scale,
+                    mask_layout,
+                } => {
+                    let mask = if mask_layout.is_some() {
+                        let spec = node.attrs.mask.as_ref().ok_or_else(|| {
+                            aixr_vulkan::Error::Internal("missing Vulkan attention mask".into())
+                        })?;
+                        let before = backend.stats().tensor_upload_bytes;
+                        let resident = backend.upload_attention_mask(&spec.values)?;
+                        let after = backend.stats().tensor_upload_bytes;
+                        mask_upload_bytes = mask_upload_bytes
+                            .checked_add(after.checked_sub(before).ok_or_else(|| {
+                                aixr_vulkan::Error::Internal(
+                                    "Vulkan upload counter underflow".into(),
+                                )
+                            })?)
+                            .ok_or(aixr_vulkan::Error::Overflow)?;
+                        Some(resident)
+                    } else {
+                        None
+                    };
+                    let mask = mask
+                        .as_ref()
+                        .zip(mask_layout)
+                        .map(|(buffer, layout)| AttentionMask { buffer, layout });
+                    backend.scaled_dot_product_attention_buffers(
+                        args[0],
+                        args[1],
+                        args[2],
+                        shape,
+                        AttentionOptions {
+                            causal,
+                            scale,
+                            mask,
+                        },
+                    )
+                }
+                Command::Bias {
+                    matrix,
+                    bias,
+                    rows,
+                    cols,
+                } => backend.add_bias_buffers(args[matrix], args[bias], rows, cols),
+                Command::Reduce { rows, cols, op } => {
+                    backend.reduce_rows_buffer(args[0], rows, cols, op)
+                }
+                Command::Softmax {
+                    rows,
+                    cols,
+                    logarithmic,
+                } => {
+                    if logarithmic {
+                        backend.log_softmax_rows_buffer(args[0], rows, cols)
+                    } else {
+                        backend.softmax_rows_buffer(args[0], rows, cols)
+                    }
+                }
+                Command::Norm {
+                    rows,
+                    cols,
+                    epsilon,
+                    rms,
+                } => {
+                    if rms {
+                        backend.rms_norm_rows_buffer(args[0], rows, cols, epsilon)
+                    } else {
+                        backend.layer_norm_rows_buffer(args[0], rows, cols, epsilon)
+                    }
                 }
             }
-            Command::Norm {
-                rows,
-                cols,
-                epsilon,
-                rms,
-            } => {
-                if rms {
-                    backend.rms_norm_rows_buffer(args[0], rows, cols, epsilon)
-                } else {
-                    backend.layer_norm_rows_buffer(args[0], rows, cols, epsilon)
-                }
-            }
-        }
+        })()
         .map_err(|e| E::Execution {
             node: node.id.clone(),
             detail: e.to_string(),
@@ -607,7 +922,11 @@ fn execute_prepared(
             device: device.clone(),
             output: expected.clone(),
             elapsed_ns,
-            timing_scope: "host_wall_synchronous_vulkan_operator_including_fence_not_gpu_timestamp",
+            timing_scope: if matches!(command, Command::Alias) {
+                "host_metadata_immutable_resident_alias"
+            } else {
+                "host_wall_synchronous_vulkan_operator_including_fence_not_gpu_timestamp"
+            },
         });
         if pending.contains_key(&node.id) || keep.contains(node.id.as_str()) {
             buffers.insert(node.id.clone(), value);
@@ -667,6 +986,8 @@ fn execute_prepared(
             dispatches: stats.dispatches,
             tensor_upload_bytes: stats.tensor_upload_bytes,
             mask_upload_bytes,
+            index_upload_bytes,
+            validation_download_bytes: stats.validation_download_bytes,
             parameter_upload_bytes: stats.parameter_upload_bytes,
             download_bytes: stats.download_bytes,
             submissions: stats.submissions,
@@ -763,7 +1084,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, E::Unsupported(_)));
         let mut g = test_graph();
-        g.nodes[1].op = Operation::Mul;
+        g.nodes[1].op = Operation::Maximum;
         let err = execute_vulkan(&g, &TensorSet::new(), &Limits::default(), usize::MAX, false)
             .unwrap_err();
         assert!(matches!(err, E::Unsupported(_)));

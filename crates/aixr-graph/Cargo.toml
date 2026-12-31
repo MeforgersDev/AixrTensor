@@ -28,3 +28,7 @@ path = "src/quant_main.rs"
 name = "aixr-session"
 path = "src/session_main.rs"
 required-features = ["vulkan"]
+
+[[bin]]
+name = "aixr-capabilities"
+path = "src/capability_main.rs"

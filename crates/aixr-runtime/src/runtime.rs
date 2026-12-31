@@ -1,15 +1,15 @@
 #[cfg(feature = "vulkan")]
 use crate::backend::{enumerate_vulkan_adapters, select_vulkan};
 use crate::{
-    backend::{GraphBackend, NativeCpu},
+    backend::{GraphBackend, JobCancellation, NativeCpu},
     data::PooledTensor,
     types::*,
 };
 use aixr_graph::schema::{FloatType, TensorSet};
 use aixr_graph::{Graph, TensorData};
 use aixr_memory::{BufferPool, Request, Reservation};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ struct SessionRecord {
 }
 struct EventRecord {
     status: EventStatus,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<JobCancellation>,
     output_slots: usize,
 }
 struct OutputRecord {
@@ -45,18 +45,22 @@ struct Job {
     event: EventId,
     device: DeviceId,
     graph: Graph,
+    inline_ids: BTreeSet<String>,
     inputs: BTreeMap<String, PooledTensor>,
     outputs: BTreeMap<String, PooledTensor>,
     // Real host pool admission charge, held until job is terminal. Temporary
     // aixr-core allocations themselves are not physically backed by this reservation.
     _admission: Reservation,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<JobCancellation>,
 }
 struct JobResult {
     outputs: BTreeMap<String, PooledTensor>,
-    wall_ns: u128,
+    wall_ns: Option<u128>,
+    failure: Option<Error>,
+    cancelled: bool,
     nodes: Vec<NodeTrace>,
     vulkan: Option<VulkanExecutionTrace>,
+    cpu_arena: Option<CpuArenaTrace>,
 }
 impl Job {
     fn run(
@@ -64,56 +68,88 @@ impl Job {
         limits: &aixr_graph::Limits,
         backend: &dyn GraphBackend,
     ) -> Result<Option<JobResult>> {
-        if self.cancel.load(Ordering::Acquire) {
+        if self.cancel.requested() {
             return Ok(None);
         }
         let mut input = TensorSet::new();
         for (name, t) in &self.inputs {
             input.insert(name.clone(), t.to_tensor_data()?);
         }
-        // Cancellation is cooperative at graph boundaries. W1 graph executor
-        // does not yet offer safe per-kernel interruption.
-        if self.cancel.load(Ordering::Acquire) {
+        if self.cancel.requested() {
             return Ok(None);
         }
-        let report = backend.dispatch(&self.graph, &input, limits)?;
-        let vulkan = backend.vulkan_trace(&report)?;
-        if report.fallback_used {
-            return Err(Error::Internal("backend fallback forbidden"));
-        }
-        let cancelled = self.cancel.load(Ordering::Acquire);
-        if !cancelled {
-            if report.outputs.len() != self.outputs.len() {
-                return Err(Error::Internal("graph output count mismatch"));
-            }
-            for (name, data) in &report.outputs {
-                self.outputs
-                    .get_mut(name)
-                    .ok_or(Error::Internal("unknown graph output"))?
-                    .encode(data)?;
+        if backend.preserves_inline() {
+            for i in &mut self.graph.inputs {
+                if self.inline_ids.contains(&i.id) {
+                    i.data = Some(
+                        input
+                            .remove(&i.id)
+                            .ok_or(Error::Internal("missing staged inline value"))?
+                            .data,
+                    );
+                }
             }
         }
-        let nodes = report
-            .trace
-            .into_iter()
-            .map(|n| NodeTrace {
-                backend: n.backend,
-                device: n.device,
-                id: n.id,
-                operation: n.operation,
-                timing_scope: n.timing_scope,
-                actual_host_wall_ns: n.elapsed_ns,
-            })
-            .collect();
+        let outcome = backend.dispatch_job(
+            &self.graph,
+            &input,
+            limits,
+            Some(self.session),
+            &self.cancel,
+        )?;
+        let cancelled = self.cancel.requested() || outcome.cancelled;
+        let mut failure = outcome.failure;
+        let mut wall_ns = None;
+        let mut nodes = Vec::new();
+        if let Some(report) = outcome.report {
+            if report.fallback_used {
+                return Err(Error::Internal("backend fallback forbidden"));
+            }
+            wall_ns = Some(report.elapsed_ns);
+            if !cancelled && failure.is_none() {
+                let encoded = (|| {
+                    if report.outputs.len() != self.outputs.len() {
+                        return Err(Error::Internal("graph output count mismatch"));
+                    }
+                    for (name, data) in &report.outputs {
+                        self.outputs
+                            .get_mut(name)
+                            .ok_or(Error::Internal("unknown graph output"))?
+                            .encode(data)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = encoded {
+                    failure = Some(e);
+                }
+            }
+            nodes = report
+                .trace
+                .into_iter()
+                .map(|n| NodeTrace {
+                    backend: n.backend,
+                    device: n.device,
+                    id: n.id,
+                    operation: n.operation,
+                    timing_scope: n.timing_scope,
+                    actual_host_wall_ns: n.elapsed_ns,
+                })
+                .collect();
+        } else if !cancelled && failure.is_none() {
+            return Err(Error::Internal("backend omitted graph report"));
+        }
         Ok(Some(JobResult {
-            outputs: if cancelled {
+            outputs: if cancelled || failure.is_some() {
                 BTreeMap::new()
             } else {
                 std::mem::take(&mut self.outputs)
             },
-            vulkan,
-            wall_ns: report.elapsed_ns,
+            wall_ns,
+            failure,
+            cancelled,
             nodes,
+            vulkan: outcome.trace,
+            cpu_arena: outcome.cpu_arena,
         }))
     }
 }
@@ -156,14 +192,24 @@ fn register_devices(
             info: DeviceInfo {
                 id: cpu_id,
                 kind: DeviceKind::NativeCpu,
-                backend: "aixr-core native CPU",
-                workers: config.workers,
+                backend: if config.prepared_cpu.is_some() {
+                    "aixr-execution-plan native CPU arena"
+                } else {
+                    "aixr-core native CPU"
+                },
+                workers: config
+                    .prepared_cpu
+                    .as_ref()
+                    .map_or(config.workers, |p| p.contexts * p.workers_per_context),
                 host_pool_budget_bytes: config.host_pool.budget_bytes,
                 supported_dtypes: vec![FloatType::F32, FloatType::F64],
                 selector: "cpu".into(),
                 adapter: None,
                 max_inflight: config.max_inflight,
-                max_contexts: config.workers,
+                max_contexts: config
+                    .prepared_cpu
+                    .as_ref()
+                    .map_or(config.workers, |p| p.contexts),
             },
             backend: cpu,
         },
@@ -186,10 +232,7 @@ fn register_devices(
                 runtime: id,
                 ordinal,
             };
-            let backend = Arc::new(crate::backend::NativeVulkan {
-                config: v.clone(),
-                adapter: adapter.clone(),
-            });
+            let backend = Arc::new(crate::backend::NativeVulkan::open(v, adapter.clone())?);
             devices.insert(
                 dev,
                 RegisteredDevice {
@@ -288,7 +331,13 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self> {
-        Self::new_with_backend(config, Arc::new(NativeCpu))
+        config.validate()?;
+        let backend: Arc<dyn GraphBackend> = if let Some(p) = config.prepared_cpu.clone() {
+            Arc::new(crate::prepared_cpu::PreparedCpu::new(p))
+        } else {
+            Arc::new(NativeCpu)
+        };
+        Self::new_with_backend(config, backend)
     }
     fn new_with_backend(config: RuntimeConfig, backend: Arc<dyn GraphBackend>) -> Result<Self> {
         config.validate()?;
@@ -339,6 +388,33 @@ impl Runtime {
             .values()
             .map(|d| d.info.clone())
             .collect()
+    }
+    /// Snapshot each persistent native context. Acquires context locks without
+    /// the runtime scheduler lock; snapshots across contexts are not atomic.
+    pub fn vulkan_context_stats(&self, device: DeviceId) -> Result<Vec<VulkanContextStats>> {
+        if device.runtime != self.id() {
+            return Err(Error::ForeignHandle);
+        }
+        self.shared
+            .devices
+            .get(&device)
+            .ok_or_else(|| Error::UnsupportedDevice(format!("ordinal {}", device.ordinal)))?
+            .backend
+            .vulkan_statistics()
+    }
+    /// Clear retained inline constants from each context. This waits for
+    /// current native work, not for all queued future jobs; concurrent
+    /// submissions can refill the cache after a context is cleared.
+    pub fn clear_vulkan_cache(&self, device: DeviceId) -> Result<()> {
+        if device.runtime != self.id() {
+            return Err(Error::ForeignHandle);
+        }
+        self.shared
+            .devices
+            .get(&device)
+            .ok_or_else(|| Error::UnsupportedDevice(format!("ordinal {}", device.ordinal)))?
+            .backend
+            .clear_vulkan_cache()
     }
     pub fn find_device(&self, name: &str) -> Result<DeviceId> {
         self.shared
@@ -489,6 +565,12 @@ impl Runtime {
                 inputs.insert(name, pooled);
             }
             // Inline values now exist in owned staged bytes; queued graph stores declarations only.
+            let inline_ids = graph
+                .inputs
+                .iter()
+                .filter(|i| i.data.is_some())
+                .map(|i| i.id.clone())
+                .collect();
             for i in &mut graph.inputs {
                 i.data = None;
             }
@@ -509,8 +591,9 @@ impl Runtime {
                 seq: s.next_event,
             };
             s.next_event = s.next_event.checked_add(1).ok_or(Error::Overflow)?;
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(JobCancellation::new());
             let trace = EventTrace {
+                cpu_arena: None,
                 requested_backend: registered.info.backend,
                 requested_adapter: registered.info.adapter.clone(),
                 vulkan: None,
@@ -548,6 +631,7 @@ impl Runtime {
                 event,
                 device,
                 graph,
+                inline_ids,
                 inputs,
                 outputs,
                 _admission: admission,
@@ -617,7 +701,7 @@ impl Runtime {
             }
             JobPhase::Running => {
                 let r = s.events.get_mut(&event).unwrap();
-                r.cancel.store(true, Ordering::Release);
+                r.cancel.cancel();
                 r.status.cancel_requested = true;
                 Ok(CancelResult::RequestedRunning)
             }
@@ -791,7 +875,7 @@ fn release_slots(s: &mut State, session: SessionId, event: EventId) {
 fn terminal_cancel(shared: &Shared, s: &mut State, session: SessionId, event: EventId) {
     release_slots(s, session, event);
     let r = s.events.get_mut(&event).unwrap();
-    r.cancel.store(true, Ordering::Release);
+    r.cancel.cancel();
     r.status.cancel_requested = true;
     r.status.phase = JobPhase::Cancelled;
     r.status.trace.finished_ns = Some(shared.now());
@@ -812,7 +896,7 @@ fn close_locked(shared: &Shared, s: &mut State, session: SessionId) {
     }
     for (id, r) in &mut s.events {
         if id.session == session.seq && r.status.phase == JobPhase::Running {
-            r.cancel.store(true, Ordering::Release);
+            r.cancel.cancel();
             r.status.cancel_requested = true;
         }
     }
@@ -864,16 +948,18 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
         // The job owned its staging inputs and admission reservation; these
         // dropped before the completion state is published.
         let closing = !s.sessions[&session].open;
-        let cancelled = s.events[&event].cancel.load(Ordering::Acquire) || closing || s.shutdown;
+        let cancelled = s.events[&event].cancel.requested() || closing || s.shutdown;
         release_slots(&mut s, session, event);
         let mut wall = None;
         let mut nodes = Vec::new();
         let mut vulkan = None;
+        let mut cpu_arena = None;
         let phase = if cancelled {
             if let Ok(Some(result)) = result {
-                wall = Some(result.wall_ns);
+                wall = result.wall_ns;
                 nodes = result.nodes;
                 vulkan = result.vulkan;
+                cpu_arena = result.cpu_arena;
                 drop(result.outputs);
             }
             s.cancelled = s.cancelled.saturating_add(1);
@@ -881,11 +967,18 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
         } else {
             match result {
                 Ok(Some(result)) => {
-                    wall = Some(result.wall_ns);
+                    wall = result.wall_ns;
                     nodes = result.nodes;
                     vulkan = result.vulkan;
+                    cpu_arena = result.cpu_arena;
                     let count = u64::try_from(result.outputs.len()).ok();
-                    if count.and_then(|n| s.next_output.checked_add(n)).is_none() {
+                    if result.cancelled {
+                        s.cancelled = s.cancelled.saturating_add(1);
+                        JobPhase::Cancelled
+                    } else if let Some(e) = result.failure {
+                        s.failed = s.failed.saturating_add(1);
+                        JobPhase::Failed(e)
+                    } else if count.and_then(|n| s.next_output.checked_add(n)).is_none() {
                         s.failed = s.failed.saturating_add(1);
                         JobPhase::Failed(Error::Overflow)
                     } else {
@@ -938,6 +1031,7 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
             r.status.trace.graph_wall_ns = wall;
             r.status.trace.nodes = nodes;
             r.status.trace.vulkan = vulkan;
+            r.status.trace.cpu_arena = cpu_arena;
         }
         drop(s);
         shared.wake.notify_all();

@@ -38,7 +38,7 @@ let mut cfg = RuntimeConfig::bounded(1 << 20, 2);
 let mut vk = VulkanDeviceConfig::new(chosen.adapter_index, false);
 vk.expected_uuid = Some(chosen.uuid.clone());
 vk.max_inflight = 2; // queued + running
-vk.max_contexts = 1; // simultaneous per-job context creation, not hardware queues
+vk.max_contexts = 1; // persistent logical contexts, not hardware queues
 cfg.vulkan_devices.push(vk);
 let rt = Runtime::new(cfg)?;
 let device = rt.find_device(&format!("vulkan:{}", chosen.adapter_index))?;
@@ -51,18 +51,31 @@ let device = rt.find_device(&format!("vulkan:{}", chosen.adapter_index))?;
   integrated/discrete Vulkan devices are permitted; software CPU adapters need
   explicit opt-in. Other nonphysical kinds are rejected. There is no automatic
   adapter selection or fallback.
-- The registered identity is re-enumerated immediately before a job's strict
-  graph dispatch. The returned report must match the adapter UUID, name, kind,
-  vendor, device, driver and API identity. Graph dispatch additionally passes
-  the registered UUID into native context creation, which checks ordinal and
-  UUID against the physical handle used to create the logical device in the
-  same instance. Enumeration reordering fails closed before compute dispatch.
-  The post-dispatch identity check remains in place.
-- The graph executor owns a separate Vulkan context per job, with synchronous
-  fences and requested output download. Context creation/teardown is therefore
-  bounded by per-adapter host worker concurrency. There is no persistent
-  device context, shared device allocation pool, GPU queue overlap, or
-  asynchronous Vulkan cancellation claim.
+- Registration opens exactly max_contexts persistent logical devices. Each
+  creation checks the expected ordinal and resolved UUID against the same
+  physical handle used to create the context. Job reports must match
+  registered adapter UUID, name, kind, vendor, device, API and driver.
+  There is no re-enumeration or device creation per job: the already-open
+  strict native context remains bound to its physical device.
+- Each context is leased exclusively to one worker. Context job sequence
+  IDs and before/after cumulative snapshots identify the actual measured
+  per-job counters; concurrent contexts have separate sequences. The API
+  vulkan_context_stats(device) snapshots them individually outside the
+  scheduler lock, not as an atomic multi-context snapshot.
+- Inline input provenance is retained after host staging. The worker moves
+  decoded inline values back into the graph before dispatch; external values
+  remain external. Persistent sessions retain exact-bit inline data buffers
+  with a configurable per-context budget (default 4 MiB logical device bytes
+  and independently 4 MiB retained host key capacity, 128 entries). Set
+  constant_cache_bytes_per_context or constant_cache_entries_per_context
+  to zero to disable. Multiple contexts have separate caches and budgets.
+  These are not total device or process memory limits. Runtime sessions share
+  the registered device cache; applications requiring tenant isolation should
+  use separate Runtime instances or disable it. No cross-job intermediate
+  or output caching.
+  clear_vulkan_cache(device) waits for active context operations and clears
+  each retained cache; future jobs may refill it. It does not alter
+  published host output ownership.
 - Device heap sizes are driver-reported properties, not free memory budgets.
   Host pool staging capacity and admission estimates are distinct from actual
   Vulkan upload/download/dispatch/submission counters. No fake GPU memory
@@ -91,12 +104,15 @@ let device = rt.find_device(&format!("vulkan:{}", chosen.adapter_index))?;
   released or the session closes. `pause_dispatch` stops queued dispatch,
   not running work; admission may still fill the configured queue.
   `resume_dispatch` wakes workers.
-- Queued cancellation drops the queue payload immediately. Running cancellation
-  is cooperative at graph boundaries; native executors have no safe per-kernel
-  interruption. A completed dispatch report is retained if available, but
-  unpublished outputs are discarded when cancellation wins. Shutdown stops
-  admission, closes sessions and joins workers; an already running graph may
-  finish first. A timeout only stops the wait, not the job.
+- Queued cancellation drops the queue payload immediately. Running native CPU
+  cancellation is cooperative at graph boundaries; Vulkan cancellation uses
+  the session token at completed synchronous upload, dispatch and readback
+  boundaries, never interrupts an in-flight submission. Partial actual
+  counters are preserved when admitted work fails or is cancelled, but
+  outputs are never published. An unhealthy terminal context is not retried
+  or recreated automatically. Shutdown closes sessions and joins workers;
+  their persistent device resources are released with the runtime. A timeout
+  only stops the wait, not the job.
 - `borrow_output` returns an immutable, shared actual host buffer. Releasing
   its resource handle invalidates the table entry without invalidating an
   existing borrowed object; the underlying capacity stays charged until its
@@ -107,8 +123,86 @@ let device = rt.find_device(&format!("vulkan:{}", chosen.adapter_index))?;
   and separate estimated admission bytes. Vulkan stats come from the actual
   completed backend run, including dispatches, submissions and upload/download
   byte counters. Synchronous host wait is not a GPU timestamp or comparative
-  benchmark. A rejected or interrupted dispatch without a report has no
-  fabricated counters.
+  benchmark. A queued cancellation or terminal context rejection before native admission
+  has no fabricated counters. An admitted failed or cancelled session job
+  can report real zero or partial deltas without a graph output report.
 
 No unsafe code or external tensor framework in this runtime package. CPU and
 software Vulkan qualification are distinct from physical GPU performance.
+
+## Persistent context evidence
+
+With one software Vulkan context and one repeated input graph, the first
+job uploads 56 bytes, the second uploads no input bytes (three cache hits),
+and changing one input uploads only that 24-byte input. Re-submitting that
+value as an external input always transfers its 24 bytes. All jobs execute
+the same real three dispatches and match the independent native scalar
+F64 oracle. A separate test permits two persistent contexts, disables
+caching, and checks each actual job's 56 input upload bytes. These are
+correctness and transfer-accounting measurements, not physical GPU
+qualification or speed comparisons.
+
+Reference architecture study: existing execution-plan package documents
+ONNX Runtime v1.22.0 at pinned commit
+f217402897f40ebba457e2421bc0a4702771968e (MIT). In that checkout
+onnxruntime/core/framework/session_state.cc owns per-session allocation
+patterns; execution_frame.cc manages per-run allocation traces;
+sequential_executor.cc runs the execution plan. AixrTensor's runtime
+instead exclusively leases its own native VulkanGraphSession, with
+private native counters and bounded immutable inputs. No ORT code or
+runtime dependency is used here; no new ORT performance claim.
+
+## Opt-in prepared native CPU mode
+
+Default CPU dispatch is unchanged. Set RuntimeConfig.prepared_cpu to
+Some(PreparedCpuConfig) to select strict native parallel host-arena
+execution for the registered CPU device. Configure contexts,
+arena_budget_per_context, scratch_budget_per_context, tile_elements,
+workers_per_context and worker_queue_capacity explicitly. Context count
+is limited by runtime dispatch workers; the nested worker count and
+per-context capacity totals are checked before admission. Each prepared
+context creates its actual CPU workers/arena on first use.
+
+The context retains one exact serialized structural graph key (bounded
+by graph_file_bytes) and one PreparedExecution. All input values are
+removed by staging before key generation. Every submission reloads its
+actual owned staged values into the arena and publishes fresh output
+handles only on success. A changed graph or resource-session owner
+evicts the prior prepared executor before allocation. The arena may
+retain old storage bytes until reload/eviction; it exposes no cached
+tensor or prior result, and is not a secure zeroization mechanism.
+Cross-session jobs cannot hit the prior owner's prepared executor.
+A closed session's idle context remains bounded until replacement or
+runtime drop. Unsupported operations and insufficient arena/scratch
+budgets fail without falling back to the default CPU backend.
+
+EventTrace.cpu_arena contains measured configured/distinct workers,
+completed tiles, arena physical capacity and allocation counts,
+per-run scratch and input/output payload capacities, slot reassignments
+and prepared-hit/run-index metadata. The persistent arena and scratch
+budgets are separate from the runtime host-pool admission/staging cap.
+A cancelled native CPU job cooperatively stops at worker tile boundaries,
+drains admitted work, returns no output and does not invent a successful
+arena trace; the next job reloads all inputs. Tests compare native
+prepared graph results to the independent F64 scalar graph oracle,
+including changed inputs, structural and owner eviction, unsupported
+and budget failures, and cooperative cancellation/recovery.
+
+## Native per-context Vulkan buffer budget
+
+Each registered Vulkan device may specify
+`VulkanDeviceConfig.device_memory_budget_per_context`. This applies
+independently to each actual logical context in the registered pool.
+`VulkanMemoryBudget` limits native device storage/parameter bytes,
+host-visible Vulkan staging bytes, total bytes, and allocation count.
+`Runtime::vulkan_context_stats` exposes the observed native session ID,
+actual live/pending/peak buffer allocation sizes, denied and rolled-back
+reservations, and retained resources. Logical constant-cache limits are
+distinct from actual driver memory requirements. A zero-cap job is
+admitted to the queue but allocation fails closed and no output handle
+is published. Clearing the cache releases its native buffer ownership.
+This is not physical free VRAM, total process memory, or a driver-wide limit.
+
+The strict graph backend now lowers native indexed operations and logical
+views, with distinct metadata-upload and scalar-validation-readback
+counters. See [graph capabilities](../aixr-graph/CAPABILITIES.md).

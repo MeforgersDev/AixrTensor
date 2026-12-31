@@ -5,6 +5,7 @@ edition="2021"
 license="MIT"
 
 [dependencies]
+aixr-cpu-executor = { path = "../aixr-cpu-executor" }
 aixr-graph={path="../aixr-graph"}
 aixr-memory={path="../aixr-memory"}
 serde={version="1",features=["derive"]}

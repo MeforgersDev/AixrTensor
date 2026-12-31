@@ -288,3 +288,62 @@ fn external_inputs_never_reuse_inline_cache_and_masks_remain_per_job() {
     assert_eq!(b.counters_delta.unwrap().tensor_upload_bytes, 120);
     assert_eq!(b.report.unwrap().vulkan.unwrap().mask_upload_bytes, 120);
 }
+
+#[test]
+#[ignore = "requires explicitly selected Vulkan adapter"]
+fn real_graph_context_actual_memory_budget_and_cache_release() {
+    use aixr_vulkan::MemoryBudget;
+    let (sel, soft, _) = selector();
+    let l = Limits::default();
+    let g = fixture();
+    let empty = TensorSet::new();
+    let deny = VulkanGraphSession::open_with_memory_budget(
+        sel,
+        soft,
+        0,
+        0,
+        MemoryBudget {
+            max_device_bytes: 0,
+            max_staging_bytes: 0,
+            max_total_bytes: 0,
+            max_allocations: 0,
+        },
+    )
+    .unwrap();
+    let denied = deny.run(&g, &empty, &l, &CancellationToken::new()).unwrap();
+    assert_eq!(denied.status, JobStatus::Failed);
+    assert!(denied.report.is_none());
+    assert_eq!(denied.counters_delta.unwrap().dispatches, 0);
+    let memory = deny.memory_usage().unwrap();
+    assert_eq!(memory.total.live_bytes, 0);
+    assert!(memory.denied_reservations > 0);
+    let ok = VulkanGraphSession::open_with_memory_budget(
+        sel,
+        soft,
+        1024,
+        16,
+        MemoryBudget {
+            max_device_bytes: 65536,
+            max_staging_bytes: 65536,
+            max_total_bytes: 131072,
+            max_allocations: 128,
+        },
+    )
+    .unwrap();
+    let a = ok.run(&g, &empty, &l, &CancellationToken::new()).unwrap();
+    check(&g, &a);
+    let used = ok.statistics().unwrap();
+    assert!(used.memory.device.live_bytes >= 56);
+    assert_eq!(used.memory.staging.live_bytes, 0);
+    assert!(used.memory.total.peak_reserved_bytes <= 131072);
+    assert_ne!(
+        used.native_session_id,
+        deny.statistics().unwrap().native_session_id
+    );
+    ok.clear_cache().unwrap();
+    assert_eq!(ok.memory_usage().unwrap().total.live_bytes, 0);
+    let b = ok.run(&g, &empty, &l, &CancellationToken::new()).unwrap();
+    check(&g, &b);
+    assert_eq!(b.counters_delta.unwrap().tensor_upload_bytes, 56);
+    println!("actual graph budget denied zero-cap native allocations; cache live={} peak_reserved={} bytes; clear releases all",used.memory.device.live_bytes,used.memory.total.peak_reserved_bytes);
+}

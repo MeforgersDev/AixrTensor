@@ -78,6 +78,28 @@ pub struct VulkanAdapterInfo {
     /// Driver-reported heap size, never a measured free-memory budget.
     pub memory_heaps: Vec<(u64, bool)>,
 }
+/// Explicit per-logical-context limits on actual Vulkan buffer allocations.
+/// Not physical free VRAM, and driver/internal allocations are outside scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VulkanMemoryBudget {
+    pub max_device_bytes: u64,
+    pub max_staging_bytes: u64,
+    pub max_total_bytes: u64,
+    pub max_allocations: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VulkanMemoryStats {
+    pub device_live_bytes: u64,
+    pub staging_live_bytes: u64,
+    pub total_live_bytes: u64,
+    pub total_pending_bytes: u64,
+    pub total_peak_reserved_bytes: u64,
+    pub total_live_allocations: u64,
+    pub effective_allocation_limit: u64,
+    pub denied_reservations: u64,
+    pub rolled_back_reservations: u64,
+    pub retained_bytes: u64,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulkanDeviceConfig {
     pub adapter_index: usize,
@@ -85,8 +107,14 @@ pub struct VulkanDeviceConfig {
     pub allow_software: bool,
     /// Outstanding queued + running jobs for this registered adapter.
     pub max_inflight: usize,
-    /// Maximum simultaneous per-job Vulkan contexts, not GPU hardware queues.
+    /// Number of persistent, independently serialized Vulkan contexts.
+    /// This is not a GPU hardware queue count.
     pub max_contexts: usize,
+    /// Per-context resident inline constant logical device byte cap and independent host key cap.
+    pub constant_cache_bytes_per_context: usize,
+    pub constant_cache_entries_per_context: usize,
+    /// Independent ceiling per registered context; None uses backend default.
+    pub device_memory_budget_per_context: Option<VulkanMemoryBudget>,
 }
 impl VulkanDeviceConfig {
     pub fn new(adapter_index: usize, allow_software: bool) -> Self {
@@ -96,11 +124,56 @@ impl VulkanDeviceConfig {
             allow_software,
             max_inflight: 2,
             max_contexts: 1,
+            constant_cache_bytes_per_context: 4 * 1024 * 1024,
+            constant_cache_entries_per_context: 128,
+            device_memory_budget_per_context: None,
         }
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanCounters {
+    pub dispatches: u64,
+    pub tensor_upload_bytes: u64,
+    pub parameter_upload_bytes: u64,
+    pub download_bytes: u64,
+    pub validation_download_bytes: u64,
+    pub submissions: u64,
+    pub host_submit_wait_ns: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanCacheTrace {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub retained_entries: usize,
+    pub retained_device_logical_bytes: usize,
+    pub retained_host_key_bytes: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanContextStats {
+    pub context_index: usize,
+    pub native_session_id: u64,
+    pub memory: VulkanMemoryStats,
+    pub adapter: VulkanAdapterInfo,
+    pub terminal_reason: Option<String>,
+    pub jobs_started: u64,
+    pub jobs_completed: u64,
+    pub jobs_failed: u64,
+    pub jobs_cancelled: u64,
+    pub cumulative: VulkanCounters,
+    pub cache: VulkanCacheTrace,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulkanExecutionTrace {
+    pub context_index: usize,
+    pub context_job_id: u64,
+    pub context_terminal: bool,
+    pub before: VulkanCounters,
+    pub after: VulkanCounters,
+    pub cache: VulkanCacheTrace,
+    pub validation_download_bytes: u64,
+    pub mask_upload_bytes: Option<u64>,
+    pub index_upload_bytes: Option<u64>,
     pub adapter: VulkanAdapterInfo,
     pub dispatches: u64,
     pub tensor_upload_bytes: u64,
@@ -133,7 +206,36 @@ pub struct DeviceInfo {
     pub max_contexts: usize,
 }
 #[derive(Debug, Clone)]
+pub struct PreparedCpuConfig {
+    pub contexts: usize,
+    pub arena_budget_per_context: usize,
+    pub scratch_budget_per_context: usize,
+    pub tile_elements: usize,
+    pub workers_per_context: usize,
+    pub worker_queue_capacity: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuArenaTrace {
+    pub context_index: usize,
+    pub prepared_hit: bool,
+    pub run_index: usize,
+    pub arena_requested_bytes: usize,
+    pub arena_physical_capacity_bytes: usize,
+    pub arena_lifetime_new_allocations: u64,
+    pub arena_new_allocations_this_run: u64,
+    pub physical_slot_reassignments: usize,
+    pub scratch_peak_capacity_bytes: usize,
+    pub scratch_preflight_bound_bytes: usize,
+    pub input_scalar_capacity_bytes: usize,
+    pub output_scalar_capacity_bytes: usize,
+    pub configured_workers: usize,
+    pub distinct_workers_used: usize,
+    pub tiles_executed: usize,
+}
+#[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// Explicit strict prepared CPU executor, disabled by default.
+    pub prepared_cpu: Option<PreparedCpuConfig>,
     pub host_pool: aixr_memory::PoolConfig,
     pub workers: usize,
     pub max_inflight: usize,
@@ -151,6 +253,7 @@ pub struct RuntimeConfig {
 impl RuntimeConfig {
     pub fn bounded(host_bytes: usize, workers: usize) -> Self {
         Self {
+            prepared_cpu: None,
             host_pool: aixr_memory::PoolConfig::bounded(host_bytes),
             workers,
             max_inflight: workers.saturating_mul(4).max(1),
@@ -178,6 +281,28 @@ impl RuntimeConfig {
                 "invalid worker, queue, session or record limit",
             ));
         }
+        if let Some(p) = &self.prepared_cpu {
+            if p.contexts == 0
+                || p.contexts > self.workers
+                || p.workers_per_context == 0
+                || p.workers_per_context > 64
+                || p.worker_queue_capacity == 0
+                || p.tile_elements == 0
+                || p.arena_budget_per_context == 0
+                || p.scratch_budget_per_context == 0
+                || p.contexts
+                    .checked_mul(p.workers_per_context)
+                    .is_none_or(|n| n > 128)
+                || p.contexts.checked_mul(p.arena_budget_per_context).is_none()
+                || p.contexts
+                    .checked_mul(p.scratch_budget_per_context)
+                    .is_none()
+            {
+                return Err(Error::InvalidConfig(
+                    "invalid prepared CPU context, worker or memory limit",
+                ));
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         for v in &self.vulkan_devices {
             if !seen.insert(v.adapter_index)
@@ -186,6 +311,10 @@ impl RuntimeConfig {
                 || v.max_contexts > v.max_inflight
                 || v.max_contexts > self.workers
                 || v.max_inflight > self.max_inflight
+                || v.constant_cache_entries_per_context > 4096
+                || v.constant_cache_bytes_per_context
+                    .checked_mul(v.max_contexts)
+                    .is_none()
             {
                 return Err(Error::InvalidConfig(
                     "duplicate adapter or invalid per-device queue/context limit",
@@ -287,6 +416,7 @@ pub struct NodeTrace {
 pub type CpuNodeTrace = NodeTrace;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventTrace {
+    pub cpu_arena: Option<CpuArenaTrace>,
     pub requested_backend: &'static str,
     pub requested_adapter: Option<VulkanAdapterInfo>,
     pub vulkan: Option<VulkanExecutionTrace>,

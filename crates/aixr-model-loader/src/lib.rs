@@ -123,9 +123,17 @@ fn mul(a: usize, b: usize) -> Result<usize> {
 fn add(a: usize, b: usize) -> Result<usize> {
     a.checked_add(b).ok_or(Error::Overflow)
 }
-fn config(g: &Gguf<'_>, limits: &Limits) -> Result<Config> {
+const TEXT_KEYS: &[&str] = &[
+    "aixr.tokenizer.model",
+    "aixr.tokenizer.pieces_hex",
+    "aixr.tokenizer.special_ids",
+    "aixr.tokenizer.special_labels",
+    "aixr.tokenizer.merges",
+    "aixr.generation.eos_id",
+];
+fn config(g: &Gguf<'_>, limits: &Limits, allow_text_metadata: bool) -> Result<Config> {
     for &key in g.metadata.keys() {
-        if !KEYS.contains(&key) {
+        if !(KEYS.contains(&key) || allow_text_metadata && TEXT_KEYS.contains(&key)) {
             return Err(Error::UnknownMetadata(key.to_string()));
         }
     }
@@ -190,11 +198,18 @@ pub fn expected_shapes(c: &Config) -> Result<BTreeMap<String, Vec<usize>>> {
 }
 /// Validates all metadata and tensor descriptors before any dense weight conversion.
 pub fn load(data: &[u8], limits: &Limits) -> Result<Loaded> {
+    load_internal(data, limits, false)
+}
+/// Opt-in: ignores only the explicitly named text metadata keys. The caller must validate their values.
+pub fn load_allow_text_metadata(data: &[u8], limits: &Limits) -> Result<Loaded> {
+    load_internal(data, limits, true)
+}
+fn load_internal(data: &[u8], limits: &Limits, allow_text_metadata: bool) -> Result<Loaded> {
     if data.len() > limits.max_file_bytes {
         return Err(Error::Limit("file bytes"));
     }
     let g = aixr_gguf::parse(data, &limits.container)?;
-    let c = config(&g, limits)?;
+    let c = config(&g, limits, allow_text_metadata)?;
     let shapes = expected_shapes(&c)?;
     let mut report = LoadReport {
         tensor_count: g.descriptors().len(),

@@ -86,6 +86,7 @@ dependencies = [
 name = "aixr-execution-plan"
 version = "0.1.0"
 dependencies = [
+ "aixr-cpu-executor",
  "aixr-graph",
  "aixr-memory",
  "serde",
@@ -245,9 +246,20 @@ name = "aixr-runtime"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-execution-plan",
  "aixr-graph",
  "aixr-memory",
  "aixr-vulkan",
+ "serde_json",
+]
+
+[[package]]
+name = "aixr-runtime-capi"
+version = "0.1.0"
+dependencies = [
+ "aixr-graph",
+ "aixr-memory",
+ "aixr-runtime",
 ]
 
 [[package]]
@@ -274,10 +286,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-text-runtime"
+version = "0.1.0"
+dependencies = [
+ "aixr-compact-decoder",
+ "aixr-gguf",
+ "aixr-model-loader",
+ "aixr-tokenizer",
+]
+
+[[package]]
 name = "aixr-tokenizer"
 version = "0.1.0"
 dependencies = [
  "aixr-gguf",
+]
+
+[[package]]
+name = "aixr-training-runtime"
+version = "0.1.0"
+dependencies = [
+ "aixr-autograd",
+ "aixr-checkpoint-grad",
+ "aixr-core",
+ "aixr-nn",
 ]
 
 [[package]]

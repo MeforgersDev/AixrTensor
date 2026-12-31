@@ -76,9 +76,17 @@ const KEYS: &[&str] = &[
     "aixr.rope.freq_base",
     "aixr.rms_epsilon",
 ];
-fn config(g: &Gguf<'_>, limits: &Limits) -> Result<Config> {
+const TEXT_KEYS: &[&str] = &[
+    "aixr.tokenizer.model",
+    "aixr.tokenizer.pieces_hex",
+    "aixr.tokenizer.special_ids",
+    "aixr.tokenizer.special_labels",
+    "aixr.tokenizer.merges",
+    "aixr.generation.eos_id",
+];
+fn config(g: &Gguf<'_>, limits: &Limits, allow_text_metadata: bool) -> Result<Config> {
     for &key in g.metadata.keys() {
-        if !KEYS.contains(&key) {
+        if !(KEYS.contains(&key) || allow_text_metadata && TEXT_KEYS.contains(&key)) {
             return Err(Error::UnknownMetadata(key.to_string()));
         }
     }
@@ -123,11 +131,22 @@ fn config(g: &Gguf<'_>, limits: &Limits) -> Result<Config> {
     Ok(c)
 }
 pub fn load<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
+    load_internal(bytes, limits, false)
+}
+/// Opt-in: ignores only explicitly named text metadata keys. Caller must validate their values.
+pub fn load_allow_text_metadata<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
+    load_internal(bytes, limits, true)
+}
+fn load_internal<'a>(
+    bytes: &'a [u8],
+    limits: &Limits,
+    allow_text_metadata: bool,
+) -> Result<Model<'a>> {
     if bytes.len() > limits.loader.max_file_bytes {
         return Err(Error::Limit("file bytes"));
     }
     let g = aixr_gguf::parse(bytes, &limits.loader.container)?;
-    let c = config(&g, limits)?;
+    let c = config(&g, limits, allow_text_metadata)?;
     let shapes = aixr_model_loader::expected_shapes(&c)?;
     let cache = mul(mul(mul(2, c.kv_width()?)?, c.max_sequence)?, c.layers)?;
     if cache > limits.loader.max_cache_elements {

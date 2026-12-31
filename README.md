@@ -83,6 +83,10 @@ Python, NumPy, PyTorch or another tensor execution framework.
   cache, exclusive per-job counter deltas and cooperative cancellation.
 - Native CPU graph C ABI with bounded JSON/SafeTensors input, owned results,
   explicit tensor reads and real operator trace.
+- Native runtime integration: persistent Vulkan graph contexts, optional prepared
+  CPU arena and reusable worker backend, per-context native allocation ledger,
+  async C ABI, same-file checked GGUF tokenizer+compact inference and deterministic
+  training checkpoint/resume.
 - Deterministic input benchmarks, numerical checks and measured timing.
 
 The project is in early development. In particular, a physical Intel Arc or

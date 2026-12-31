@@ -1,0 +1,11 @@
+[package]
+name = "aixr-training-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+aixr-autograd = { path = "../aixr-autograd" }
+aixr-checkpoint-grad = { path = "../aixr-checkpoint-grad" }
+aixr-nn = { path = "../aixr-nn" }

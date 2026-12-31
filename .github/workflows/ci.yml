@@ -30,6 +30,9 @@ jobs:
       - name: Native C caller (Linux)
         if: runner.os == 'Linux'
         run: sh crates/aixr-capi/tests/run_c_harness.sh release
+      - name: Native async runtime C caller (Linux)
+        if: runner.os == 'Linux'
+        run: sh crates/aixr-runtime-capi/tests/run_c_harness.sh release
       - name: Native graph C caller (Linux)
         if: runner.os == 'Linux'
         run: sh crates/aixr-graph-capi/tests/run_c_harness.sh release
@@ -91,6 +94,13 @@ jobs:
         run: cargo test --locked -p aixr-vulkan --test vulkan_quantized -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan adapter identity and reusable sessions
         run: cargo test --locked -p aixr-vulkan --test vulkan_session -- --ignored --test-threads=1 --nocapture
+      - name: Native Vulkan allocation budget and lifetime
+        run: cargo test --locked -p aixr-vulkan --test vulkan_memory_budget -- --ignored --test-threads=1 --nocapture
+      - name: Native Vulkan indexed and materialized-view graph
+        env:
+          AIXR_VULKAN_TEST_DEVICE: "0"
+          AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
+        run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_views -- --ignored --test-threads=1 --nocapture
       - name: Actual persistent Vulkan graph session
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"

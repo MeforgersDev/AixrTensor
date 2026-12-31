@@ -1,4 +1,5 @@
 //! Strict, bounded graph schema, CPU execution, and independent scalar verification.
+pub mod capability;
 pub mod error;
 pub mod execute;
 pub mod io;

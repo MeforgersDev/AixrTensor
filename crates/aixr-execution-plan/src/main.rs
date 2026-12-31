@@ -16,6 +16,12 @@ fn main() -> std::process::ExitCode {
 }
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let a: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(
+        a.first().map(String::as_str),
+        Some("run-parallel" | "verify-parallel")
+    ) {
+        return run_parallel(&a);
+    }
     if !(2..=4).contains(&a.len()) {
         return Err(
             "usage: aixr-execution-plan inspect GRAPH | run|run-distinct|verify GRAPH ARENA_BYTES [INPUTS]"
@@ -48,6 +54,45 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if a[0] == "verify" {
         let mut check =
             compare_outputs(&report.outputs, &reference_outputs(&g, &inputs, &l)?, None)?;
+        check.candidate = report.device.into();
+        println!("{}", serde_json::to_string_pretty(&check)?);
+        Ok(check.passed)
+    } else {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        Ok(true)
+    }
+}
+
+fn run_parallel(a: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
+    use aixr_execution_plan::{CancellationToken, ParallelConfig, PreparedExecution, WorkerConfig};
+    if !(6..=7).contains(&a.len()) {
+        return Err("usage: aixr-execution-plan run-parallel|verify-parallel GRAPH ARENA_BYTES SCRATCH_BYTES WORKERS TILE_ELEMENTS [INPUTS]".into());
+    }
+    let limits = Limits::default();
+    let graph = load_graph(Path::new(&a[1]), &limits)?;
+    let workers: usize = a[4].parse()?;
+    let config = ParallelConfig {
+        arena_budget: a[2].parse()?,
+        scratch_budget: a[3].parse()?,
+        tile_elements: a[5].parse()?,
+        workers: WorkerConfig {
+            workers,
+            queue_capacity: workers.checked_mul(2).ok_or("worker count overflow")?,
+        },
+    };
+    let inputs = if a.len() == 7 {
+        load_inputs(Path::new(&a[6]), &limits)?
+    } else {
+        TensorSet::new()
+    };
+    let mut prepared = PreparedExecution::new(&graph, &limits, config)?;
+    let report = prepared.execute(&inputs, &CancellationToken::new())?;
+    if a[0] == "verify-parallel" {
+        let mut check = compare_outputs(
+            &report.outputs,
+            &reference_outputs(&graph, &inputs, &limits)?,
+            None,
+        )?;
         check.candidate = report.device.into();
         println!("{}", serde_json::to_string_pretty(&check)?);
         Ok(check.passed)

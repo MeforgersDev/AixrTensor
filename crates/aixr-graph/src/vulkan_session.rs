@@ -6,7 +6,10 @@ use crate::{
     execute::{RunReport, VulkanAdapterReport},
     schema::{Graph, Limits, TensorSet},
 };
-use aixr_vulkan::{AdapterPolicy, ExecutionStats, GpuBuffer, VulkanBackend};
+use aixr_vulkan::{
+    AdapterPolicy, AdapterSelector, ExecutionStats, GpuBuffer, MemoryBudget, MemoryUsage,
+    VulkanBackend,
+};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -128,6 +131,10 @@ pub struct SessionJob {
 #[derive(Debug, Serialize)]
 pub struct SessionStatistics {
     pub adapter: VulkanAdapterReport,
+    /// Process-local native context identity, never a raw Vulkan handle.
+    pub native_session_id: u64,
+    /// Actual buffer allocations, not device heap capacity or process RSS.
+    pub memory: SessionMemoryReport,
     pub state: SessionState,
     pub terminal_reason: Option<String>,
     pub jobs_started: u64,
@@ -138,6 +145,66 @@ pub struct SessionStatistics {
     pub cache: CacheReport,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MemoryCategoryReport {
+    pub live_bytes: u64,
+    pub pending_bytes: u64,
+    pub peak_live_bytes: u64,
+    pub peak_reserved_bytes: u64,
+    pub live_allocations: u64,
+    pub pending_allocations: u64,
+    pub peak_live_allocations: u64,
+    pub peak_reserved_allocations: u64,
+    pub retained_bytes: u64,
+    pub retained_allocations: u64,
+}
+impl From<aixr_vulkan::MemoryCategoryUsage> for MemoryCategoryReport {
+    fn from(u: aixr_vulkan::MemoryCategoryUsage) -> Self {
+        Self {
+            live_bytes: u.live_bytes,
+            pending_bytes: u.pending_bytes,
+            peak_live_bytes: u.peak_live_bytes,
+            peak_reserved_bytes: u.peak_reserved_bytes,
+            live_allocations: u.live_allocations,
+            pending_allocations: u.pending_allocations,
+            peak_live_allocations: u.peak_live_allocations,
+            peak_reserved_allocations: u.peak_reserved_allocations,
+            retained_bytes: u.retained_bytes,
+            retained_allocations: u.retained_allocations,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SessionMemoryReport {
+    pub budget_device_bytes: u64,
+    pub budget_staging_bytes: u64,
+    pub budget_total_bytes: u64,
+    pub effective_allocation_limit: u64,
+    pub total: MemoryCategoryReport,
+    pub device: MemoryCategoryReport,
+    pub tensor: MemoryCategoryReport,
+    pub parameter: MemoryCategoryReport,
+    pub staging: MemoryCategoryReport,
+    pub denied_reservations: u64,
+    pub rolled_back_reservations: u64,
+}
+impl From<MemoryUsage> for SessionMemoryReport {
+    fn from(u: MemoryUsage) -> Self {
+        Self {
+            budget_device_bytes: u.budget.max_device_bytes,
+            budget_staging_bytes: u.budget.max_staging_bytes,
+            budget_total_bytes: u.budget.max_total_bytes,
+            effective_allocation_limit: u.effective_allocation_limit,
+            total: u.total.into(),
+            device: u.device.into(),
+            tensor: u.tensor.into(),
+            parameter: u.parameter.into(),
+            staging: u.staging.into(),
+            denied_reservations: u.denied_reservations,
+            rolled_back_reservations: u.rolled_back_reservations,
+        }
+    }
+}
 struct Entry {
     bits: Vec<u32>,
     buffer: GpuBuffer,
@@ -334,6 +401,23 @@ impl VulkanGraphSession {
         cache_bytes: usize,
         max_cache_entries: usize,
     ) -> Result<Self> {
+        Self::open_with_memory_budget(
+            selector,
+            allow_software,
+            cache_bytes,
+            max_cache_entries,
+            MemoryBudget::UNLIMITED,
+        )
+    }
+    /// Open a strict device session with per-context actual buffer-allocation
+    /// ceilings. The logical constant-cache bound is enforced independently.
+    pub fn open_with_memory_budget(
+        selector: SessionSelector,
+        allow_software: bool,
+        cache_bytes: usize,
+        max_cache_entries: usize,
+        budget: MemoryBudget,
+    ) -> Result<Self> {
         if max_cache_entries > 4096 {
             return Err(E::Limit("resident cache entry cap".into()));
         }
@@ -342,22 +426,25 @@ impl VulkanGraphSession {
         } else {
             AdapterPolicy::PhysicalGpuOnly
         };
-        let backend = match selector {
-            SessionSelector::Uuid(uuid) => VulkanBackend::new_by_uuid(uuid, policy),
+        let backend_selector = match selector {
+            SessionSelector::Uuid(uuid) => AdapterSelector::Uuid(uuid),
             SessionSelector::ExpectedUuid { index, uuid } => {
-                VulkanBackend::new_expected_uuid(index, uuid, policy)
+                AdapterSelector::ExpectedUuid { index, uuid }
             }
-        }
-        .map_err(|e| match e {
-            aixr_vulkan::Error::InvalidAdapterUuid
-            | aixr_vulkan::Error::AdapterUuidNotFound(_)
-            | aixr_vulkan::Error::AmbiguousAdapterUuid(_)
-            | aixr_vulkan::Error::AdapterUuidMismatch { .. } => E::AdapterIdentity(e.to_string()),
-            _ => E::Execution {
-                node: "Vulkan session open".into(),
-                detail: e.to_string(),
-            },
-        })?;
+        };
+        let backend = VulkanBackend::open_with_memory_budget(backend_selector, policy, budget)
+            .map_err(|e| match e {
+                aixr_vulkan::Error::InvalidAdapterUuid
+                | aixr_vulkan::Error::AdapterUuidNotFound(_)
+                | aixr_vulkan::Error::AmbiguousAdapterUuid(_)
+                | aixr_vulkan::Error::AdapterUuidMismatch { .. } => {
+                    E::AdapterIdentity(e.to_string())
+                }
+                _ => E::Execution {
+                    node: "Vulkan session open".into(),
+                    detail: e.to_string(),
+                },
+            })?;
         let expected = match selector {
             SessionSelector::Uuid(uuid) | SessionSelector::ExpectedUuid { uuid, .. } => uuid,
         };
@@ -389,10 +476,15 @@ impl VulkanGraphSession {
         inner.cache.clear();
         Ok(())
     }
+    pub fn memory_usage(&self) -> Result<MemoryUsage> {
+        Ok(self.lock()?.backend.memory_usage())
+    }
     pub fn statistics(&self) -> Result<SessionStatistics> {
         let inner = self.lock()?;
         Ok(SessionStatistics {
             adapter: adapter_report(inner.backend.info()),
+            native_session_id: inner.backend.session_id(),
+            memory: inner.backend.memory_usage().into(),
             state: if inner.terminal_reason.is_some() {
                 SessionState::Terminal
             } else {
