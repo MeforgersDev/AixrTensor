@@ -15,6 +15,7 @@ mod instance;
 mod memory;
 mod pipeline;
 mod quantized;
+mod transfer;
 
 pub use backend::{
     AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp, ExecutionStats,
@@ -28,3 +29,4 @@ pub use instance::{
 };
 pub use memory::{GpuBuffer, GpuMask};
 pub use quantized::GpuQuantizedWeights;
+pub use transfer::{TransferAdapter, TransferBudget, TransferPath, TransferReport};

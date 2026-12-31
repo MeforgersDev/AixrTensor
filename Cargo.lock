@@ -26,6 +26,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-checkpoint-grad"
+version = "0.1.0"
+dependencies = [
+ "aixr-autograd",
+ "aixr-core",
+]
+
+[[package]]
 name = "aixr-compact-decoder"
 version = "0.1.0"
 dependencies = [
@@ -39,6 +47,13 @@ dependencies = [
 [[package]]
 name = "aixr-core"
 version = "0.1.0"
+
+[[package]]
+name = "aixr-cpu-executor"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
 
 [[package]]
 name = "aixr-cpu-opt"
@@ -121,6 +136,15 @@ dependencies = [
  "aixr-core",
  "aixr-quant",
  "aixr-vulkan",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aixr-graph-capi"
+version = "0.1.0"
+dependencies = [
+ "aixr-graph",
  "serde",
  "serde_json",
 ]
@@ -247,6 +271,13 @@ dependencies = [
  "aixr-autograd",
  "aixr-core",
  "aixr-nn",
+]
+
+[[package]]
+name = "aixr-tokenizer"
+version = "0.1.0"
+dependencies = [
+ "aixr-gguf",
 ]
 
 [[package]]

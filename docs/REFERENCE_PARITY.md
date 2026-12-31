@@ -125,3 +125,34 @@ preserve the Apache license and attribution. DLPack does not encode an
 allocation length; the caller must honestly provide the readable extent.
 No claim of arbitrary untrusted pointer validity, Python capsule support,
 GPU or zero-copy interop, or Windows C qualification.
+
+## Persistent execution infrastructure
+
+| Area | Reference and native source | Executed evidence and boundary |
+|---|---|---|
+| Byte/BPE tokenizer | [llama.cpp vocabulary source](https://github.com/ggml-org/llama.cpp/blob/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1/src/llama-vocab.cpp), MIT; [tiktoken](https://github.com/openai/tiktoken/tree/79dc2c0533685b893616c78160b5d9e40876e724), MIT; [native tokenizer](../crates/aixr-tokenizer/README.md). | Actual pinned tiktoken Rust build without Python feature, 11 compatible token sequences exact; 16,383 exhaustive strings vs independent oracle. Explicit supported pair-BPE dialect; not arbitrary tiktoken/SentencePiece equivalence. |
+| Native tile executor | Candle [CPU source](https://github.com/huggingface/candle/tree/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src), rayon-core 1.13.0 VCS `7af20d7692d5decbcb4adcaa079cd607e3e50814` MIT OR Apache-2.0; [CPU executor](../crates/aixr-cpu-executor/README.md). | 72 actual native math configurations and independent scalar parity; four persistent distinct threads, concurrency/bounds/cancel/panic/shutdown tested. External pool runtime performance NOT_RUN. |
+| Gradient checkpoint | [PyTorch checkpoint.py](https://github.com/pytorch/pytorch/blob/f2e53d14a867e50cca386b5723c83f0b75d1e36f/torch/utils/checkpoint.py), license and functions in [source study](../crates/aixr-checkpoint-grad/REFERENCES.md). | Actual 48-layer F64 fixture: 99,328→22,528 B tracked peak activation bytes, 8,192 B retained; 48 extra recomputed forward layers. Bitwise identical gradients and 250 training steps, independent scalar FD max 7.870e-12. PyTorch execution NOT_RUN. |
+| Native Vulkan transfer | [ggml Vulkan buffers](https://github.com/ggml-org/llama.cpp/blob/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp), MIT; [transfer implementation](../crates/aixr-vulkan/TRANSFER_OPERATIONS.md). | Native same-session device-range chain 36 copied bytes, two submissions, zero host traffic/dispatch; cross-session 20 B actual readback and 20 B upload, exact raw bits and concurrent opposite-direction copying. Software adapter, separate logical contexts; no P2P or hardware claim. |
+
+Persistent [graph sessions](../crates/aixr-graph/SESSION.md) reuse a real
+native Vulkan context and bounded exact-bit inline constant cache. The
+same graph was executed twice: first tensor upload 56 B, second 0 B
+(three cache hits), changed input 24 B. Each execution has three actual
+dispatches and 16 B requested output. A repeated attention graph uploads
+only 120 B mask data on the second execution (440 B first). Mutable
+external activations continue to upload. Serialized exclusive job
+execution prevents per-job stats contamination. Cancelled or invalid
+preflight produces zero device work. Cooperative cancellation cannot
+interrupt already-submitted synchronous operations. Graph cache and
+backend context are persistent; integration into the general multi-device
+runtime queue and physical hardware qualification are separate gates.
+
+The [native graph C ABI](../crates/aixr-graph-capi/REFERENCE_COMPARISON.md)
+is a synchronous CPU graph session interface with bounded JSON and
+SafeTensors graph weights/inputs, typed owned result handles and explicit
+output/trace reads. Pinned ONNX Runtime C session APIs were inspected at
+source level and an actual native ORT 1.22.0 CPU session executed equivalent
+2×2 F32 reference model fixtures. Add [6,8,10,12] and MatMul [19,22,43,50]
+match actual Aixr graph C session/golden values. No provider, async, GPU
+C session or arbitrary ONNX model compatibility is claimed.

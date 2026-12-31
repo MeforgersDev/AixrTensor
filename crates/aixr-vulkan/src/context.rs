@@ -4,7 +4,7 @@ use crate::{
 };
 use ash::{vk, Device};
 use std::sync::{
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU64, AtomicU8, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -12,8 +12,21 @@ use std::time::{Duration, Instant};
 const HEALTHY: u8 = 0;
 const LOST: u8 = 1;
 const UNKNOWN: u8 = 2;
+// Process-local monotonically allocated identity, not a native handle.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+fn allocate_session_id() -> Result<u64> {
+    let mut id = NEXT_SESSION.load(Ordering::Relaxed);
+    loop {
+        let next = id.checked_add(1).ok_or(Error::Overflow)?;
+        match NEXT_SESSION.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(id),
+            Err(observed) => id = observed,
+        }
+    }
+}
 
 pub(crate) struct Context {
+    pub(crate) session_id: u64,
     // Instance retained until device/dispatch-table destruction.
     pub(crate) instance: Option<Arc<InstanceState>>,
     pub(crate) device: Device,
@@ -26,6 +39,7 @@ pub(crate) struct Context {
 }
 impl Context {
     pub(crate) fn new(selector: AdapterSelector, policy: AdapterPolicy) -> Result<Arc<Self>> {
+        let session_id = allocate_session_id()?;
         let instance = InstanceState::new()?;
         let devices = instance.enumerate()?;
         let infos: Vec<_> = devices
@@ -91,6 +105,7 @@ impl Context {
             }
         };
         Ok(Arc::new(Self {
+            session_id,
             instance: Some(instance),
             device,
             info,

@@ -1,0 +1,533 @@
+//! Persistent strict graph sessions. The backend is private and cannot be
+//! cloned outside the execution lock: per-job delta accounting is exclusive.
+use super::{adapter_report, execute_prepared, prepare};
+use crate::{
+    error::{GraphError as E, Result},
+    execute::{RunReport, VulkanAdapterReport},
+    schema::{Graph, Limits, TensorSet},
+};
+use aixr_vulkan::{AdapterPolicy, ExecutionStats, GpuBuffer, VulkanBackend};
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
+
+/// Cancellation is cooperative at completed synchronous Vulkan operations.
+/// No submitted command is forcibly interrupted or buffer freed in flight.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SessionSelector {
+    Uuid([u8; 16]),
+    ExpectedUuid { index: usize, uuid: [u8; 16] },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct StatsSnapshot {
+    pub dispatches: u64,
+    pub tensor_upload_bytes: u64,
+    pub parameter_upload_bytes: u64,
+    pub download_bytes: u64,
+    pub validation_download_bytes: u64,
+    pub submissions: u64,
+    pub host_submit_wait_ns: u64,
+}
+impl From<ExecutionStats> for StatsSnapshot {
+    fn from(s: ExecutionStats) -> Self {
+        Self {
+            dispatches: s.dispatches,
+            tensor_upload_bytes: s.tensor_upload_bytes,
+            parameter_upload_bytes: s.parameter_upload_bytes,
+            download_bytes: s.download_bytes,
+            validation_download_bytes: s.validation_download_bytes,
+            submissions: s.submissions,
+            host_submit_wait_ns: s.host_submit_wait_ns,
+        }
+    }
+}
+impl StatsSnapshot {
+    /// Saturating native counters cannot provide trustworthy deltas once
+    /// saturated; a regression also indicates an invalid snapshot.
+    pub fn checked_delta(self, before: Self) -> Result<Self> {
+        fn delta(after: u64, before: u64) -> Result<u64> {
+            if after == u64::MAX || before == u64::MAX {
+                return Err(E::Limit("Vulkan counter saturated".into()));
+            }
+            after
+                .checked_sub(before)
+                .ok_or_else(|| E::Validation("Vulkan counter regressed".into()))
+        }
+        Ok(Self {
+            dispatches: delta(self.dispatches, before.dispatches)?,
+            tensor_upload_bytes: delta(self.tensor_upload_bytes, before.tensor_upload_bytes)?,
+            parameter_upload_bytes: delta(
+                self.parameter_upload_bytes,
+                before.parameter_upload_bytes,
+            )?,
+            download_bytes: delta(self.download_bytes, before.download_bytes)?,
+            validation_download_bytes: delta(
+                self.validation_download_bytes,
+                before.validation_download_bytes,
+            )?,
+            submissions: delta(self.submissions, before.submissions)?,
+            host_submit_wait_ns: delta(self.host_submit_wait_ns, before.host_submit_wait_ns)?,
+        })
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Ready,
+    Terminal,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Completed,
+    Cancelled,
+    Failed,
+}
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct CacheReport {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub retained_entries: usize,
+    pub retained_device_logical_bytes: usize,
+    pub retained_host_key_bytes: usize,
+}
+#[derive(Debug, Serialize)]
+pub struct SessionJob {
+    pub id: u64,
+    pub status: JobStatus,
+    pub state_after: SessionState,
+    pub error: Option<String>,
+    pub report: Option<RunReport>,
+    pub counters_before: StatsSnapshot,
+    pub counters_after: StatsSnapshot,
+    pub counters_delta: Option<StatsSnapshot>,
+    pub cache: CacheReport,
+}
+#[derive(Debug, Serialize)]
+pub struct SessionStatistics {
+    pub adapter: VulkanAdapterReport,
+    pub state: SessionState,
+    pub terminal_reason: Option<String>,
+    pub jobs_started: u64,
+    pub jobs_completed: u64,
+    pub jobs_failed: u64,
+    pub jobs_cancelled: u64,
+    pub cumulative: StatsSnapshot,
+    pub cache: CacheReport,
+}
+
+struct Entry {
+    bits: Vec<u32>,
+    buffer: GpuBuffer,
+    last_use: u64,
+}
+struct ResidentCache {
+    entries: BTreeMap<String, Entry>,
+    logical_bytes: usize,
+    key_bytes: usize,
+    byte_limit: usize,
+    max_entries: usize,
+}
+impl ResidentCache {
+    fn new(byte_limit: usize, max_entries: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            logical_bytes: 0,
+            key_bytes: 0,
+            byte_limit,
+            max_entries,
+        }
+    }
+    fn report(&self) -> CacheReport {
+        CacheReport {
+            retained_entries: self.entries.len(),
+            retained_device_logical_bytes: self.logical_bytes,
+            retained_host_key_bytes: self.key_bytes,
+            ..CacheReport::default()
+        }
+    }
+    fn remove(&mut self, id: &str) -> bool {
+        if let Some(old) = self.entries.remove(id) {
+            self.logical_bytes -= old.buffer.logical_bytes() as usize;
+            self.key_bytes -= old.bits.capacity() * std::mem::size_of::<u32>();
+            true
+        } else {
+            false
+        }
+    }
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.logical_bytes = 0;
+        self.key_bytes = 0;
+    }
+}
+pub(super) struct JobHooks<'a> {
+    token: Option<&'a CancellationToken>,
+    cache: Option<&'a mut ResidentCache>,
+    job: u64,
+    observed_cancel: bool,
+    report: CacheReport,
+}
+impl<'a> JobHooks<'a> {
+    pub(super) fn none() -> Self {
+        Self {
+            token: None,
+            cache: None,
+            job: 0,
+            observed_cancel: false,
+            report: CacheReport::default(),
+        }
+    }
+    pub(super) fn check_cancel(&mut self) -> Result<()> {
+        if self.token.is_some_and(CancellationToken::is_cancelled) {
+            self.observed_cancel = true;
+            return Err(E::Execution {
+                node: "session cancellation".into(),
+                detail: "cancelled at a completed Vulkan operation boundary".into(),
+            });
+        }
+        Ok(())
+    }
+    pub(super) fn upload(
+        &mut self,
+        backend: &VulkanBackend,
+        id: &str,
+        values: &[f32],
+        inline: bool,
+    ) -> Result<GpuBuffer> {
+        let create = || {
+            backend.upload(values).map_err(|e| E::Execution {
+                node: id.into(),
+                detail: e.to_string(),
+            })
+        };
+        // No caching of external activations, empty values, or one-shot jobs.
+        let Some(cache) = self
+            .cache
+            .as_deref_mut()
+            .filter(|c| inline && !values.is_empty() && c.byte_limit > 0 && c.max_entries > 0)
+        else {
+            return create();
+        };
+        if let Some(entry) = cache.entries.get_mut(id) {
+            if entry.bits.len() == values.len()
+                && entry
+                    .bits
+                    .iter()
+                    .zip(values)
+                    .all(|(&b, x)| b == x.to_bits())
+            {
+                self.report.hits += 1;
+                entry.last_use = self.job;
+                return Ok(entry.buffer.clone());
+            }
+        }
+        self.report.misses += 1;
+        let bytes = values
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| E::Limit("resident cache bytes".into()))?;
+        if cache.remove(id) {
+            self.report.evictions += 1;
+        }
+        if bytes > cache.byte_limit {
+            return create();
+        }
+        // Both GPU logical payload and host exact-bit keys are separately
+        // bounded by the same configurable byte limit.
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(values.len())
+            .map_err(|e| E::Limit(format!("resident key allocation: {e}")))?;
+        bits.extend(values.iter().map(|x| x.to_bits()));
+        let key_bytes = bits
+            .capacity()
+            .checked_mul(4)
+            .ok_or_else(|| E::Limit("resident key bytes".into()))?;
+        if key_bytes > cache.byte_limit {
+            return create();
+        }
+        while cache.entries.len() >= cache.max_entries
+            || cache.logical_bytes > cache.byte_limit - bytes
+            || cache.key_bytes > cache.byte_limit - key_bytes
+        {
+            let victim = cache
+                .entries
+                .iter()
+                .min_by_key(|(id, e)| (e.last_use, *id))
+                .map(|(id, _)| id.clone())
+                .ok_or_else(|| E::Validation("resident cache eviction invariant".into()))?;
+            cache.remove(&victim);
+            self.report.evictions += 1;
+        }
+        let buffer = create()?;
+        if usize::try_from(buffer.logical_bytes()).ok() != Some(bytes) {
+            return Err(E::Validation("resident upload extent mismatch".into()));
+        }
+        cache.entries.insert(
+            id.to_owned(),
+            Entry {
+                bits,
+                buffer: buffer.clone(),
+                last_use: self.job,
+            },
+        );
+        cache.logical_bytes += bytes;
+        cache.key_bytes += key_bytes;
+        Ok(buffer)
+    }
+    fn finish_cache(&self) -> CacheReport {
+        if let Some(cache) = self.cache.as_deref() {
+            CacheReport {
+                hits: self.report.hits,
+                misses: self.report.misses,
+                evictions: self.report.evictions,
+                ..cache.report()
+            }
+        } else {
+            self.report
+        }
+    }
+}
+
+struct Inner {
+    backend: VulkanBackend,
+    cache: ResidentCache,
+    terminal_reason: Option<String>,
+    jobs_started: u64,
+    jobs_completed: u64,
+    jobs_failed: u64,
+    jobs_cancelled: u64,
+}
+/// One native Vulkan context and one serialized queue of graph jobs.
+/// Callers may share an Arc<Session>; no backend handle is exposed.
+pub struct VulkanGraphSession {
+    inner: Mutex<Inner>,
+}
+impl VulkanGraphSession {
+    /// Explicit nonzero device UUID required. Optional expected ordinal is
+    /// verified atomically on the actual creation handle by the backend.
+    pub fn open(
+        selector: SessionSelector,
+        allow_software: bool,
+        cache_bytes: usize,
+        max_cache_entries: usize,
+    ) -> Result<Self> {
+        if max_cache_entries > 4096 {
+            return Err(E::Limit("resident cache entry cap".into()));
+        }
+        let policy = if allow_software {
+            AdapterPolicy::AnyVulkan
+        } else {
+            AdapterPolicy::PhysicalGpuOnly
+        };
+        let backend = match selector {
+            SessionSelector::Uuid(uuid) => VulkanBackend::new_by_uuid(uuid, policy),
+            SessionSelector::ExpectedUuid { index, uuid } => {
+                VulkanBackend::new_expected_uuid(index, uuid, policy)
+            }
+        }
+        .map_err(|e| match e {
+            aixr_vulkan::Error::InvalidAdapterUuid
+            | aixr_vulkan::Error::AdapterUuidNotFound(_)
+            | aixr_vulkan::Error::AmbiguousAdapterUuid(_)
+            | aixr_vulkan::Error::AdapterUuidMismatch { .. } => E::AdapterIdentity(e.to_string()),
+            _ => E::Execution {
+                node: "Vulkan session open".into(),
+                detail: e.to_string(),
+            },
+        })?;
+        let expected = match selector {
+            SessionSelector::Uuid(uuid) | SessionSelector::ExpectedUuid { uuid, .. } => uuid,
+        };
+        if backend.info().uuid != expected {
+            return Err(E::AdapterIdentity(
+                "session device differs from requested UUID".into(),
+            ));
+        }
+        Ok(Self {
+            inner: Mutex::new(Inner {
+                backend,
+                cache: ResidentCache::new(cache_bytes, max_cache_entries),
+                terminal_reason: None,
+                jobs_started: 0,
+                jobs_completed: 0,
+                jobs_failed: 0,
+                jobs_cancelled: 0,
+            }),
+        })
+    }
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+        self.inner.lock().map_err(|_| E::Execution {
+            node: "Vulkan session".into(),
+            detail: "session lock poisoned; close session".into(),
+        })
+    }
+    pub fn clear_cache(&self) -> Result<()> {
+        let mut inner = self.lock()?;
+        inner.cache.clear();
+        Ok(())
+    }
+    pub fn statistics(&self) -> Result<SessionStatistics> {
+        let inner = self.lock()?;
+        Ok(SessionStatistics {
+            adapter: adapter_report(inner.backend.info()),
+            state: if inner.terminal_reason.is_some() {
+                SessionState::Terminal
+            } else {
+                SessionState::Ready
+            },
+            terminal_reason: inner.terminal_reason.clone(),
+            jobs_started: inner.jobs_started,
+            jobs_completed: inner.jobs_completed,
+            jobs_failed: inner.jobs_failed,
+            jobs_cancelled: inner.jobs_cancelled,
+            cumulative: inner.backend.stats().into(),
+            cache: inner.cache.report(),
+        })
+    }
+    /// Every admitted call receives a monotonically numbered job outcome,
+    /// even when preflight/cancellation fails. Terminal sessions reject new
+    /// work; unsuccessful jobs expose partial real counters but no outputs.
+    pub fn run(
+        &self,
+        graph: &Graph,
+        external: &TensorSet,
+        limits: &Limits,
+        token: &CancellationToken,
+    ) -> Result<SessionJob> {
+        let mut inner = self.lock()?;
+        if let Some(reason) = &inner.terminal_reason {
+            return Err(E::Execution {
+                node: "Vulkan session terminal".into(),
+                detail: reason.clone(),
+            });
+        }
+        if let Err(e) = inner.backend.check_health() {
+            inner.terminal_reason = Some(e.to_string());
+            inner.cache.clear();
+            return Err(E::Execution {
+                node: "Vulkan session terminal".into(),
+                detail: e.to_string(),
+            });
+        }
+        inner.jobs_started = inner
+            .jobs_started
+            .checked_add(1)
+            .ok_or_else(|| E::Limit("session job sequence overflow".into()))?;
+        let id = inner.jobs_started;
+        let before = StatsSnapshot::from(inner.backend.stats());
+        let start = Instant::now();
+        let device = format!("vulkan:{}", inner.backend.info().index);
+        let Inner { backend, cache, .. } = &mut *inner;
+        let mut hooks = JobHooks {
+            token: Some(token),
+            cache: Some(cache),
+            job: id,
+            observed_cancel: false,
+            report: CacheReport::default(),
+        };
+        let result = (|| {
+            hooks.check_cancel()?;
+            let prepared = prepare(graph, external, limits)?;
+            hooks.check_cancel()?;
+            execute_prepared(graph, prepared, backend, device, start, &mut hooks)
+        })();
+        let observed_cancel = hooks.observed_cancel;
+        let mut cache_report = hooks.finish_cache();
+        let after = StatsSnapshot::from(inner.backend.stats());
+        let (delta, delta_error) = match after.checked_delta(before) {
+            Ok(s) => (Some(s), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        if let Some(error) = delta_error.clone() {
+            inner.terminal_reason = Some(error);
+        }
+        if let Err(e) = inner.backend.check_health() {
+            inner.terminal_reason = Some(e.to_string());
+        }
+        if inner.terminal_reason.is_some() {
+            inner.cache.clear();
+            cache_report.retained_entries = 0;
+            cache_report.retained_device_logical_bytes = 0;
+            cache_report.retained_host_key_bytes = 0;
+        }
+        let (status, report, error) = match result {
+            Ok(report) if inner.terminal_reason.is_none() => {
+                (JobStatus::Completed, Some(report), None)
+            }
+            Ok(_) => (JobStatus::Failed, None, inner.terminal_reason.clone()),
+            Err(e) => (
+                if observed_cancel && inner.terminal_reason.is_none() {
+                    JobStatus::Cancelled
+                } else {
+                    JobStatus::Failed
+                },
+                None,
+                Some(e.to_string()),
+            ),
+        };
+        match status {
+            JobStatus::Completed => inner.jobs_completed += 1,
+            JobStatus::Failed => inner.jobs_failed += 1,
+            JobStatus::Cancelled => inner.jobs_cancelled += 1,
+        }
+        Ok(SessionJob {
+            id,
+            status,
+            state_after: if inner.terminal_reason.is_some() {
+                SessionState::Terminal
+            } else {
+                SessionState::Ready
+            },
+            error,
+            report,
+            counters_before: before,
+            counters_after: after,
+            counters_delta: delta,
+            cache: cache_report,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancellation_observed_only_at_checked_boundary() {
+        let token = CancellationToken::new();
+        let mut hooks = JobHooks {
+            token: Some(&token),
+            cache: None,
+            job: 1,
+            observed_cancel: false,
+            report: CacheReport::default(),
+        };
+        assert!(hooks.check_cancel().is_ok());
+        token.clone().cancel();
+        assert!(!hooks.observed_cancel);
+        assert!(hooks.check_cancel().is_err());
+        assert!(hooks.observed_cancel);
+    }
+}

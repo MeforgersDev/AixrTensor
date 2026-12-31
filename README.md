@@ -73,6 +73,16 @@ Python, NumPy, PyTorch or another tensor execution framework.
   and transpose with device-side bounds validation.
 - DLPack v1.4 CPU copy-only managed-tensor import/export with native C ABI
   and exactly-once ownership/deleter tests.
+- Native CPU persistent tile worker pool with explicit admission, cancellation
+  and deterministic results; actual native F32/F64 matrix and reduction work.
+- Native bounded byte/BPE tokenizer for the explicit supported GGUF dialect.
+- Native activation checkpoint/replay and second-path gradient checks.
+- Explicit Vulkan same-context device copy and cross-context staged transfer
+  with real route, identity and byte accounting, not peer-to-peer.
+- Persistent strict Vulkan graph session with bounded bit-exact inline constant
+  cache, exclusive per-job counter deltas and cooperative cancellation.
+- Native CPU graph C ABI with bounded JSON/SafeTensors input, owned results,
+  explicit tensor reads and real operator trace.
 - Deterministic input benchmarks, numerical checks and measured timing.
 
 The project is in early development. In particular, a physical Intel Arc or
@@ -82,6 +92,7 @@ from this list. See [architecture](docs/ARCHITECTURE.md) and
 [validation](docs/VALIDATION.md).
 nSee [source-level comparison and actual external execution evidence](docs/REFERENCE_PARITY.md).
 The optional [Candle comparator](comparisons/candle/README.md) is not a runtime dependency.
+See [infrastructure acceptance and remaining integration gates](docs/INFRASTRUCTURE_MATRIX.md).
 
 ## Build and verify
 

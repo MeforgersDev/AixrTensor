@@ -92,6 +92,12 @@ pub struct ExecutionStats {
     pub download_bytes: u64,
     /// Scalar validation readbacks, included in download_bytes.
     pub validation_download_bytes: u64,
+    /// Completed explicit same-context native copy bytes (not host transfers).
+    pub device_copy_bytes: u64,
+    /// Explicit cross-context source downloads (subset of download_bytes).
+    pub host_staged_download_bytes: u64,
+    /// Explicit cross-context destination uploads (subset of tensor_upload_bytes).
+    pub host_staged_upload_bytes: u64,
     pub submissions: u64,
     /// Host wall time measured across vkQueueSubmit + fence wait, including
     /// transfer and compute submissions. This is not a GPU timestamp.
@@ -104,6 +110,9 @@ struct Stats {
     parameter_upload_bytes: AtomicU64,
     download_bytes: AtomicU64,
     validation_download_bytes: AtomicU64,
+    device_copy_bytes: AtomicU64,
+    host_staged_download_bytes: AtomicU64,
+    host_staged_upload_bytes: AtomicU64,
     submissions: AtomicU64,
     host_submit_wait_ns: AtomicU64,
 }
@@ -136,6 +145,9 @@ impl Stats {
             parameter_upload_bytes: self.parameter_upload_bytes.load(Ordering::Relaxed),
             download_bytes: self.download_bytes.load(Ordering::Relaxed),
             validation_download_bytes: self.validation_download_bytes.load(Ordering::Relaxed),
+            device_copy_bytes: self.device_copy_bytes.load(Ordering::Relaxed),
+            host_staged_download_bytes: self.host_staged_download_bytes.load(Ordering::Relaxed),
+            host_staged_upload_bytes: self.host_staged_upload_bytes.load(Ordering::Relaxed),
             submissions: self.submissions.load(Ordering::Relaxed),
             host_submit_wait_ns: self.host_submit_wait_ns.load(Ordering::Relaxed),
         }
@@ -173,6 +185,10 @@ impl VulkanBackend {
     ) -> Result<Self> {
         Self::open(AdapterSelector::ExpectedUuid { index, uuid }, policy)
     }
+    /// Stable process-local identity shared by clones, not a Vulkan handle.
+    pub fn session_id(&self) -> u64 {
+        self.ctx.session_id
+    }
     /// Clones share the same native device, queue, cache and cumulative counters.
     pub fn same_session(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.ctx, &other.ctx)
@@ -206,6 +222,14 @@ impl VulkanBackend {
     /// The result is ready after the transfer fence; no host slice is retained.
     pub fn upload(&self, values: &[f32]) -> Result<GpuBuffer> {
         let output = self.empty_or_output(values.len())?;
+        self.upload_values(&output, values)?;
+        Ok(output)
+    }
+    fn upload_values(&self, output: &GpuBuffer, values: &[f32]) -> Result<()> {
+        self.check(output)?;
+        if output.len() != values.len() {
+            return Err(Error::InvalidShape("upload staging size mismatch".into()));
+        }
         if !values.is_empty() {
             let bytes = output.logical_bytes();
             let mut staging =
@@ -214,24 +238,40 @@ impl VulkanBackend {
             self.copy_upload(&staging, &output.allocation, bytes)?;
             add_counter(&self.stats.tensor_upload_bytes, bytes);
         }
-        Ok(output)
+        Ok(())
     }
 
     /// Download explicitly; no device selection or hidden conversion is made.
     pub fn download(&self, input: &GpuBuffer) -> Result<Vec<f32>> {
+        let region = crate::transfer::TransferRegion::new(
+            input.len(),
+            0..input.len(),
+            crate::TransferBudget::UNLIMITED,
+        )?;
+        self.download_region(input, region)
+    }
+    fn download_region(
+        &self,
+        input: &GpuBuffer,
+        region: crate::transfer::TransferRegion,
+    ) -> Result<Vec<f32>> {
         self.check(input)?;
-        if input.is_empty() {
+        if region.bytes == 0 {
             return Ok(Vec::new());
         }
-        let bytes = input.logical_bytes();
-        let mut staging =
-            Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let mut staging = Allocation::staging(
+            self.ctx.clone(),
+            region.bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
         let duration = self.ctx.submit(|command| unsafe {
             self.ctx.device.cmd_copy_buffer(
                 command,
                 input.allocation.buffer,
                 staging.buffer,
-                &[vk::BufferCopy::default().size(bytes)],
+                &[vk::BufferCopy::default()
+                    .src_offset(region.offset)
+                    .size(region.bytes)],
             );
             barrier(
                 &self.ctx,
@@ -244,11 +284,95 @@ impl VulkanBackend {
             );
         })?;
         self.stats.completed(duration);
-        // The fence and transfer->host barrier completed before mapping.
-        let result = staging.read_f32(input.elements)?;
-        add_counter(&self.stats.download_bytes, bytes);
+        let result = staging.read_f32(region.elements)?;
+        add_counter(&self.stats.download_bytes, region.bytes);
         Ok(result)
     }
+
+    /// Explicit same-context native buffer copy of a checked contiguous
+    /// F32 element range. The new allocation contains the exact raw bits;
+    /// neither a compute shader nor host staging is used.
+    pub fn copy_device_buffer(
+        &self,
+        input: &GpuBuffer,
+        range: std::ops::Range<usize>,
+        budget: crate::TransferBudget,
+    ) -> Result<(GpuBuffer, crate::TransferReport)> {
+        self.check(input)?;
+        let region = crate::transfer::TransferRegion::new(input.len(), range, budget)?;
+        let output = self.empty_or_output(region.elements)?;
+        if region.bytes != 0 {
+            // The input is immutable and each producer's terminal barrier
+            // makes writes visible to subsequent transfer readers. All
+            // submissions are ordered on this context's synchronized queue.
+            let duration = self.ctx.submit(|command| unsafe {
+                self.ctx.device.cmd_copy_buffer(
+                    command,
+                    input.allocation.buffer,
+                    output.allocation.buffer,
+                    &[vk::BufferCopy::default()
+                        .src_offset(region.offset)
+                        .size(region.bytes)],
+                );
+                barrier(
+                    &self.ctx,
+                    command,
+                    output.allocation.buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+                );
+            })?;
+            self.stats.completed(duration);
+            add_counter(&self.stats.device_copy_bytes, region.bytes);
+        }
+        let report = region.report(
+            crate::TransferPath::SameContextDeviceCopy,
+            self.info(),
+            self.info(),
+            self.session_id(),
+            self.session_id(),
+        );
+        Ok((output, report))
+    }
+
+    /// Explicit blocking copy between distinct logical contexts, through
+    /// an ordinary host F32 staging vector. Even equal physical UUIDs do
+    /// not imply shared VkDevice ownership. No peer-to-peer or external
+    /// memory path is claimed. Each successfully completed leg is counted.
+    pub fn copy_host_staged_from(
+        &self,
+        source: &VulkanBackend,
+        input: &GpuBuffer,
+        range: std::ops::Range<usize>,
+        budget: crate::TransferBudget,
+    ) -> Result<(GpuBuffer, crate::TransferReport)> {
+        if self.same_session(source) {
+            return Err(Error::TransferPathMismatch);
+        }
+        source.check(input)?;
+        self.check_health()?;
+        let region = crate::transfer::TransferRegion::new(input.len(), range, budget)?;
+        // Allocate destination before any source transfer; invalid ranges,
+        // budgets and destination buffer limits fail without traffic.
+        let output = self.empty_or_output(region.elements)?;
+        if region.bytes != 0 {
+            let values = source.download_region(input, region)?;
+            add_counter(&source.stats.host_staged_download_bytes, region.bytes);
+            self.upload_values(&output, &values)?;
+            add_counter(&self.stats.host_staged_upload_bytes, region.bytes);
+        }
+        let report = region.report(
+            crate::TransferPath::DistinctContextHostStaged,
+            source.info(),
+            self.info(),
+            source.session_id(),
+            self.session_id(),
+        );
+        Ok((output, report))
+    }
+
     fn copy_upload(&self, source: &Allocation, dest: &Allocation, bytes: u64) -> Result<()> {
         let duration = self.ctx.submit(|command| unsafe {
             barrier(

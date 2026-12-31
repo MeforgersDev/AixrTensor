@@ -23,6 +23,7 @@ pub enum Error {
     },
     InvalidShape(String),
     ForeignBuffer,
+    TransferPathMismatch,
     IndexOutOfBounds {
         extent: usize,
     },
@@ -67,6 +68,7 @@ impl fmt::Display for Error {
             Self::AdapterUuidMismatch { index, expected, actual } => write!(f,"Vulkan adapter {index} UUID mismatch: expected {expected:02x?}, actual {actual:02x?}"),
             Self::InvalidShape(message) => write!(f,"invalid Vulkan operation shape: {message}"),
             Self::ForeignBuffer => write!(f,"buffer belongs to another Vulkan device context"),
+            Self::TransferPathMismatch => write!(f,"explicit transfer path cannot be used for this session relationship"),
             Self::IndexOutOfBounds { extent } => write!(f,"Vulkan index exceeds axis extent {extent}"),
             Self::NonFinite { operation } => write!(f,"non-finite Vulkan value in {operation}"),
             Self::Overflow => write!(f,"Vulkan size or index arithmetic overflow"),

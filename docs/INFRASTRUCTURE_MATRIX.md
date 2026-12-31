@@ -1,0 +1,46 @@
+# Infrastructure acceptance and remaining integration matrix
+
+This document tracks functional coverage rather than treating source line
+count as proof of completeness. A listed native implementation is a bounded,
+tested subset, not equivalence to a mature external framework. Code review,
+independent math, external runtime parity, software device execution,
+physical hardware qualification and release CI are separate gates.
+
+## Current native path and the next integration gates
+
+| Subsystem | Existing execution path | Required next gate |
+|---|---|---|
+| Tensor storage and type system | Checked F32/F64 core, immutable strided views; integer/bool and compact formats separately | Unify dtype/storage descriptors and operation dispatch contracts across CPU/GPU, exact promotion/cast/indexing and alias/lifetime semantics |
+| CPU math | Native scalar, blocked/SIMD, opt-in packed GEMM, sparse/linalg/FFT, native persistent worker pool | Integrate persistent worker pool and packed-kernel selection in general graph execution; measure same-input end-to-end workload and remain within precision/worker/workspace budgets |
+| Vulkan device lifetime | Actual native contexts, UUID identity, resident resources, reusable clones, shader and transfer counters | Actual device allocation budget and reusable memory blocks, asynchronous submission/event dependencies, explicit device loss and cleanup conformance |
+| Transfer | Same logical device copy, distinct logical-context explicit host staging; no fake P2P | Concurrent host/device allocation caps, cross-device dependency event lifecycle, actual physical multi-GPU topology/profile; report staged versus direct route and peer support separately |
+| Graph IR | Validated static graph, symbolic specialization, packed dialect, formula IR, independent oracle | One typed execution IR with clear resource/mutation/effect model, explicit dtype/backend/shape constraints; lower dynamic/compact/quantized graph into the same planner; compile and execute observed operations |
+| Graph runtime | Native CPU graph, optional strict Vulkan graph, bounded host arena and persistent graph session | Bring actual arena/CPU pool/persistent Vulkan sessions into the same admission and queue runtime; exact per-job allocation/transfer/counter ledger across cancellation and failure |
+| Memory | Actual pooled byte buffers, checked host arena reuse and activation replay | Track real live/pending/free host/device blocks and staging over graph/session life; budgeted eviction/recompute and spill path with measured physical or logical bytes distinguished |
+| Model formats | Checked SafeTensors, GGUF subset, ONNX subset, direct compact GGUF matvec | Wider safe supported operators/types, bounded GGUF metadata+tokenizer+weights load; official model checkpoints/licences and matched logits/token sequences, reject unsupported arch rather than guess |
+| Decoder | Real single-sequence native custom-dialect full prefill/step/KV cache, direct borrowed compact weights | Model family-specific metadata/rope/normalization contract, batched/ragged decode and context/KV budget, actual upstream reference end-to-end logits, no model inference claim for unsupported checkpoints |
+| Tokenizer | Explicit deterministic custom byte BPE GGUF vocabulary, byte fallback/special policy | Tie tokenizer to model session with checked metadata; supported standard tokenizer family parity tests, proper normalization/pre-tokenization; no broad tokenizer compatibility claim |
+| Training | Native first-order differentiation, dense/conv/recurrent/attention fixtures and bounded checkpoint/replay, numerical HVP | Unified train graph, dtype/device-aware autograd, optimizer and parameter state lifetime, checkpoint resume parity and GPU gradient kernels; actual matched training workload |
+| Precision | F16/BF16 compact storage, Q4/Q8 CPU+software Vulkan, direct GGUF decode/linear | Integrate precision planner into graph/device dispatch, calibrated tolerances/error, measured memory/throughput with matching inputs and models |
+| C ABI and DLPack | Native C tensor and synchronous CPU graph ABI, explicit copy-only DLPack | Stable versioned ABI, ownership and async output/transfer across session, Windows C compiler harness, C API coverage of actual supported device/graph operations; no arbitrary pointer validity or zero-copy claim |
+| Multi-device/distributed | Topology cost and budget foundations; real software Vulkan transfer paths | Actual multi-device execution, collective correctness/timeout/failure handling and device-local allocations, physical qualification before speed claims |
+| Benchmark and reference | Actual Candle, ggml, ORT, system LAPACK, tiktoken comparisons on documented subsets; native independent formulas | Systematic test catalog with exact version/shape/dtype/layout/seed/tolerance/determinism, cold/warm timings and memory; compare production-size workloads on physical host/GPUs |
+| Release | Versioned native workspace CI, both Linux and Windows CPU configurations, shader validation and software Vulkan | Sustained green CI, restricted parser fuzzing, sanitizer/FFI boundary acceptance, reproducible build/source manifest, physical device acceptance; release and main merge require separate approval |
+
+## Completion order
+
+1. Integrate actual existing paths into one native runtime contract rather
+   than accumulating disconnected components: typed graph, memory, CPU pool,
+   Vulkan context, admission, cancellation, C ABI and reference verification.
+2. Fill measurable gaps in supported operators/dtypes, model loading and
+   decoder/tokenizer, memory and scheduler with strict error behavior.
+3. Add actual multi-device/async/native accelerator qualification and training
+   support only with appropriate device and mathematical evidence.
+4. Sustain external reference comparisons; a speed claim requires a matched
+   workload and measured baseline. A source-level similarity is not parity.
+5. Maintain a per-operator DType×layout×backend support matrix and release
+   acceptance. Unsupported and NOT_RUN are explicit, not silent fallback.
+
+The target for native source and test coverage is a minimum, not a ceiling.
+Additional code is justified by these functional gaps, never by artificial
+line quotas or copied upstream implementations.

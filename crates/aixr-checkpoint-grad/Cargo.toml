@@ -1,0 +1,11 @@
+[package]
+name = "aixr-checkpoint-grad"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+
+[dev-dependencies]
+aixr-autograd = { path = "../aixr-autograd" }

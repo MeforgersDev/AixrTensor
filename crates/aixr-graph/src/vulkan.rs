@@ -11,6 +11,13 @@ use aixr_vulkan::{
     AdapterPolicy, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp,
     DeviceInfo, GpuBuffer, RowReduction, UnaryOp, VulkanBackend,
 };
+#[path = "vulkan_session.rs"]
+mod session;
+use session::JobHooks;
+pub use session::{
+    CacheReport, CancellationToken, JobStatus, SessionJob, SessionSelector, SessionState,
+    SessionStatistics, StatsSnapshot, VulkanGraphSession,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
@@ -379,6 +386,22 @@ pub fn execute_vulkan_expected(
     )
 }
 
+struct Prepared {
+    validation: ValidatedGraph,
+    commands: Vec<Command>,
+    resolved: TensorSet,
+}
+fn prepare(graph: &Graph, external: &TensorSet, limits: &Limits) -> Result<Prepared> {
+    let validation = validate(graph, limits)?;
+    let commands = commands(graph, &validation, limits)?;
+    let resolved = resolve_inputs(graph, external, limits)?;
+    Ok(Prepared {
+        validation,
+        commands,
+        resolved,
+    })
+}
+
 fn execute_vulkan_inner(
     graph: &Graph,
     external: &TensorSet,
@@ -387,9 +410,7 @@ fn execute_vulkan_inner(
     allow_software: bool,
     expected_uuid: Option<[u8; 16]>,
 ) -> Result<RunReport> {
-    let validation = validate(graph, limits)?;
-    let commands = commands(graph, &validation, limits)?;
-    let resolved = resolve_inputs(graph, external, limits)?;
+    let prepared = prepare(graph, external, limits)?;
     let device = format!("vulkan:{adapter_index}");
     let start = Instant::now();
     let policy = if allow_software {
@@ -411,6 +432,36 @@ fn execute_vulkan_inner(
             detail: e.to_string(),
         },
     })?;
+    execute_prepared(
+        graph,
+        prepared,
+        &backend,
+        device,
+        start,
+        &mut JobHooks::none(),
+    )
+}
+
+fn execute_prepared(
+    graph: &Graph,
+    prepared: Prepared,
+    backend: &VulkanBackend,
+    device: String,
+    start: Instant,
+    hooks: &mut JobHooks<'_>,
+) -> Result<RunReport> {
+    let before = StatsSnapshot::from(backend.stats());
+    let Prepared {
+        validation,
+        commands,
+        resolved,
+    } = prepared;
+    let inline: BTreeSet<_> = graph
+        .inputs
+        .iter()
+        .filter(|i| i.data.is_some())
+        .map(|i| i.id.as_str())
+        .collect();
     let keep: BTreeSet<_> = graph.outputs.iter().map(String::as_str).collect();
     let mut pending: BTreeMap<String, usize> = BTreeMap::new();
     for node in &graph.nodes {
@@ -422,16 +473,15 @@ fn execute_vulkan_inner(
     for (id, tensor) in resolved {
         if pending.contains_key(&id) || keep.contains(id.as_str()) {
             let values: Vec<f32> = tensor.data.iter().map(|s| s.value() as f32).collect();
-            let buffer = backend.upload(&values).map_err(|e| E::Execution {
-                node: id.clone(),
-                detail: e.to_string(),
-            })?;
+            hooks.check_cancel()?;
+            let buffer = hooks.upload(backend, &id, &values, inline.contains(id.as_str()))?;
             buffers.insert(id, buffer);
         }
     }
     let mut trace = Vec::with_capacity(commands.len());
     let mut mask_upload_bytes = 0u64;
     for (&index, command) in validation.node_order.iter().zip(commands) {
+        hooks.check_cancel()?;
         let node = &graph.nodes[index];
         let args: Vec<_> = node
             .inputs
@@ -579,6 +629,7 @@ fn execute_vulkan_inner(
     }
     let mut outputs = TensorSet::new();
     for id in &graph.outputs {
+        hooks.check_cancel()?;
         let buffer = buffers.get(id).ok_or_else(|| E::Execution {
             node: id.clone(),
             detail: "missing requested Vulkan output".into(),
@@ -605,7 +656,8 @@ fn execute_vulkan_inner(
             },
         );
     }
-    let stats = backend.stats();
+    hooks.check_cancel()?;
+    let stats = StatsSnapshot::from(backend.stats()).checked_delta(before)?;
     Ok(RunReport {
         schema_version: 1,
         device,

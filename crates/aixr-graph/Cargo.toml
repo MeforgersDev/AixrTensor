@@ -23,3 +23,8 @@ path = "src/main.rs"
 [[bin]]
 name = "aixr-quant-graph"
 path = "src/quant_main.rs"
+
+[[bin]]
+name = "aixr-session"
+path = "src/session_main.rs"
+required-features = ["vulkan"]
