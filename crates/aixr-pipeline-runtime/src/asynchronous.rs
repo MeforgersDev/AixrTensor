@@ -345,6 +345,25 @@ impl AsyncPipelineRuntime {
             .purge_device_pool(device_id)
             .map_err(|e| QueueError::InvalidSubmission(e.to_string()))
     }
+    pub fn suballocation_stats(&self) -> Result<Vec<super::PipelineSuballocationStats>> {
+        self.shared
+            .runtime
+            .suballocation_stats()
+            .map_err(|e| QueueError::InvalidSubmission(e.to_string()))
+    }
+    /// Purge idle shared blocks without cancelling queued future work.
+    pub fn purge_suballocation(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<super::SuballocationPurge>> {
+        if self.shared.lock()?.shutdown {
+            return Err(QueueError::Shutdown);
+        }
+        self.shared
+            .runtime
+            .purge_suballocation(device_id)
+            .map_err(|e| QueueError::InvalidSubmission(e.to_string()))
+    }
     pub fn open_session(&self) -> Result<SessionId> {
         let mut s = self.shared.lock()?;
         if s.shutdown {

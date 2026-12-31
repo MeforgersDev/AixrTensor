@@ -31,10 +31,10 @@ pub enum StrideConvention {
     Explicit,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ViewPlan {
+pub struct ViewPlan<D = DType> {
     pub shape: Vec<usize>,
     pub strides: Vec<i64>,
-    pub dtype: DType,
+    pub dtype: D,
     pub elements: usize,
     pub logical_bytes: usize,
     pub byte_offset: usize,
@@ -51,19 +51,71 @@ fn mul(a: i128, b: i128) -> Result<i128> {
     a.checked_mul(b)
         .ok_or_else(|| err(K::Overflow, "signed stride arithmetic overflow"))
 }
-pub(crate) fn native_dtype(d: DLDataType) -> Result<DType> {
-    if d.code != K_DL_FLOAT || d.lanes != 1 {
-        return Err(err(
-            K::UnsupportedDType,
-            "only scalar native-endian kDLFloat supported",
-        ));
+/// The supported scalar DLPack CPU dtypes; no packed/subbyte or vector lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DLPackDType {
+    F32,
+    F64,
+    I32,
+    I64,
+    U8,
+    Bool,
+}
+impl DLPackDType {
+    pub const fn size_bytes(self) -> usize {
+        match self {
+            Self::F32 | Self::I32 => 4,
+            Self::F64 | Self::I64 => 8,
+            Self::U8 | Self::Bool => 1,
+        }
     }
-    match d.bits {
-        32 => Ok(DType::F32),
-        64 => Ok(DType::F64),
-        _ => Err(err(K::UnsupportedDType, "only F32 and F64 supported")),
+    pub const fn abi(self) -> DLDataType {
+        DLDataType {
+            code: match self {
+                Self::F32 | Self::F64 => K_DL_FLOAT,
+                Self::I32 | Self::I64 => K_DL_INT,
+                Self::U8 => K_DL_UINT,
+                Self::Bool => K_DL_BOOL,
+            },
+            bits: (self.size_bytes() * 8) as u8,
+            lanes: 1,
+        }
+    }
+    pub fn from_abi(d: DLDataType) -> Result<Self> {
+        if d.lanes != 1 {
+            return Err(err(K::UnsupportedDType, "DLPack requires one scalar lane"));
+        }
+        Ok(match (d.code, d.bits) {
+            (K_DL_FLOAT, 32) => Self::F32,
+            (K_DL_FLOAT, 64) => Self::F64,
+            (K_DL_INT, 32) => Self::I32,
+            (K_DL_INT, 64) => Self::I64,
+            (K_DL_UINT, 8) => Self::U8,
+            (K_DL_BOOL, 8) => Self::Bool,
+            _ => return Err(err(K::UnsupportedDType, "unsupported scalar DLPack dtype")),
+        })
+    }
+    pub(crate) fn float(self) -> Result<DType> {
+        match self {
+            Self::F32 => Ok(DType::F32),
+            Self::F64 => Ok(DType::F64),
+            _ => Err(err(
+                K::UnsupportedDType,
+                "float-only Rust API; use typed copy",
+            )),
+        }
     }
 }
+impl From<DType> for DLPackDType {
+    fn from(value: DType) -> Self {
+        match value {
+            DType::F32 => Self::F32,
+            DType::F64 => Self::F64,
+        }
+    }
+}
+pub type TypedViewPlan = ViewPlan<DLPackDType>;
+
 pub(crate) fn compact_strides(shape: &[usize]) -> Result<Vec<i64>> {
     if shape.contains(&0) {
         // Empty tensors have no reachable elements. Canonical zero strides
@@ -85,12 +137,12 @@ pub(crate) fn compact_strides(shape: &[usize]) -> Result<Vec<i64>> {
     }
     Ok(out)
 }
-impl ViewPlan {
+impl<D: Copy + Into<DLPackDType>> ViewPlan<D> {
     /// Pure shape/offset/stride validation, independent of foreign pointers.
     pub fn new(
         shape: Vec<usize>,
         strides: Vec<i64>,
-        dtype: DType,
+        dtype: D,
         byte_offset: u64,
         backing_bytes: usize,
         limits: ImportLimits,
@@ -111,7 +163,7 @@ impl ViewPlan {
         if elements > limits.max_elements {
             return Err(err(K::Limit, "logical element limit exceeded"));
         }
-        let size = dtype.size_bytes();
+        let size = dtype.into().size_bytes();
         let logical_bytes = elements
             .checked_mul(size)
             .ok_or_else(|| err(K::Overflow, "logical byte count overflow"))?;
@@ -210,12 +262,12 @@ impl ViewPlan {
         }
         let byte = add(
             i128::try_from(self.byte_offset).map_err(|_| err(K::Overflow, "offset overflow"))?,
-            mul(delta, self.dtype.size_bytes() as i128)?,
+            mul(delta, self.dtype.into().size_bytes() as i128)?,
         )?;
         let byte = usize::try_from(byte).map_err(|_| err(K::Bounds, "negative byte address"))?;
         if byte < self.min_byte
             || byte
-                .checked_add(self.dtype.size_bytes())
+                .checked_add(self.dtype.into().size_bytes())
                 .is_none_or(|n| n > self.max_end)
         {
             return Err(err(K::Bounds, "computed offset outside validated span"));
@@ -234,10 +286,42 @@ pub unsafe fn plan_descriptor(
     convention: StrideConvention,
     limits: ImportLimits,
 ) -> Result<ViewPlan> {
+    unsafe {
+        plan_descriptor_impl(desc, backing_bytes, convention, limits, |d| {
+            DLPackDType::from_abi(d)?.float()
+        })
+    }
+}
+/// Checked native six-dtype descriptor planning, including signed strides.
+/// # Safety
+/// Same obligations as plan_descriptor.
+pub unsafe fn plan_typed_descriptor(
+    desc: &DLTensor,
+    backing_bytes: usize,
+    convention: StrideConvention,
+    limits: ImportLimits,
+) -> Result<TypedViewPlan> {
+    unsafe {
+        plan_descriptor_impl(
+            desc,
+            backing_bytes,
+            convention,
+            limits,
+            DLPackDType::from_abi,
+        )
+    }
+}
+unsafe fn plan_descriptor_impl<D: Copy + Into<DLPackDType>>(
+    desc: &DLTensor,
+    backing_bytes: usize,
+    convention: StrideConvention,
+    limits: ImportLimits,
+    dtype_fn: impl FnOnce(DLDataType) -> Result<D>,
+) -> Result<ViewPlan<D>> {
     if desc.device.device_type != K_DL_CPU || desc.device.device_id != 0 {
         return Err(err(K::UnsupportedDevice, "only CPU device 0 supported"));
     }
-    let dtype = native_dtype(desc.dtype)?;
+    let dtype = dtype_fn(desc.dtype)?;
     let rank = usize::try_from(desc.ndim).map_err(|_| err(K::InvalidRank, "negative ndim"))?;
     if rank > MAX_RANK || rank > limits.max_rank {
         return Err(err(K::InvalidRank, "ndim exceeds limit"));

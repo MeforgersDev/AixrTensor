@@ -8,6 +8,7 @@ use crate::{
 use aixr_execution_plan::{ParallelConfig, PreparedExecution, WorkerConfig};
 use aixr_graph::{execute::NodeTrace, schema::TensorSet, Graph, Limits, RunReport};
 use std::{
+    borrow::Cow,
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
@@ -109,6 +110,9 @@ impl GraphBackend for PreparedCpu {
         r.report
             .ok_or(Error::Internal("prepared CPU report missing"))
     }
+    fn preserves_inline(&self) -> bool {
+        self.config.packed_rhs.is_some()
+    }
     fn dispatch_job(
         &self,
         g: &Graph,
@@ -120,21 +124,31 @@ impl GraphBackend for PreparedCpu {
         let Some(lease) = self.lease(cancel)? else {
             return Ok(cancelled());
         };
-        // Runtime staging removed all inline payloads. Refuse any accidental
-        // caller-provided inline values rather than retain mutable data.
-        if g.inputs.iter().any(|i| i.data.is_some()) {
-            return Err(Error::Internal(
-                "prepared CPU graph includes unstaged values",
-            ));
-        }
+        // Packed mode receives restored staged inline inputs (not arbitrary
+        // external weights). Keep only eligible B definitions inline in the
+        // checked context key; all other inputs refresh per job as before.
+        // The key contains the exact normalized values, not a hash with a
+        // collision or mutable external pointer identity.
+        let (g, x) = if self.config.packed_rhs.is_some() {
+            let (graph, inputs) = packed_graph(g, x, l)?;
+            (Cow::Owned(graph), Cow::Owned(inputs))
+        } else {
+            if g.inputs.iter().any(|i| i.data.is_some()) {
+                return Err(Error::Internal(
+                    "prepared CPU graph includes unstaged values",
+                ));
+            }
+            (Cow::Borrowed(g), Cow::Borrowed(x))
+        };
         let mut key = BoundedKey {
             bytes: Vec::new(),
             limit: l.graph_file_bytes,
         };
-        serde_json::to_writer(&mut key, g).map_err(|e| Error::GraphValidation(e.to_string()))?;
+        serde_json::to_writer(&mut key, g.as_ref())
+            .map_err(|e| Error::GraphValidation(e.to_string()))?;
         let key = key.bytes;
-        let validation =
-            aixr_graph::validate(g, l).map_err(|e| Error::GraphValidation(e.to_string()))?;
+        let validation = aixr_graph::validate(g.as_ref(), l)
+            .map_err(|e| Error::GraphValidation(e.to_string()))?;
         let start = Instant::now();
         let mut entry = self.contexts[lease.index]
             .lock()
@@ -157,7 +171,11 @@ impl GraphBackend for PreparedCpu {
                     queue_capacity: self.config.worker_queue_capacity,
                 },
             };
-            let prepared = PreparedExecution::new(g, l, config).map_err(|e| {
+            let prepared = match self.config.packed_rhs {
+                Some(packing) => PreparedExecution::new_packed(g.as_ref(), l, config, packing),
+                None => PreparedExecution::new(g.as_ref(), l, config),
+            }
+            .map_err(|e| {
                 let s = e.to_string();
                 if s.starts_with("unsupported") {
                     Error::GraphUnsupported(s)
@@ -174,7 +192,7 @@ impl GraphBackend for PreparedCpu {
         let e = entry
             .as_mut()
             .ok_or(Error::Internal("prepared CPU entry absent"))?;
-        let actual = match e.prepared.execute(x, &cancel.cpu_token) {
+        let actual = match e.prepared.execute(x.as_ref(), &cancel.cpu_token) {
             Ok(r) => r,
             Err(_) if cancel.requested() => return Ok(cancelled()),
             Err(e) => return Err(Error::GraphExecution(e.to_string())),
@@ -199,6 +217,14 @@ impl GraphBackend for PreparedCpu {
             configured_workers: e.workers.configured_workers,
             distinct_workers_used: e.workers.distinct_workers_used,
             tiles_executed: e.workers.tiles_executed,
+            resident_rhs_count: e.resident_rhs_count,
+            resident_rhs_allocations: e.resident_rhs_allocations,
+            resident_rhs_capacity_bytes: e.resident_rhs_capacity_bytes,
+            resident_rhs_cache_allocations_this_run: e.resident_rhs_cache_allocations_this_run,
+            resident_rhs_allocations_this_job: if hit { 0 } else { e.resident_rhs_allocations },
+            packed_simd_groups: e.packed_simd_groups,
+            packed_multirow_blocks: e.packed_multirow_blocks,
+            packed_scalar_elements: e.packed_scalar_elements,
         };
         let trace = actual
             .trace
@@ -206,7 +232,11 @@ impl GraphBackend for PreparedCpu {
             .map(|n| NodeTrace {
                 id: n.id.clone(),
                 operation: n.op,
-                backend: "aixr-execution-plan native CPU arena",
+                backend: match n.route {
+                    "resident_rhs_avx2" => "aixr-execution-plan native resident RHS AVX2",
+                    "resident_rhs_scalar" => "aixr-execution-plan native resident RHS scalar",
+                    _ => "aixr-execution-plan native CPU arena",
+                },
                 device: actual.device.into(),
                 output: validation.values[&n.id].clone(),
                 timing_scope: "host_wall_cpu_tile_barrier",
@@ -230,4 +260,48 @@ impl GraphBackend for PreparedCpu {
             cancelled: false,
         })
     }
+}
+
+/// Preserve exact inline RHS definitions used by rank-two-B matmul.
+/// Other staged inline values are ordinary job data and do not evict a
+/// prepared context. No caller supplied external weight is implicitly
+/// promoted into the persistent cache.
+fn packed_graph(g: &Graph, x: &TensorSet, l: &Limits) -> Result<(Graph, TensorSet)> {
+    let validation =
+        aixr_graph::validate(g, l).map_err(|e| Error::GraphValidation(e.to_string()))?;
+    let weights: std::collections::BTreeSet<&str> = g
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.op == aixr_graph::schema::Operation::Matmul
+                && !validation.values[&n.inputs[0]].shape.is_empty()
+                && validation.values[&n.inputs[1]].shape.len() == 2
+        })
+        .map(|n| n.inputs[1].as_str())
+        .collect();
+    let mut graph = g.clone();
+    let mut inputs = x.clone();
+    for i in &mut graph.inputs {
+        if i.data.is_none() {
+            continue;
+        }
+        if inputs.contains_key(&i.id) {
+            return Err(Error::GraphValidation(format!(
+                "both inline and external values supplied for {}",
+                i.id
+            )));
+        }
+        if !weights.contains(i.id.as_str()) {
+            let data = i.data.take().expect("inline checked");
+            inputs.insert(
+                i.id.clone(),
+                aixr_graph::schema::TensorData {
+                    shape: i.shape.clone(),
+                    dtype: i.dtype,
+                    data,
+                },
+            );
+        }
+    }
+    Ok((graph, inputs))
 }

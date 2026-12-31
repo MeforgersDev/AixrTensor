@@ -1,11 +1,12 @@
-//! Small standalone C adapter to native CPU tensors. Numeric handles are never
+//! Small standalone C adapter to native typed CPU tensors. Numeric handles are never
 //! dereferenced as host pointers. Not interchangeable with aixr-capi handles.
 use crate::{
     abi::*,
     error::{err, Error, ErrorKind as K, Result},
-    export_legacy_copy, export_versioned_copy, pointers, ImportLimits, LegacyOwner, VersionedOwner,
+    export_legacy_native_copy, export_versioned_native_copy, pointers, ImportLimits, LegacyOwner,
+    NativeTensor, VersionedOwner,
 };
-use aixr_core::{DType, Tensor};
+use aixr_core::DType;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -27,7 +28,7 @@ const MAX_HANDLES: usize = 4096;
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 #[derive(Default)]
 struct Handles {
-    items: BTreeMap<DlHandle, Tensor>,
+    items: BTreeMap<DlHandle, NativeTensor>,
     logical_bytes: usize,
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -35,7 +36,7 @@ fn registry() -> &'static Mutex<Handles> {
     static REG: OnceLock<Mutex<Handles>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(Handles::default()))
 }
-fn insert(t: Tensor) -> Result<DlHandle> {
+fn insert(t: NativeTensor) -> Result<DlHandle> {
     let bytes = t.logical_bytes()?;
     let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
     if r.items.len() >= MAX_HANDLES || bytes > MAX_BYTES - r.logical_bytes {
@@ -58,7 +59,7 @@ fn insert(t: Tensor) -> Result<DlHandle> {
     r.logical_bytes += bytes;
     Ok(id)
 }
-fn tensor(id: DlHandle) -> Result<Tensor> {
+fn tensor(id: DlHandle) -> Result<NativeTensor> {
     registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -162,7 +163,7 @@ pub unsafe extern "C" fn aixr_dlpack_import_legacy_copy(
         unsafe {
             pointers::write(src, std::ptr::null_mut())?;
         }
-        let t = unsafe { owner.copy_tensor(backing_bytes, ImportLimits::default()) }?;
+        let t = unsafe { owner.copy_native_tensor(backing_bytes, ImportLimits::default()) }?;
         drop(owner);
         let id = insert(t)?;
         unsafe { pointers::write(out, id) }
@@ -187,7 +188,7 @@ pub unsafe extern "C" fn aixr_dlpack_import_versioned_copy(
         unsafe {
             pointers::write(src, std::ptr::null_mut())?;
         }
-        let t = unsafe { owner.copy_tensor(backing_bytes, ImportLimits::default()) }?;
+        let t = unsafe { owner.copy_native_tensor(backing_bytes, ImportLimits::default()) }?;
         drop(owner);
         let id = insert(t)?;
         unsafe { pointers::write(out, id) }
@@ -217,7 +218,7 @@ pub unsafe extern "C" fn aixr_dlpack_export_legacy_copy(
     boundary(|| {
         pointers::check(out.cast_const(), 1)?;
         let t = tensor(id)?;
-        let export = export_legacy_copy(&t, ImportLimits::default())?;
+        let export = export_legacy_native_copy(&t, ImportLimits::default())?;
         unsafe { pointers::write(out, export.into_raw()) }
     })
 }
@@ -233,7 +234,7 @@ pub unsafe extern "C" fn aixr_dlpack_export_versioned_copy(
     boundary(|| {
         pointers::check(out.cast_const(), 1)?;
         let t = tensor(id)?;
-        let export = export_versioned_copy(&t, ImportLimits::default())?;
+        let export = export_versioned_native_copy(&t, ImportLimits::default())?;
         unsafe { pointers::write(out, export.into_raw()) }
     })
 }
@@ -293,7 +294,8 @@ macro_rules! read_typed {
             n: *mut usize,
         ) -> Status {
             boundary(|| {
-                let t = tensor(id)?;
+                let owned = tensor(id)?;
+                let t = owned.as_float()?;
                 if t.dtype() != $dtype {
                     return Err(err(K::UnsupportedDType, "read dtype differs"));
                 }
@@ -331,6 +333,54 @@ read_typed!(
     to_vec_f64,
     as_f64_slice
 );
+
+macro_rules! read_native_int {
+    ($name:ident, $variant:ident, $ty:ty, $values:expr) => {
+        /// Exact typed row-major CPU copy. BOOL uses canonical bytes 0/1,
+        /// never a Rust bool pointer exposed to C.
+        ///
+        /// # Safety
+        /// out and n are valid writable disjoint ranges. NULL/0 queries n.
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            id: DlHandle,
+            out: *mut $ty,
+            capacity: usize,
+            n: *mut usize,
+        ) -> Status {
+            boundary(|| {
+                let native = tensor(id)?;
+                let NativeTensor::$variant(t) = native else {
+                    return Err(err(K::UnsupportedDType, "read dtype differs"));
+                };
+                if out.is_null() && capacity == 0 {
+                    return unsafe { pointers::write(n, t.numel()) };
+                }
+                pointers::check(n.cast_const(), 1)?;
+                if out.is_null() {
+                    return Err(err(K::Null, "null output with nonzero capacity"));
+                }
+                if capacity < t.numel() {
+                    unsafe { pointers::write(n, t.numel())? };
+                    return Err(err(K::BufferTooSmall, "destination capacity too small"));
+                }
+                let values: Vec<$ty> = ($values)(t.to_vec()?)?;
+                unsafe { pointers::copy_out(&values, out, capacity, n) }
+            })
+        }
+    };
+}
+read_native_int!(aixr_dlpack_tensor_read_i32, I32, i32, Ok::<_, Error>);
+read_native_int!(aixr_dlpack_tensor_read_i64, I64, i64, Ok::<_, Error>);
+read_native_int!(aixr_dlpack_tensor_read_u8, U8, u8, Ok::<_, Error>);
+read_native_int!(aixr_dlpack_tensor_read_bool, Bool, u8, |v: Vec<bool>| {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(v.len())
+        .map_err(|_| err(K::Allocation, "BOOL8 reader allocation failed"))?;
+    bytes.extend(v.into_iter().map(u8::from));
+    Ok::<_, Error>(bytes)
+});
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

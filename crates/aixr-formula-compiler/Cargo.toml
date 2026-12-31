@@ -8,3 +8,4 @@ description = "Native checked typed formula compiler, evaluator and first-order 
 
 [dependencies]
 aixr-core = { path = "../aixr-core" }
+aixr-runtime = { path = "../aixr-runtime" }

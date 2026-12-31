@@ -172,6 +172,7 @@ fn actual_auto_partition_explicit_cpu_permission_matches_original_oracle() {
         device_pool: Default::default(),
         staging_pool: Default::default(),
         memory_budget: None,
+        suballocation: None,
     };
     let l = PipelineLimits::default();
     let g = graph();

@@ -1,10 +1,16 @@
-use aixr_compact_decoder::{load, Limits};
+use aixr_compact_decoder::{load, load_llama, Limits};
 use std::io::Read;
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let path = args
+    let first = args
         .next()
-        .ok_or("usage: aixr-compact-decoder FILE TOKEN [TOKEN...]")?;
+        .ok_or("usage: aixr-compact-decoder [--llama-token-ids] FILE TOKEN [TOKEN...]")?;
+    let standard_llama = first == "--llama-token-ids";
+    let path = if standard_llama {
+        args.next().ok_or("missing model file")?
+    } else {
+        first
+    };
     let l = Limits::default();
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
@@ -24,7 +30,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if tokens.is_empty() {
         return Err("provide integer token IDs".into());
     }
-    let m = load(&bytes, &l)?;
+    let m = if standard_llama {
+        load_llama(&bytes, &l)?
+    } else {
+        load(&bytes, &l)?
+    };
     println!("weights={:?}", m.weight_report());
     let mut session = m.session()?;
     for token in tokens {

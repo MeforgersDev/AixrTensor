@@ -8,7 +8,7 @@ use crate::{
 };
 use aixr_graph::{
     schema::{Attributes, FloatType, Input, Node, Operation, Scalar},
-    validate::{broadcast_shape, matmul_output, shape_elements},
+    validate::{broadcast_shape, matmul_output, reduced_shape, shape_elements},
     Graph, Limits,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +33,45 @@ fn take_int(attrs: &mut BTreeMap<String, Attr>, name: &str, default: Option<i64>
         None => default.ok_or_else(|| invalid(format!("missing attribute {name}"))),
         _ => Err(invalid(format!("attribute {name} must be INT"))),
     }
+}
+fn flag(attrs: &mut BTreeMap<String, Attr>, name: &str, default: bool) -> Result<bool> {
+    match take_int(attrs, name, Some(i64::from(default)))? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(invalid(format!("{name} must be 0 or 1"))),
+    }
+}
+fn static_axes(input: &[usize], axes: &[i64], noop_empty: bool) -> Result<Vec<usize>> {
+    if axes.is_empty() && !noop_empty {
+        return Ok((0..input.len()).collect());
+    }
+    let mut resolved = Vec::with_capacity(axes.len());
+    let mut seen = BTreeSet::new();
+    for &d in axes {
+        let d = axis(d, input.len())?;
+        if !seen.insert(d) {
+            return Err(invalid("duplicate reduction axis"));
+        }
+        resolved.push(d);
+    }
+    Ok(resolved)
+}
+fn clip_bound(
+    name: Option<&String>,
+    dtype: FloatType,
+    scalars: &BTreeMap<String, (FloatType, f64)>,
+    default: f64,
+) -> Result<f64> {
+    let Some(name) = name.filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    let &(ty, v) = scalars
+        .get(name)
+        .ok_or_else(|| invalid("Clip requires constant scalar FLOAT/DOUBLE bounds"))?;
+    if ty != dtype || v.is_nan() {
+        return Err(invalid("Clip bound dtype mismatch or NaN"));
+    }
+    Ok(v)
 }
 fn reshape(input: &[usize], target: &[i64], limits: &Limits) -> Result<Vec<usize>> {
     let count = shape_elements(input, limits)?;
@@ -83,6 +122,7 @@ fn convert(
     mut node: Operator,
     specs: &BTreeMap<String, Spec>,
     constants: &BTreeMap<String, Vec<i64>>,
+    float_scalars: &BTreeMap<String, (FloatType, f64)>,
     used_constants: &mut BTreeSet<String>,
     limits: &Limits,
 ) -> Result<(Node, Spec)> {
@@ -108,6 +148,16 @@ fn convert(
         "Identity" => Contiguous,
         "Cast" => Cast,
         "Concat" => Concat,
+        "ReduceSum" => Sum,
+        "ReduceMean" => Mean,
+        "ReduceMax" => Max,
+        "ReduceMin" => Min,
+        "ReduceLogSumExp" => LogSumExp,
+        // Variadic ONNX extrema: this bounded importer handles the exact
+        // binary subset only, matching the native core op contract.
+        "Max" => Maximum,
+        "Min" => Minimum,
+        "Clip" => Clamp,
         _ => {
             return Err(invalid(format!(
                 "unsupported opset-13 operator {}",
@@ -118,6 +168,10 @@ fn convert(
     let count = node.inputs.len();
     if !(if op == Reshape {
         count == 2
+    } else if op == Sum {
+        (1..=2).contains(&count)
+    } else if op == Clamp {
+        (1..=3).contains(&count)
     } else {
         op.accepts_arity(count)
     }) {
@@ -131,6 +185,28 @@ fn convert(
             .ok_or_else(|| invalid("Reshape requires fixed INT64 initializer"))?;
         used_constants.insert(id);
         Some(data)
+    } else {
+        None
+    };
+    // ReduceSum changed at opset 13 (optional INT64 tensor input). The other
+    // reduction operators still take the axes attribute until opset 18.
+    let sum_axes = if op == Sum && count == 2 {
+        let id = node.inputs.pop().unwrap();
+        if id.is_empty() {
+            Some(&[][..])
+        } else {
+            let data = constants.get(&id).ok_or_else(|| {
+                invalid("ReduceSum axes require fixed rank-one INT64 initializer")
+            })?;
+            used_constants.insert(id);
+            Some(data.as_slice())
+        }
+    } else {
+        None
+    };
+    let clip_min_max = if op == Clamp {
+        let optional = node.inputs.split_off(1);
+        Some(optional)
     } else {
         None
     };
@@ -151,13 +227,75 @@ fn convert(
         ));
     }
     let shape = match op {
-        Add | Sub | Mul | Div => broadcast_shape(&a.shape, &values[1].shape)?,
+        Add | Sub | Mul | Div | Maximum | Minimum => broadcast_shape(&a.shape, &values[1].shape)?,
         Matmul => matmul_output(&a.shape, &values[1].shape)?.0,
         Softmax | LogSoftmax => {
             attrs.axis = Some(axis(
                 take_int(&mut node.attrs, "axis", Some(-1))?,
                 a.shape.len(),
             )?);
+            a.shape.clone()
+        }
+        Sum | Mean | Max | Min | LogSumExp => {
+            let keepdim = flag(&mut node.attrs, "keepdims", true)?;
+            let noop = if op == Sum {
+                flag(&mut node.attrs, "noop_with_empty_axes", false)?
+            } else {
+                false
+            };
+            let attribute_axes = if op == Sum {
+                // Old ReduceSum axes attributes must not be accepted as
+                // opset-13 inputs; leave them for the unsupported-attrs check.
+                Vec::new()
+            } else {
+                match node.attrs.remove("axes") {
+                    None => Vec::new(),
+                    Some(Attr::Ints(v)) => v,
+                    _ => return Err(invalid("reduction axes attribute must be INTS")),
+                }
+            };
+            let axes = static_axes(
+                &a.shape,
+                if op == Sum {
+                    sum_axes.unwrap_or(&[])
+                } else {
+                    &attribute_axes
+                },
+                noop,
+            )?;
+            let out = reduced_shape(&a.shape, &axes, keepdim)?;
+            // ONNX defines identity values for empty min/max, whereas native
+            // min/max fail on nonempty outputs with empty reduction lanes.
+            // Mean over empty lanes is undefined. Reject these explicit
+            // unsupported cases rather than manufacture a result.
+            if matches!(op, Mean | Max | Min)
+                && !out.contains(&0)
+                && axes.iter().any(|&d| a.shape[d] == 0)
+            {
+                return Err(invalid(
+                    "empty reduction lane is unsupported for ReduceMean/Max/Min",
+                ));
+            }
+            attrs.axes = Some(axes);
+            attrs.keepdim = Some(keepdim);
+            out
+        }
+        Clamp => {
+            let bounds = clip_min_max.expect("Clip min/max list");
+            let max = match dtype {
+                FloatType::F32 => f64::from(f32::MAX),
+                FloatType::F64 => f64::MAX,
+            };
+            // ONNX defaults to the dtype's lowest/highest finite values.
+            let lo = clip_bound(bounds.first(), dtype, float_scalars, -max)?;
+            let hi = clip_bound(bounds.get(1), dtype, float_scalars, max)?;
+            // ONNX specifies behavior for reversed bounds; the native clamp
+            // doesn't. A strict importer rejects that subset.
+            if lo > hi {
+                return Err(invalid("reversed Clip bounds unsupported"));
+            }
+            attrs.lo = Some(Scalar::from_value(lo));
+            attrs.hi = Some(Scalar::from_value(hi));
             a.shape.clone()
         }
         Reshape => {
@@ -248,6 +386,7 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
     };
     let mut specs = BTreeMap::new();
     let mut constants = BTreeMap::new();
+    let mut float_scalars = BTreeMap::new();
     let mut used_constants = BTreeSet::new();
     let mut ids = BTreeSet::new();
     for input in model.inputs {
@@ -270,6 +409,9 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
         }
         match init.data {
             Data::Float(spec, values) => {
+                if spec.shape.is_empty() {
+                    float_scalars.insert(init.name.clone(), (spec.dtype, values[0]));
+                }
                 graph.inputs.push(Input {
                     id: init.name.clone(),
                     shape: spec.shape.clone(),
@@ -298,7 +440,14 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
         if !ids.insert(node.output.clone()) {
             return Err(invalid("duplicate ONNX value definition"));
         }
-        let (node, spec) = convert(node, &specs, &constants, &mut used_constants, limits)?;
+        let (node, spec) = convert(
+            node,
+            &specs,
+            &constants,
+            &float_scalars,
+            &mut used_constants,
+            limits,
+        )?;
         total = total
             .checked_add(shape_elements(&spec.shape, limits)?)
             .ok_or_else(|| invalid("logical element count overflow"))?;

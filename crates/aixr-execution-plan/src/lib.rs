@@ -10,9 +10,10 @@ use serde::Serialize;
 mod indexed;
 mod parallel;
 pub use aixr_cpu_executor::{CancellationToken, PoolConfig as WorkerConfig};
+pub use aixr_cpu_opt::KernelPolicy;
 pub use parallel::{
     ParallelConfig, ParallelEvidence, ParallelNodeTrace, ParallelReport, PreparedExecution,
-    WorkerEvidence,
+    PreparedPackedConfig, WorkerEvidence,
 };
 use std::{collections::BTreeMap, error::Error, fmt, time::Instant};
 

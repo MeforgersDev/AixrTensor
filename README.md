@@ -95,6 +95,23 @@ Python, NumPy, PyTorch or another tensor execution framework.
 - Native reusable Vulkan host-visible staging allocations (opt-in), exact
   fence-safe recycling/accounting and purge; general vector/batch matmul is
   shape-checked and lowered through resident integer maps.
+- Opt-in aligned shared VkDeviceMemory backing for distinct native VkBuffers,
+  with compatible type/category, exact range and backing accounting, dedicated
+  allocation requirements and completion-safe immutable leases.
+- A strict native I32/U8/Bool Vulkan graph subset, with integer-only arithmetic,
+  comparison, logical operators, ordered multi-axis reductions, explicit
+  overflow and native scalar status.
+- Explicit reusable packed-RHS native CPU graph route with bounded retained
+  constant weights and actual AVX2/portable kernels; no default route change.
+- Actual conformance-gated CPU kernel observations consumed by the topology
+  planner's measured-only profile policy.
+- Native checked formula expressions lowered into reusable typed graph Runtime
+  sessions, with explicit unsupported-op errors and observable domains.
+- Native weighted microbatch graph gradient accumulation, global clipping,
+  AdamW/SGD updates and bounded deterministic optimizer checkpoints.
+- Explicit opt-in standard Llama-family GGUF token-ID subset with shared native
+  dense/compact geometry and tied-output support; not a general tokenizer or
+  arbitrary pretrained-model compatibility claim.
 - Opt-in completion-safe reuse of whole native device-local tensor and
   parameter allocations, with a physical allocation ledger and explicit purge.
 - Native typed graph checked cumulative scalar-work admission, including
@@ -134,6 +151,7 @@ The optional [Candle](comparisons/candle/README.md),
 [ONNX Runtime](comparisons/ort/README.md) and [GGML](comparisons/ggml/README.md)
 comparators are not runtime dependencies.
 See [infrastructure acceptance and remaining integration gates](docs/INFRASTRUCTURE_MATRIX.md).
+See the [competitive source audit and individually ranked gap catalog](docs/COMPETITOR_GAPS.md).
 
 ## Build and verify
 

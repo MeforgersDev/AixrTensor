@@ -18,7 +18,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let a: Vec<_> = std::env::args().skip(1).collect();
     if matches!(
         a.first().map(String::as_str),
-        Some("run-parallel" | "verify-parallel")
+        Some("run-parallel" | "verify-parallel" | "run-packed" | "verify-packed")
     ) {
         return run_parallel(&a);
     }
@@ -64,9 +64,14 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
 }
 
 fn run_parallel(a: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
-    use aixr_execution_plan::{CancellationToken, ParallelConfig, PreparedExecution, WorkerConfig};
-    if !(6..=7).contains(&a.len()) {
-        return Err("usage: aixr-execution-plan run-parallel|verify-parallel GRAPH ARENA_BYTES SCRATCH_BYTES WORKERS TILE_ELEMENTS [INPUTS]".into());
+    use aixr_execution_plan::{
+        CancellationToken, KernelPolicy, ParallelConfig, PreparedExecution, PreparedPackedConfig,
+        WorkerConfig,
+    };
+    let packed = matches!(a[0].as_str(), "run-packed" | "verify-packed");
+    let required = if packed { 7 } else { 6 };
+    if !(required..=required + 1).contains(&a.len()) {
+        return Err("usage: aixr-execution-plan run-parallel|verify-parallel GRAPH ARENA_BYTES SCRATCH_BYTES WORKERS TILE_ELEMENTS [INPUTS] | run-packed|verify-packed GRAPH ARENA_BYTES SCRATCH_BYTES WORKERS TILE_ELEMENTS CACHE_BYTES [INPUTS]".into());
     }
     let limits = Limits::default();
     let graph = load_graph(Path::new(&a[1]), &limits)?;
@@ -80,14 +85,26 @@ fn run_parallel(a: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
             queue_capacity: workers.checked_mul(2).ok_or("worker count overflow")?,
         },
     };
-    let inputs = if a.len() == 7 {
-        load_inputs(Path::new(&a[6]), &limits)?
+    let inputs = if a.len() == required + 1 {
+        load_inputs(Path::new(&a[required]), &limits)?
     } else {
         TensorSet::new()
     };
-    let mut prepared = PreparedExecution::new(&graph, &limits, config)?;
+    let mut prepared = if packed {
+        PreparedExecution::new_packed(
+            &graph,
+            &limits,
+            config,
+            PreparedPackedConfig {
+                max_cache_bytes: a[6].parse()?,
+                kernel: KernelPolicy::Auto,
+            },
+        )?
+    } else {
+        PreparedExecution::new(&graph, &limits, config)?
+    };
     let report = prepared.execute(&inputs, &CancellationToken::new())?;
-    if a[0] == "verify-parallel" {
+    if matches!(a[0].as_str(), "verify-parallel" | "verify-packed") {
         let mut check = compare_outputs(
             &report.outputs,
             &reference_outputs(&graph, &inputs, &limits)?,

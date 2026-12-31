@@ -19,11 +19,14 @@ mod pipeline;
 mod quantized;
 mod spatial;
 mod staging_pool;
+mod suballocation;
 mod transfer;
 
 pub use backend::{
     AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp, ExecutionStats,
-    RowReduction, UnaryOp, VulkanBackend,
+    GpuTypedTensor, RowReduction, TypedArithmetic, TypedCompare, TypedDType, TypedHostData,
+    TypedLogical, TypedOverflow, TypedReduction, TypedReductionLimits, TypedUnary, TypedValues,
+    UnaryOp, VulkanBackend,
 };
 pub use compact::{GpuCompactOperand, GpuCompactTensor};
 pub use device_pool::{DevicePoolConfig, DevicePoolPurge, DevicePoolUsage};
@@ -39,4 +42,5 @@ pub use spatial::{
     preflight_conv2d, preflight_pool2d, Conv2dOptions, Pool2dOptions, PoolKind, SpatialWorkLimit,
 };
 pub use staging_pool::{StagingPoolConfig, StagingPoolPurge, StagingPoolUsage};
+pub use suballocation::{SuballocationConfig, SuballocationPurge, SuballocationUsage};
 pub use transfer::{TransferAdapter, TransferBudget, TransferPath, TransferReport};

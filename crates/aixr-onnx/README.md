@@ -72,3 +72,20 @@ Tests construct ModelProto bytes in Rust using an independent test encoder,
 exercise actual native CPU output values and native JSON roundtrip, and
 reject invalid protobuf/graph semantics. No Python or external runtime
 is required.
+
+## Additional W15 opset-specific imports
+
+OpSet 13 ReduceSum accepts fixed rank-one INT64 axes input with omission
+and explicit no-op-on-empty policy; ReduceMean/Max/Min/LogSumExp use the
+opset-specific axis attribute. Clip supports constant scalar optional
+same-dtype bounds and default infinities/finite dtype domain; binary
+Max and Min use native broadcasting and exact arity. Undefined empty
+mean/extrema cases, runtime axes/Clip bounds, reversed bounds and unsupported
+variadic inputs reject explicitly. All operations lower to the existing
+native graph, never invoke ONNX Runtime as a computation backend.
+
+The optional actual CPU ORT 1.22.0 comparison executes the same authored
+opset-13 model with graph optimizations disabled:
+`ORT_HOME=/path/to/onnxruntime-linux-x64-1.22.0 sh tests/reference/run_reduction_ort.sh`.
+W15 qualified 41 F32 + 41 F64 values against independent native arithmetic;
+maximum reference absolute error F32 8.71615037923e-8, F64 zero.

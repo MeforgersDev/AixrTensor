@@ -305,7 +305,16 @@ fn node(bytes: &[u8], limits: &Limits) -> Result<Operator> {
     let mut keys = BTreeSet::new();
     while let Some((f, w)) = r.next()? {
         match f {
-            1 => push(&mut inputs, name(w)?, limits.max_inputs)?,
+            1 => {
+                // ONNX uses an empty string for an omitted optional input
+                // in the middle of the input list. Only explicitly admitted
+                // operators/positions below may use this placeholder.
+                let text = w.text()?;
+                if !text.is_empty() && !aixr_graph::validate::valid_id(text) {
+                    return Err(invalid("unsupported native input identifier"));
+                }
+                push(&mut inputs, text.to_owned(), limits.max_inputs)?;
+            }
             2 => once(&mut output, name(w)?)?,
             3 | 6 => {
                 w.text()?;
@@ -329,8 +338,14 @@ fn node(bytes: &[u8], limits: &Limits) -> Result<Operator> {
     if !domain.unwrap_or("").is_empty() || !overload.unwrap_or("").is_empty() {
         return Err(invalid("custom domain or overloaded operator unsupported"));
     }
+    let op = required(op, "op_type")?;
+    if inputs.iter().enumerate().any(|(i, id)| {
+        id.is_empty() && !matches!((op.as_str(), i), ("ReduceSum", 1) | ("Clip", 1 | 2))
+    }) {
+        return Err(invalid("unsupported omitted optional input"));
+    }
     Ok(Operator {
-        op: required(op, "op_type")?,
+        op,
         inputs,
         output: required(output, "node output")?,
         attrs,

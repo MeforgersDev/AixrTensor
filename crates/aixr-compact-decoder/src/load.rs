@@ -23,6 +23,8 @@ impl Default for Limits {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WeightReport {
+    /// Standard Llama reuses the borrowed token embedding for output projection.
+    pub tied_output: bool,
     /// Borrowed encoded matrix payload, including embedding.
     pub borrowed_matrix_bytes: usize,
     /// Owned F32 normalization-vector payload only.
@@ -131,28 +133,40 @@ fn config(g: &Gguf<'_>, limits: &Limits, allow_text_metadata: bool) -> Result<Co
     Ok(c)
 }
 pub fn load<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
-    load_internal(bytes, limits, false)
+    load_internal(bytes, limits, false, false)
 }
 /// Opt-in: ignores only explicitly named text metadata keys. Caller must validate their values.
 pub fn load_allow_text_metadata<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
-    load_internal(bytes, limits, true)
+    load_internal(bytes, limits, true, false)
+}
+/// Explicit standard Llama GGUF token-ID subset, with strict metadata check.
+pub fn load_llama<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
+    load_internal(bytes, limits, false, true)
 }
 fn load_internal<'a>(
     bytes: &'a [u8],
     limits: &Limits,
     allow_text_metadata: bool,
+    standard_llama: bool,
 ) -> Result<Model<'a>> {
     if bytes.len() > limits.loader.max_file_bytes {
         return Err(Error::Limit("file bytes"));
     }
     let g = aixr_gguf::parse(bytes, &limits.loader.container)?;
-    let c = config(&g, limits, allow_text_metadata)?;
-    let shapes = aixr_model_loader::expected_shapes(&c)?;
+    let (c, shapes, tied_output) = if standard_llama {
+        let layout = aixr_model_loader::llama_layout(&g, &limits.loader)?;
+        (layout.config, layout.shapes, layout.tied_output)
+    } else {
+        let c = config(&g, limits, allow_text_metadata)?;
+        let shapes = aixr_model_loader::expected_shapes(&c)?;
+        (c, shapes, false)
+    };
     let cache = mul(mul(mul(2, c.kv_width()?)?, c.max_sequence)?, c.layers)?;
     if cache > limits.loader.max_cache_elements {
         return Err(Error::Limit("cache elements"));
     }
     let mut report = WeightReport {
+        tied_output,
         borrowed_matrix_bytes: 0,
         owned_norm_bytes: 0,
         encoded_weight_bytes: 0,
@@ -201,6 +215,14 @@ fn load_internal<'a>(
     if g.descriptors().len() != shapes.len() {
         return Err(Error::Tensor("missing tensor".into()));
     }
+    if tied_output {
+        let output_elements = mul(c.width, c.vocab)?;
+        total = add(total, output_elements)?;
+        if total > limits.loader.max_weight_elements {
+            return Err(Error::Limit("weight elements"));
+        }
+        projection_terms = add(projection_terms, output_elements)?;
+    }
     report.dense_equivalent_bytes = mul(total, 4)?;
     let matrix_limits = MatrixLimits {
         max_weight_elements: limits.loader.max_weight_elements,
@@ -217,7 +239,11 @@ fn load_internal<'a>(
         Ok(v)
     };
     let embedding = read_matrix("token_embd.weight")?;
-    let output = read_matrix("output.weight")?;
+    let output = if tied_output {
+        embedding
+    } else {
+        read_matrix("output.weight")?
+    };
     let final_norm = read_norm("output_norm.weight")?;
     let mut layers = Vec::new();
     layers

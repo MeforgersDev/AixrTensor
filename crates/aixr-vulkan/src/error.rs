@@ -31,6 +31,10 @@ pub enum Error {
         operation: &'static str,
     },
     Overflow,
+    /// Native checked integer arithmetic could not be represented.
+    TypedIntegerOverflow,
+    /// Native typed division or remainder has a zero divisor.
+    TypedZeroDivisor,
     Limit {
         name: &'static str,
         requested: u64,
@@ -72,6 +76,8 @@ impl fmt::Display for Error {
             Self::IndexOutOfBounds { extent } => write!(f,"Vulkan index exceeds axis extent {extent}"),
             Self::NonFinite { operation } => write!(f,"non-finite Vulkan value in {operation}"),
             Self::Overflow => write!(f,"Vulkan size or index arithmetic overflow"),
+            Self::TypedIntegerOverflow => write!(f,"checked Vulkan integer arithmetic overflow"),
+            Self::TypedZeroDivisor => write!(f,"Vulkan integer division or remainder by zero"),
             Self::Limit{name,requested,maximum} => write!(f,"Vulkan {name} limit exceeded: requested {requested}, maximum {maximum}"),
             Self::NoMemoryType{required,type_bits} => write!(f,"no compatible Vulkan memory type (required {required:?}, allowed mask {type_bits:#x})"),
             Self::Vulkan{operation,code} => write!(f,"{operation}: {code:?}"),

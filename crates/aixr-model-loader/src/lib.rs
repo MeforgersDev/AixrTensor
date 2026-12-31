@@ -4,6 +4,8 @@ use aixr_decoder::{Config, LayerWeights, Model, Weights};
 use aixr_gguf::{Gguf, Type, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
+mod llama;
+pub use llama::{llama_layout, LlamaLayout};
 
 #[derive(Debug)]
 pub enum Error {
@@ -67,6 +69,8 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadReport {
     pub tensor_count: usize,
+    /// Standard Llama output borrows token embedding logically, then materializes for dense execution.
+    pub tied_output: bool,
     pub encoded_weight_bytes: usize,
     pub dense_weight_bytes: usize,
     pub max_cache_bytes: usize,
@@ -198,21 +202,37 @@ pub fn expected_shapes(c: &Config) -> Result<BTreeMap<String, Vec<usize>>> {
 }
 /// Validates all metadata and tensor descriptors before any dense weight conversion.
 pub fn load(data: &[u8], limits: &Limits) -> Result<Loaded> {
-    load_internal(data, limits, false)
+    load_internal(data, limits, false, false)
 }
 /// Opt-in: ignores only the explicitly named text metadata keys. The caller must validate their values.
 pub fn load_allow_text_metadata(data: &[u8], limits: &Limits) -> Result<Loaded> {
-    load_internal(data, limits, true)
+    load_internal(data, limits, true, false)
 }
-fn load_internal(data: &[u8], limits: &Limits, allow_text_metadata: bool) -> Result<Loaded> {
+/// Explicit standard Llama GGUF token-ID subset. No tokenizer is run.
+pub fn load_llama(data: &[u8], limits: &Limits) -> Result<Loaded> {
+    load_internal(data, limits, false, true)
+}
+fn load_internal(
+    data: &[u8],
+    limits: &Limits,
+    allow_text_metadata: bool,
+    standard_llama: bool,
+) -> Result<Loaded> {
     if data.len() > limits.max_file_bytes {
         return Err(Error::Limit("file bytes"));
     }
     let g = aixr_gguf::parse(data, &limits.container)?;
-    let c = config(&g, limits, allow_text_metadata)?;
-    let shapes = expected_shapes(&c)?;
+    let (c, shapes, tied_output) = if standard_llama {
+        let layout = llama_layout(&g, limits)?;
+        (layout.config, layout.shapes, layout.tied_output)
+    } else {
+        let c = config(&g, limits, allow_text_metadata)?;
+        let shapes = expected_shapes(&c)?;
+        (c, shapes, false)
+    };
     let mut report = LoadReport {
         tensor_count: g.descriptors().len(),
+        tied_output,
         encoded_weight_bytes: 0,
         dense_weight_bytes: 0,
         max_cache_bytes: mul(
@@ -257,11 +277,21 @@ fn load_internal(data: &[u8], limits: &Limits, allow_text_metadata: bool) -> Res
             return Err(Error::MissingTensor(name.clone()));
         }
     }
+    if tied_output {
+        total = add(total, mul(c.width, c.vocab)?)?;
+        if total > limits.max_weight_elements {
+            return Err(Error::Limit("weight elements"));
+        }
+    }
     report.dense_weight_bytes = mul(total, 4)?;
     let read = |name: &str| -> Result<Vec<f32>> { Ok(g.tensor(name)?.decode()?) };
     let embedding = read("token_embd.weight")?;
     let final_norm = read("output_norm.weight")?;
-    let output = read("output.weight")?;
+    let output = read(if tied_output {
+        "token_embd.weight"
+    } else {
+        "output.weight"
+    })?;
     let mut layers = Vec::new();
     layers
         .try_reserve_exact(c.layers)
@@ -295,6 +325,12 @@ fn load_internal(data: &[u8], limits: &Limits, allow_text_metadata: bool) -> Res
 }
 /// Read at most max_file_bytes + 1, so growth during read cannot bypass the limit.
 pub fn load_file(path: impl AsRef<std::path::Path>, limits: &Limits) -> Result<Loaded> {
+    load(&read_file(path, limits)?, limits)
+}
+pub fn load_llama_file(path: impl AsRef<std::path::Path>, limits: &Limits) -> Result<Loaded> {
+    load_llama(&read_file(path, limits)?, limits)
+}
+fn read_file(path: impl AsRef<std::path::Path>, limits: &Limits) -> Result<Vec<u8>> {
     let f = std::fs::File::open(path)?;
     let bound = u64::try_from(limits.max_file_bytes)
         .map_err(|_| Error::Overflow)?
@@ -302,5 +338,5 @@ pub fn load_file(path: impl AsRef<std::path::Path>, limits: &Limits) -> Result<L
         .ok_or(Error::Overflow)?;
     let mut data = Vec::new();
     f.take(bound).read_to_end(&mut data)?;
-    load(&data, limits)
+    Ok(data)
 }

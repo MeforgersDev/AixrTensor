@@ -195,6 +195,7 @@ mod native {
             device_pool: Default::default(),
             staging_pool: Default::default(),
             memory_budget: None,
+            suballocation: None,
         }
     }
     #[test]
@@ -276,6 +277,7 @@ fn actual_middle_stage_budget_failure_never_publishes_prior_cpu_values() {
         cache_entries: 0,
         device_pool: Default::default(),
         staging_pool: Default::default(),
+        suballocation: None,
         memory_budget: Some(aixr_pipeline_runtime::MemoryBudgetSpec {
             max_device_bytes: 0,
             max_staging_bytes: 1024,

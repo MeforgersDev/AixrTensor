@@ -11,3 +11,4 @@ crate-type = ["rlib","cdylib","staticlib"]
 
 [dependencies]
 aixr-core = { path = "../aixr-core" }
+aixr-integer = { path = "../aixr-integer" }

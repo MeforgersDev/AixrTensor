@@ -16,6 +16,12 @@ fn load<T: serde::de::DeserializeOwned>(
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<_> = std::env::args().skip(1).collect();
+    if a.first().is_some_and(|s| s == "vulkan-run") {
+        #[cfg(feature = "vulkan")]
+        return vulkan_run(&a);
+        #[cfg(not(feature = "vulkan"))]
+        return Err("vulkan-run requires the optional vulkan feature; no CPU fallback".into());
+    }
     if a.first().is_some_and(|s| s == "session-run") {
         return session_run(&a);
     }
@@ -91,5 +97,49 @@ fn session_run(a: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_string(&serde_json::json!({"session_stats":session.stats()}))?
     );
     session.shutdown()?;
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+fn vulkan_run(a: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use aixr_vulkan::{AdapterPolicy, AdapterSelector, MemoryBudget, VulkanBackend};
+    // Physical GPU only unless the caller explicitly selects software
+    // testing. An index never permits automatic fallback to another device.
+    if !(4..=5).contains(&a.len()) || !matches!(a[3].as_str(), "physical" | "allow-software") {
+        return Err("usage: aixr-typed-graph vulkan-run GRAPH ADAPTER_INDEX physical|allow-software [INPUTS]".into());
+    }
+    let limits = Limits::default();
+    let graph: Graph = load(Path::new(&a[1]), &limits)?;
+    let validated = aixr_typed_graph::validate(&graph, &limits)?;
+    let inputs: TensorSet = if a.len() == 5 {
+        load(Path::new(&a[4]), &limits)?
+    } else {
+        TensorSet::new()
+    };
+    let index = a[2].parse()?;
+    let policy = if a[3] == "physical" {
+        AdapterPolicy::PhysicalGpuOnly
+    } else {
+        AdapterPolicy::AnyVulkan
+    };
+    let gpu = VulkanBackend::open_with_memory_budget(
+        AdapterSelector::Index(index),
+        policy,
+        MemoryBudget {
+            max_device_bytes: 1024 * 1024 * 1024,
+            max_staging_bytes: 256 * 1024 * 1024,
+            max_total_bytes: 1280 * 1024 * 1024,
+            max_allocations: 8192,
+        },
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&aixr_typed_graph::execute_vulkan_validated(
+            &validated,
+            &inputs,
+            &gpu,
+            1024 * 1024 * 1024,
+        )?)?
+    );
     Ok(())
 }

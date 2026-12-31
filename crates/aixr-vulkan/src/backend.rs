@@ -7,6 +7,7 @@ use crate::{
     Error, Result,
 };
 use ash::vk;
+mod typed_gpu;
 use std::{
     collections::HashMap,
     sync::{
@@ -14,6 +15,10 @@ use std::{
         Arc, Mutex,
     },
     time::Duration,
+};
+pub use typed_gpu::{
+    GpuTypedTensor, TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLogical,
+    TypedOverflow, TypedReduction, TypedReductionLimits, TypedUnary, TypedValues,
 };
 
 #[repr(u32)]
@@ -220,6 +225,35 @@ impl VulkanBackend {
             pipelines: Arc::new(Mutex::new(HashMap::new())),
             stats: Arc::new(Stats::default()),
         })
+    }
+    /// Open an opt-in native shared-memory suballocator. Every device buffer
+    /// remains a distinct VkBuffer with a compatible aligned binding. The
+    /// staging cache is independent; whole-device buffer caching is disabled.
+    pub fn open_with_suballocation(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+        staging_config: crate::StagingPoolConfig,
+        config: crate::SuballocationConfig,
+    ) -> Result<Self> {
+        config.check()?;
+        let ctx = Context::new(selector, policy, budget)?;
+        Ok(Self {
+            staging_pool: crate::staging_pool::StagingPool::new(ctx.clone(), staging_config),
+            device_pool: crate::device_pool::DevicePool::new_suballocated(ctx.clone(), config)?,
+            ctx,
+            pipelines: Arc::new(Mutex::new(HashMap::new())),
+            stats: Arc::new(Stats::default()),
+        })
+    }
+    /// Shared native block/range usage, or None for the default mode.
+    pub fn suballocation_usage(&self) -> Option<crate::SuballocationUsage> {
+        self.device_pool.suballocation_usage()
+    }
+    /// Free idle shared blocks, retire active blocks without invalidating
+    /// in-use buffers. Retired block backing is released at the last lease.
+    pub fn purge_suballocation(&self) -> Option<crate::SuballocationPurge> {
+        self.device_pool.purge_suballocation()
     }
     pub fn new_by_uuid(uuid: [u8; vk::UUID_SIZE], policy: AdapterPolicy) -> Result<Self> {
         Self::open(AdapterSelector::Uuid(uuid), policy)

@@ -14,6 +14,7 @@ fn config() -> RuntimeConfig {
         tile_elements: 2,
         workers_per_context: 2,
         worker_queue_capacity: 4,
+        packed_rhs: None,
     });
     c
 }
@@ -176,5 +177,102 @@ fn cooperative_native_cpu_cancel_and_recovery() {
     let g = graph();
     let next = submit(&r, s, &g, &TensorSet::new());
     check(&r, s, &g, &TensorSet::new(), &next);
+    r.validate_accounting().unwrap();
+}
+
+#[test]
+fn runtime_explicit_resident_rhs_keeps_exact_const_key_and_refreshes_other_values() {
+    use aixr_runtime::{PreparedKernelPolicy, PreparedPackedConfig};
+    let mut c = config();
+    let cpu = c.prepared_cpu.as_mut().unwrap();
+    cpu.tile_elements = 32;
+    cpu.packed_rhs = Some(PreparedPackedConfig {
+        max_cache_bytes: 4096,
+        kernel: PreparedKernelPolicy::Auto,
+    });
+    let r = Runtime::new(c).unwrap();
+    let s = r.open_session().unwrap();
+    // W remains fixed while A is refreshed, despite originally inline data.
+    let mut g = graph();
+    let empty = TensorSet::new();
+    let a = submit(&r, s, &g, &empty);
+    check(&r, s, &g, &empty, &a);
+    let ta = a.trace.cpu_arena.unwrap();
+    assert!(!ta.prepared_hit);
+    assert_eq!(ta.resident_rhs_count, 1);
+    assert_eq!(ta.resident_rhs_capacity_bytes, 3 * 8 * 4);
+    assert_eq!(ta.resident_rhs_cache_allocations_this_run, 0);
+    assert_eq!(ta.resident_rhs_allocations, 1);
+    assert_eq!(ta.resident_rhs_allocations_this_job, 1);
+    assert_eq!(ta.packed_scalar_elements + ta.packed_simd_groups * 8, 4);
+    g.inputs[0].data.as_mut().unwrap()[0] = Scalar::Number(-3.);
+    let b = submit(&r, s, &g, &empty);
+    check(&r, s, &g, &empty, &b);
+    let tb = b.trace.cpu_arena.unwrap();
+    assert!(tb.prepared_hit);
+    assert_eq!(tb.run_index, 2);
+    assert_eq!(tb.resident_rhs_allocations_this_job, 0);
+    assert_eq!(
+        tb.resident_rhs_capacity_bytes,
+        ta.resident_rhs_capacity_bytes
+    );
+    g.inputs[1].data.as_mut().unwrap()[0] = Scalar::Number(19.);
+    let c = submit(&r, s, &g, &empty);
+    check(&r, s, &g, &empty, &c);
+    assert!(!c.trace.cpu_arena.unwrap().prepared_hit);
+    let d = submit(&r, s, &g, &empty);
+    check(&r, s, &g, &empty, &d);
+    assert!(d.trace.cpu_arena.unwrap().prepared_hit);
+    let s2 = r.open_session().unwrap();
+    let e = submit(&r, s2, &g, &empty);
+    check(&r, s2, &g, &empty, &e);
+    assert!(!e.trace.cpu_arena.unwrap().prepared_hit);
+    r.close_session(s).unwrap();
+    r.close_session(s2).unwrap();
+    r.purge_idle_host_cache();
+    r.validate_accounting().unwrap();
+    assert_eq!(r.stats().host_pool.charged_bytes(), 0);
+}
+#[test]
+fn runtime_packed_budget_and_external_only_weight_rejected_without_fallback() {
+    use aixr_runtime::{PreparedKernelPolicy, PreparedPackedConfig};
+    let mut c = config();
+    c.prepared_cpu.as_mut().unwrap().packed_rhs = Some(PreparedPackedConfig {
+        max_cache_bytes: 95,
+        kernel: PreparedKernelPolicy::Auto,
+    });
+    let r = Runtime::new(c).unwrap();
+    let s = r.open_session().unwrap();
+    let g = graph();
+    let done = submit(&r, s, &g, &TensorSet::new());
+    assert!(matches!(done.phase, JobPhase::Failed(_)));
+    assert!(done.trace.cpu_arena.is_none());
+    assert_eq!(r.stats().outputs, 0);
+    r.validate_accounting().unwrap();
+    let mut c = config();
+    c.prepared_cpu.as_mut().unwrap().packed_rhs = Some(PreparedPackedConfig {
+        max_cache_bytes: 4096,
+        kernel: PreparedKernelPolicy::Auto,
+    });
+    let r = Runtime::new(c).unwrap();
+    let s = r.open_session().unwrap();
+    let mut g = graph();
+    let b = &mut g.inputs[1];
+    let ext: TensorSet = [(
+        b.id.clone(),
+        aixr_graph::schema::TensorData {
+            shape: b.shape.clone(),
+            dtype: b.dtype,
+            data: b.data.take().unwrap(),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let done = submit(&r, s, &g, &ext);
+    assert!(matches!(done.phase, JobPhase::Failed(_)));
+    assert!(done.trace.cpu_arena.is_none());
+    let g = graph();
+    let done = submit(&r, s, &g, &TensorSet::new());
+    check(&r, s, &g, &TensorSet::new(), &done);
     r.validate_accounting().unwrap();
 }

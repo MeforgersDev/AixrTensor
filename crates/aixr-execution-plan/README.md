@@ -103,3 +103,14 @@ reductions using checked persistent indexed layouts, without physically
 expanding input batches. Actual prepared workers and serial arena match
 the independent coordinate oracle. The arena continues to reject
 unsupported noncontiguous graph views explicitly.
+
+## Explicit retained-RHS CPU route
+
+Prepared execution can opt into a native bounded cache of immutable inline
+rank-two RHS matrices using the resident packed GEMM path. Batch-invariant
+contiguous LHS vectors and batches fold into row tiles without physically
+expanding the RHS. Cache capacity, route and pack reuse are reported
+separately from host arena storage. The default scalar prepared path is
+unchanged. Unsupported pack/layout/budget combinations reject rather than
+silently using a different execution path; native portable and AVX2
+implementations preserve the strict ascending K arithmetic contract.

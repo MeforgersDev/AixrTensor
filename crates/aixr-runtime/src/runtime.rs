@@ -458,6 +458,22 @@ impl Runtime {
             .backend
             .purge_vulkan_device_pool()
     }
+    /// Purge idle shared blocks and retire constant-bearing active blocks
+    /// independently for each native context. Queued work may refill later.
+    pub fn purge_vulkan_suballocation(
+        &self,
+        device: DeviceId,
+    ) -> Result<Vec<crate::ContextSuballocationPurge>> {
+        if device.runtime != self.id() {
+            return Err(Error::ForeignHandle);
+        }
+        self.shared
+            .devices
+            .get(&device)
+            .ok_or_else(|| Error::UnsupportedDevice(format!("ordinal {}", device.ordinal)))?
+            .backend
+            .purge_vulkan_suballocation()
+    }
     pub fn find_device(&self, name: &str) -> Result<DeviceId> {
         self.shared
             .devices

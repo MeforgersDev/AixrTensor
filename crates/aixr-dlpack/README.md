@@ -1,6 +1,6 @@
 # aixr-dlpack
 
-Native CPU DLPack import/export for F32 and F64 AixrTensor values. This package
+Native CPU DLPack import/export for F32, F64, I32, I64, U8 and BOOL8 AixrTensor values. This package
 implements **explicit independent copies only**. The current native core owns
 immutable typed Vec storage, so it cannot safely advertise zero-copy imported
 foreign allocations or mutable aliases of original native storage.
@@ -20,6 +20,30 @@ let imported = unsafe { import_versioned_copy(raw, 16, ImportLimits::default())?
 assert_eq!(imported.to_vec_f32()?, vec![1., 2., 3., 4.]);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+For native integer or Boolean storage use the additive typed functions:
+
+```rust
+use aixr_integer::I64Tensor;
+use aixr_dlpack::{
+    export_versioned_native_copy, import_versioned_native_copy, ImportLimits, NativeTensor,
+};
+let source = NativeTensor::from(I64Tensor::from_vec(
+    vec![i64::MIN, 9_007_199_254_740_993, i64::MAX],
+    &[3],
+)?);
+let raw = export_versioned_native_copy(&source, ImportLimits::default())?.into_raw();
+// SAFETY: this compact copy has 24 available bytes and unique live ownership.
+let result = unsafe { import_versioned_native_copy(raw, 24, ImportLimits::default())? };
+let NativeTensor::I64(value) = result else { unreachable!() };
+assert_eq!(value.to_vec()?, vec![i64::MIN, 9_007_199_254_740_993, i64::MAX]);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Existing floating Rust functions remain float-only; typed descriptor planning
+and typed copy methods are explicit alternatives. C import/export handles
+can now own any of the six dtypes. Integer/BOOL C reader functions require
+the exact dtype; no implicit float conversion or Boolean/U8 reinterpretation.
 
 C callers use `include/aixr_dlpack.h` with the official DLPack header. Its
 standalone opaque interop handle is a distinct struct type, not an
@@ -41,8 +65,11 @@ use a writable out slot to overwrite another still-owned token.
   stable version/deleter prefix. Its flags, tensor metadata and data are not
   read. Version 1.0–1.4 is accepted for this restricted subset; future minor
   versions and unsupported flags are rejected conservatively.
-- Only CPU device type `kDLCPU`, device ID 0, IEEE native-endian scalar
-  `kDLFloat` with 32/64 bits and one lane are supported. GPU, pinned/managed
+- Only CPU device type `kDLCPU`, device ID 0, native-endian scalar
+  `kDLFloat` 32/64 bits, `kDLInt` 32/64 bits, `kDLUInt` 8 bits, and
+  `kDLBool` 8 bits (canonical bytes 0/1) with one lane are supported.
+  Noncanonical Boolean bytes fail before constructing Rust Boolean values.
+  GPU, pinned/managed
   devices, quantized/packed types, other devices, and synchronization streams
   are not implemented or claimed.
 - DLPack uses signed element strides and a byte offset. A checked i128 span
@@ -107,4 +134,6 @@ constructs real foreign-owned managed tensors with producer callbacks. It tests
 negative strides, independent writable export storage, source lifetime,
 failed-import cleanup and unknown-major stable-prefix-only producers. The
 Rust suite additionally tests native bits, zero strides, bounds, empty/scalar,
-and version-specific null-stride semantics.
+and version-specific null-stride semantics. The typed Rust and C fixtures
+exercise exact I64 extrema and values beyond 2^53, I32 extrema, U8 broadcast,
+canonical BOOL8 bytes, invalid-byte cleanup and copy independence.

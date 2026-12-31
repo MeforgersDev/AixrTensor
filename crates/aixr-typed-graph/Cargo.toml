@@ -10,3 +10,8 @@ aixr-integer={path="../aixr-integer"}
 aixr-cpu-executor={path="../aixr-cpu-executor"}
 serde={version="1",features=["derive"]}
 serde_json="1"
+aixr-vulkan={path="../aixr-vulkan",optional=true}
+
+[features]
+default=[]
+vulkan=["dep:aixr-vulkan"]

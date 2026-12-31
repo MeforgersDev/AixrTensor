@@ -504,3 +504,151 @@ fn allocation_pools_keep_constant_cache_separate_and_purge_independently() {
         stats.device_pool.cached_bytes, stats.device_pool.cached_allocations, hits
     );
 }
+
+#[test]
+#[ignore = "requires explicitly selected Vulkan adapter"]
+fn real_shared_block_persistent_graph_math_and_purge() {
+    use aixr_graph::{staging::StagingPoolConfig, suballocation::SuballocationConfig};
+    let (sel, soft, id) = selector();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        let devices = aixr_vulkan::enumerate_devices().unwrap();
+        assert_eq!(
+            devices.iter().find(|d| d.uuid == id).unwrap().kind,
+            aixr_vulkan::AdapterKind::SoftwareCpu
+        );
+    }
+    let session = VulkanGraphSession::open_with_suballocation(
+        sel,
+        soft,
+        1024,
+        16,
+        aixr_vulkan::MemoryBudget {
+            max_device_bytes: 4 * 4096,
+            max_staging_bytes: 4096,
+            max_total_bytes: 5 * 4096,
+            max_allocations: 8,
+        },
+        StagingPoolConfig::DISABLED,
+        SuballocationConfig {
+            block_bytes: 4096,
+            max_blocks: 4,
+            max_idle_blocks: 2,
+            max_live_slices: 16,
+        },
+    )
+    .unwrap();
+    let g = fixture();
+    let l = Limits::default();
+    let input = TensorSet::new();
+    let cold = session
+        .run(&g, &input, &l, &CancellationToken::new())
+        .unwrap();
+    check(&g, &cold);
+    let cold_memory = cold.suballocation.unwrap();
+    assert_eq!(cold_memory.before.blocks, 0);
+    assert_eq!(cold_memory.after.live_slices, 3); // native resident constants
+    assert_eq!(cold_memory.after.backing_bytes, 8192);
+    assert_eq!(cold_memory.delta.unwrap().native_blocks_allocated, 2);
+    for _ in 0..6 {
+        let warm = session
+            .run(&g, &input, &l, &CancellationToken::new())
+            .unwrap();
+        check(&g, &warm);
+        assert_eq!(warm.cache.hits, 3);
+        assert_eq!(warm.counters_delta.unwrap().tensor_upload_bytes, 0);
+        let shared = warm.suballocation.unwrap();
+        assert_eq!(shared.delta.unwrap().native_blocks_allocated, 0);
+        assert!(shared.delta.unwrap().slices_from_existing_blocks >= 3);
+        assert_eq!(shared.after.live_slices, 3);
+        assert_eq!(shared.after.backing_bytes, 8192);
+    }
+    let state = session.statistics().unwrap();
+    assert_eq!(
+        state.adapter.uuid,
+        id.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    assert_eq!(state.memory.device.live_allocations, 2);
+    assert_eq!(
+        state.memory.device.live_bytes,
+        state.suballocation.unwrap().backing_bytes
+    );
+    let purged = session.purge_suballocation().unwrap().unwrap();
+    assert_eq!((purged.removed_blocks, purged.retired_blocks), (1, 1));
+    // The constant-bearing shared block is retired, but the next real graph
+    // still uses its valid resident inputs and allocates new outputs.
+    let recovered = session
+        .run(&g, &input, &l, &CancellationToken::new())
+        .unwrap();
+    check(&g, &recovered);
+    assert_eq!(recovered.cache.hits, 3);
+    let shared = recovered.suballocation.unwrap();
+    assert_eq!(shared.delta.unwrap().native_blocks_allocated, 2);
+    assert_eq!(shared.after.retired_blocks, 1);
+    assert_eq!(shared.after.live_slices, 3);
+    session.clear_cache().unwrap();
+    assert_eq!(
+        session
+            .statistics()
+            .unwrap()
+            .suballocation
+            .unwrap()
+            .retired_blocks,
+        0
+    );
+    session.purge_suballocation().unwrap();
+    assert_eq!(session.memory_usage().unwrap().total.live_allocations, 0);
+    eprintln!("cold native blocks=2, all six warm graphs=0 new native blocks; retired constant block remained valid and reclaimed on clear");
+}
+
+#[test]
+#[ignore = "requires explicitly selected Vulkan adapter"]
+fn real_shared_block_session_cli_reports_native_usage() {
+    use std::process::Command;
+    let (_, software, id) = selector();
+    let uuid = id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/matmul_bias_relu.axt.json"
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aixr-session"));
+    command.args([uuid.as_str(), "1024", "16"]);
+    if software {
+        command.arg("--allow-software-vulkan");
+    }
+    let output = command
+        .args([
+            "--suballocation",
+            "4096",
+            "4",
+            "2",
+            "16",
+            "--purge-suballocation",
+            path,
+            path,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["verification"]["passed"], true);
+    assert_eq!(lines[1]["verification"]["passed"], true);
+    assert_eq!(
+        lines[0]["job"]["suballocation"]["delta"]["native_blocks_allocated"],
+        2
+    );
+    assert_eq!(
+        lines[1]["job"]["suballocation"]["delta"]["native_blocks_allocated"],
+        0
+    );
+    assert_eq!(lines[2]["suballocation_purge"]["removed_blocks"], 1);
+    assert_eq!(lines[2]["suballocation_purge"]["retired_blocks"], 1);
+}

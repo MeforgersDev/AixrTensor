@@ -1,4 +1,4 @@
-//! Separate, explicitly typed native CPU DAG dialect.
+//! Explicit typed native CPU and optional strict typed Vulkan DAG dialect.
 #![forbid(unsafe_code)]
 mod execute;
 mod schema;
@@ -9,11 +9,15 @@ pub use session::{
     TypedSession,
 };
 mod validate;
+#[cfg(feature = "vulkan")]
+mod vulkan;
 mod work;
 pub use execute::{execute, execute_validated, ExecutionReport};
 pub use schema::*;
 use std::fmt;
 pub use validate::{validate, ValidatedGraph, ValueInfo};
+#[cfg(feature = "vulkan")]
+pub use vulkan::{execute_vulkan, execute_vulkan_validated, TypedVulkanReport, TypedVulkanStats};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphError(String);
 impl fmt::Display for GraphError {

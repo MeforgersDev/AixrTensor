@@ -94,7 +94,7 @@ pub struct MemoryUsage {
     pub rolled_back_reservations: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Category {
     Tensor,
     Parameter,

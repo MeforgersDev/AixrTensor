@@ -1,9 +1,15 @@
-use aixr_model_loader::{load_file, Limits};
+use aixr_model_loader::{load_file, load_llama_file, Limits};
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let file = args
+    let first = args
         .next()
-        .ok_or("usage: aixr-model-loader FILE TOKEN [TOKEN...]")?;
+        .ok_or("usage: aixr-model-loader [--llama-token-ids] FILE TOKEN [TOKEN...]")?;
+    let standard_llama = first == "--llama-token-ids";
+    let file = if standard_llama {
+        args.next().ok_or("missing model file")?
+    } else {
+        first
+    };
     let limits = Limits::default();
     let mut tokens = Vec::new();
     for arg in args {
@@ -19,7 +25,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if tokens.is_empty() {
         return Err("provide at least one integer token ID".into());
     }
-    let loaded = load_file(file, &limits)?;
+    let loaded = if standard_llama {
+        load_llama_file(file, &limits)?
+    } else {
+        load_file(file, &limits)?
+    };
     println!("weights={:?}", loaded.report);
     let mut session = loaded.model.session()?;
     for token in tokens {

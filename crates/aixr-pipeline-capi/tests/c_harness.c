@@ -43,6 +43,30 @@ static void *wait_thread(void *p){
     Waiter *w=p;atomic_store(&w->ready,1);
     w->status=aixr_pipeline_wait(w->r,w->s,w->j,5000,NULL,0,&w->needed);return NULL;
 }
+/* The existing C JSON registration/take API transports shared-block
+ * policy and actual native per-stage trace without changing ABI v1. */
+static void shared_pipeline(Blob p,Blob x,const char *uuid){
+    char config[1024];
+    int n=snprintf(config,sizeof config,"{\"max_results\":1,\"devices\":[{\"id\":\"accel\",\"uuid\":\"%s\",\"allow_software\":true,\"cache_bytes\":1024,\"cache_entries\":8,\"suballocation\":{\"block_bytes\":4096,\"max_blocks\":4,\"max_idle_blocks\":2,\"max_live_slices\":16}}]}",uuid);
+    assert(n>0&&(size_t)n<sizeof config);
+    uint64_t r=0,s=0;ok(aixr_pipeline_runtime_create((const uint8_t*)config,strlen(config),&r));
+    ok(aixr_pipeline_session_open(r,&s));
+    for(int i=0;i<2;++i){
+        uint64_t j=submit(r,s,p,x),h=0;char *status=wait_status(r,s,j);
+        assert(strstr(status,"\"phase\":\"completed\""));free(status);
+        ok(aixr_pipeline_take(r,s,j,&h));char *result=read_result(r,s,h);
+        assert(strstr(result,"\"data\":[2.0,8.0,0.0,0.0]"));
+        assert(strstr(result,"\"data\":[1.0,4.0,0.0,0.0]"));
+        assert(strstr(result,"\"fallback_used\":false"));
+        const char *shared=strstr(result,"\"suballocation\":{");assert(shared);
+        assert(strstr(shared,"\"backing_bytes\":8192"));
+        /* delta order is defined by serialized SuballocationCounters. */
+        assert(strstr(shared,i?"\"delta\":{\"native_blocks_allocated\":0,":"\"delta\":{\"native_blocks_allocated\":2,"));
+        free(result);ok(aixr_pipeline_result_release(r,s,h));
+    }
+    ok(aixr_pipeline_session_close(r,s));ok(aixr_pipeline_runtime_destroy(r));
+    puts("pipeline C shared native blocks: cold two, warm zero new allocations; exact graph values and typed registration PASS");
+}
 int main(int argc,char **argv){
     assert(argc==3||argc==4);int gpu=argc==4;
     Blob p=read_file(argv[1]),x=read_file(argv[2]);
@@ -134,6 +158,7 @@ int main(int argc,char **argv){
     assert(aixr_pipeline_submit(r,s,p.bytes,p.len,x.bytes,x.len,&j)==AIXR_PIPELINE_STALE);
     ok(aixr_pipeline_session_close(r,other));ok(aixr_pipeline_runtime_destroy(r));
     assert(aixr_pipeline_runtime_destroy(r)==AIXR_PIPELINE_STALE);
+    if(gpu)shared_pipeline(p,x,argv[3]);
     free(p.bytes);free(x.bytes);
     printf("pipeline C harness %s: exact original graph values, ownership, bounded results, timeout, concurrent wait/cancel PASS\n",gpu?"software Vulkan":"CPU");
     return 0;

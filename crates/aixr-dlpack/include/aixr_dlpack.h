@@ -9,7 +9,8 @@
 extern "C" {
 #endif
 
-/* CPU F32/F64, explicit independent copies only.
+/* CPU F32/F64/I32/I64/U8/BOOL8, explicit independent copies only.
+ * BOOL8 supports canonical byte representations 0 and 1; other bytes fail.
  * The producer descriptor/data/shape/stride pointers and callback must be
  * genuinely valid and live; no portable ABI can validate arbitrary addresses
  * or foreign allocation ownership. Supply a truthful accessible byte extent
@@ -29,7 +30,7 @@ enum {
     AIXR_DL_SHAPE=4,AIXR_DL_DEVICE=5,AIXR_DL_DTYPE=6,AIXR_DL_VERSION=7,
     AIXR_DL_FLAGS=8,AIXR_DL_STRIDE=9,AIXR_DL_BOUNDS=10,AIXR_DL_OVERFLOW=11,
     AIXR_DL_LIMIT=12,AIXR_DL_ALLOCATION=13,AIXR_DL_HANDLE=14,
-    AIXR_DL_BUFFER_TOO_SMALL=15,AIXR_DL_NATIVE=16,AIXR_DL_PANIC=17
+    AIXR_DL_BUFFER_TOO_SMALL=15,AIXR_DL_NATIVE=16,AIXR_DL_PANIC=17,AIXR_DL_DATA=18
 };
 
 typedef struct {
@@ -55,6 +56,11 @@ aixr_dlpack_status_t aixr_dlpack_release_versioned(DLManagedTensorVersioned **sl
 aixr_dlpack_status_t aixr_dlpack_tensor_release(aixr_dlpack_tensor_t tensor);
 aixr_dlpack_status_t aixr_dlpack_tensor_read_f32(aixr_dlpack_tensor_t tensor,float *out,size_t capacity,size_t *required);
 aixr_dlpack_status_t aixr_dlpack_tensor_read_f64(aixr_dlpack_tensor_t tensor,double *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_i32(aixr_dlpack_tensor_t tensor,int32_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_i64(aixr_dlpack_tensor_t tensor,int64_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_u8(aixr_dlpack_tensor_t tensor,uint8_t *out,size_t capacity,size_t *required);
+/* Separate BOOL8 reader; exact canonical 0/1 bytes, not U8 dtype coercion. */
+aixr_dlpack_status_t aixr_dlpack_tensor_read_bool(aixr_dlpack_tensor_t tensor,uint8_t *out,size_t capacity,size_t *required);
 #ifdef __cplusplus
 }
 #endif

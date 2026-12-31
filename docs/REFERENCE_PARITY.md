@@ -228,3 +228,32 @@ software device execution and physical hardware gates remain distinct.
 | Vector and broadcast matmul VJP | [Candle backprop](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/backprop.rs#L459), MIT OR Apache-2.0; Matmul VJP and broadcast reduction; PyTorch Matmul derivative dispatch above | Native Tape/vector promotion and two native contractions with reduced broadcast adjoints. 27 workloads, 1,194 exact analytic gradient partials, finite-difference max 1.88e-10; 170 native SGD steps MSE 4.773333333→0, 110 byte-identical checkpoint replay. Reverse expansion admission checked before gradient allocation. Source-only comparison. |
 | Prepared CPU shape coverage | [Candle tensor matmul/reduce](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/tensor.rs), MIT OR Apache-2.0; [ggml matmul and reduction dispatch](https://github.com/ggml-org/ggml/tree/f60c9ab38a8d62bbc237960727709361c9bbb0fe/src/ggml-cpu), MIT | Persistent checked native indexed layouts in `aixr-cpu-executor` and `aixr-execution-plan`. 24 matmul/28 reduction cases with 3,848 exact independent results across prepared workers, serial arena and ordinary graph; actual `verify-parallel` CLI. Shape/layout limits are explicit, no upstream performance claim. |
 | Common typed asynchronous dispatcher | [ORT InferenceSession::RunAsync](https://github.com/microsoft/onnxruntime/blob/f217402897f40ebba457e2421bc0a4702771968e/onnxruntime/core/session/inference_session.cc#L2954), MIT, callback through actual Run | Shared native float/Vulkan and typed CPU queue, bounded ownership and result slots, six-type C API. Actual ORT 1.22.0 C RunAsync four I64/Bool jobs, 32 exact values including INT64_MIN/MAX and >2^53. Native C pthread cancellation/wait+shared quota checks; no callback or provider compatibility claim. |
+
+## W15: independently audited source gaps and actual reference execution
+
+The [competitive audit](COMPETITOR_GAPS.md) records 150 individually
+ranked acceptance entries across nine related scopes, with actual pinned
+source paths, functions and license boundaries. It separates the native
+subset from the remaining engineering work and from hardware qualification.
+The [catalog JSON](competitive-audit/catalog.json) preserves IDs and
+priority/intensity, not an invented percentage.
+
+W15 extends actual reference execution beyond previous matrix fixtures:
+the official pinned CPU llama.cpp library executed the same two original
+standard Llama token-ID GGUF files, tied and untied, as the native
+AixrTensor dense/compact code. 216 compared logits passed with maximum
+absolute difference 1.192092895508e-7, independent positional math and
+native dense/compact exact. Official ORT 1.22.0 CPU actual opset-13
+reduction/Clip/Max/Min fixture yielded 82 same-model compared values,
+F32 maximum independent difference 8.71615037923e-8 and F64 exact.
+
+New verified native paths (details in [W15 milestone](MILESTONE_15.md))
+include strict integer-only I32/U8/Bool software Vulkan arithmetic,
+comparison and ordered reductions; physical VkDeviceMemory shared
+blocks and per-lease accounting; persistent optimized native CPU
+prepared graph; actual measured CPU topology profile; checked formula
+SSA to native typed Runtime; weighted microbatch native GraphGrad
+AdamW; exact six-dtype CPU copy-only DLPack interop. Each source
+comparison remains bounded to its stated fixture. Physical GPU,
+arbitrary checkpoint/tokenizer compatibility, fused device event DAG
+and general reference performance equivalence are not inferred.

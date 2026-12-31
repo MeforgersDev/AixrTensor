@@ -7,6 +7,9 @@ pub use aixr_graph::device_pool::{
 pub use aixr_graph::staging::{
     StagingJobTrace, StagingPoolConfig, StagingPoolPurge, StagingPoolSnapshot,
 };
+pub use aixr_graph::suballocation::{
+    SuballocationConfig, SuballocationJobTrace, SuballocationPurge, SuballocationSnapshot,
+};
 use aixr_graph::{
     capability::{inspect_backend, Admission, Backend},
     schema::{FloatType, Graph, Limits, TensorSet},
@@ -396,6 +399,8 @@ pub struct VulkanRegistration {
     pub staging_pool: StagingPoolConfig,
     #[serde(default)]
     pub device_pool: DevicePoolConfig,
+    #[serde(default)]
+    pub suballocation: Option<SuballocationConfig>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PipelineStagingStats {
@@ -412,6 +417,15 @@ pub struct PipelineDevicePoolStats {
     pub native_session_id: u64,
     pub device_live_bytes: u64,
     pub device_pool: DevicePoolSnapshot,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PipelineSuballocationStats {
+    pub device_id: String,
+    pub uuid: String,
+    pub native_session_id: u64,
+    pub device_live_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suballocation: Option<SuballocationSnapshot>,
 }
 #[cfg(feature = "vulkan")]
 struct Device {
@@ -496,6 +510,8 @@ pub struct StageTrace {
     pub cache_hits: Option<u64>,
     pub staging: Option<StagingJobTrace>,
     pub device_pool: Option<DevicePoolJobTrace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suballocation: Option<SuballocationJobTrace>,
 }
 #[derive(Debug, Serialize)]
 pub struct PipelineReport {
@@ -571,15 +587,32 @@ impl PipelineRuntime {
                                 max_allocations: b.max_allocations,
                             }
                         });
-                let session = VulkanGraphSession::open_with_allocation_pools(
-                    selector,
-                    c.allow_software,
-                    c.cache_bytes,
-                    c.cache_entries,
-                    budget,
-                    c.staging_pool,
-                    c.device_pool,
-                )
+                let session = if let Some(shared) = c.suballocation {
+                    if c.device_pool != DevicePoolConfig::DISABLED {
+                        return Err(bad(
+                            "shared suballocation and whole-buffer cache are mutually exclusive",
+                        ));
+                    }
+                    VulkanGraphSession::open_with_suballocation(
+                        selector,
+                        c.allow_software,
+                        c.cache_bytes,
+                        c.cache_entries,
+                        budget,
+                        c.staging_pool,
+                        shared,
+                    )
+                } else {
+                    VulkanGraphSession::open_with_allocation_pools(
+                        selector,
+                        c.allow_software,
+                        c.cache_bytes,
+                        c.cache_entries,
+                        budget,
+                        c.staging_pool,
+                        c.device_pool,
+                    )
+                }
                 .map_err(ext)?;
                 let info = session.statistics().map_err(ext)?;
                 if !info.adapter.uuid.eq_ignore_ascii_case(&c.uuid) {
@@ -690,6 +723,51 @@ impl PipelineRuntime {
             Err(bad(format!("Vulkan feature unavailable for {id}")))
         }
     }
+    /// Per native context physical shared-block and logical range usage.
+    pub fn suballocation_stats(&self) -> Result<Vec<PipelineSuballocationStats>> {
+        #[cfg(feature = "vulkan")]
+        {
+            self.devices
+                .iter()
+                .map(|(id, device)| {
+                    let s = device.session.statistics().map_err(ext)?;
+                    if s.native_session_id != device.native_session_id
+                        || s.adapter.uuid != device.uuid
+                    {
+                        return Err(bad("registered suballocation context identity mismatch"));
+                    }
+                    Ok(PipelineSuballocationStats {
+                        device_id: id.clone(),
+                        uuid: device.uuid.clone(),
+                        native_session_id: device.native_session_id,
+                        device_live_bytes: s.memory.device.live_bytes,
+                        suballocation: s.suballocation,
+                    })
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Ok(Vec::new())
+        }
+    }
+    /// Explicitly purge shared blocks for this persistent stage device.
+    /// None indicates the configured device uses whole-buffer mode.
+    pub fn purge_suballocation(&self, id: &str) -> Result<Option<SuballocationPurge>> {
+        #[cfg(feature = "vulkan")]
+        {
+            self.devices
+                .get(id)
+                .ok_or_else(|| bad(format!("unregistered Vulkan device {id}")))?
+                .session
+                .purge_suballocation()
+                .map_err(ext)
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Err(bad(format!("Vulkan feature unavailable for {id}")))
+        }
+    }
     fn check_devices(&self, p: &Pipeline) -> Result<()> {
         for stage in &p.stages {
             if let StageBackend::Vulkan(id) = &stage.backend {
@@ -767,6 +845,7 @@ impl PipelineRuntime {
                 cache_hits: None,
                 staging: None,
                 device_pool: None,
+                suballocation: None,
             };
             for e in plan.edges.iter().filter(|e| e.consumer_stage == stage.id) {
                 if let Some(src) = &e.source_backend {
@@ -822,6 +901,7 @@ impl PipelineRuntime {
                                 trace.cache_hits = Some(job.cache.hits);
                                 trace.staging = Some(job.staging);
                                 trace.device_pool = Some(job.device_pool);
+                                trace.suballocation = job.suballocation;
                                 if let Some(delta) = job.counters_delta {
                                     let mut count = TransferCounters::default();
                                     count.add_native(delta)?;

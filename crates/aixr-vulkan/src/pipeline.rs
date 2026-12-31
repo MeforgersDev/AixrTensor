@@ -22,6 +22,8 @@ pub(crate) enum Kernel {
     Conv2d,
     Pool2d,
     NormRowsAffine,
+    TypedWords,
+    TypedReduce,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -44,6 +46,8 @@ impl Kernel {
             Self::Conv2d => include_bytes!("../shaders/spv/conv2d.comp.spv"),
             Self::Pool2d => include_bytes!("../shaders/spv/pool2d.comp.spv"),
             Self::NormRowsAffine => include_bytes!("../shaders/spv/norm_rows_affine.comp.spv"),
+            Self::TypedWords => include_bytes!("../shaders/spv/typed_words.comp.spv"),
+            Self::TypedReduce => include_bytes!("../shaders/spv/typed_reduce.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {
@@ -52,7 +56,7 @@ impl Kernel {
             Self::QuantizedMatmul => 5,
             Self::ScatterAdd => 5,
             Self::Conv2d => 5,
-            Self::NormRowsAffine => 5,
+            Self::NormRowsAffine | Self::TypedWords | Self::TypedReduce => 5,
             _ => 4,
         }
     }
@@ -318,6 +322,8 @@ mod tests {
             Kernel::Conv2d,
             Kernel::Pool2d,
             Kernel::NormRowsAffine,
+            Kernel::TypedWords,
+            Kernel::TypedReduce,
         ] {
             assert!(parse_spirv(kernel.code()).unwrap().len() > 5);
         }

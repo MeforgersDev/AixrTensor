@@ -4,6 +4,10 @@ pub use aixr_graph::device_pool::{
 pub use aixr_graph::staging::{
     StagingCounters, StagingJobTrace, StagingPoolConfig, StagingPoolPurge, StagingPoolSnapshot,
 };
+pub use aixr_graph::suballocation::{
+    SuballocationConfig, SuballocationCounters, SuballocationJobTrace, SuballocationPurge,
+    SuballocationSnapshot,
+};
 use aixr_graph::{schema::FloatType, Limits};
 use std::fmt;
 
@@ -125,6 +129,9 @@ pub struct VulkanDeviceConfig {
     pub staging_pool_per_context: StagingPoolConfig,
     /// Opt-in complete native device allocation reuse per context.
     pub device_pool_per_context: DevicePoolConfig,
+    /// Optional shared VkDeviceMemory blocks, mutually exclusive with the
+    /// complete-VkBuffer device cache. Per persistent native context.
+    pub suballocation_per_context: Option<SuballocationConfig>,
 }
 impl VulkanDeviceConfig {
     pub fn new(adapter_index: usize, allow_software: bool) -> Self {
@@ -139,6 +146,7 @@ impl VulkanDeviceConfig {
             device_memory_budget_per_context: None,
             staging_pool_per_context: StagingPoolConfig::DISABLED,
             device_pool_per_context: DevicePoolConfig::DISABLED,
+            suballocation_per_context: None,
         }
     }
 }
@@ -168,6 +176,7 @@ pub struct VulkanContextStats {
     pub memory: VulkanMemoryStats,
     pub staging: StagingPoolSnapshot,
     pub device_pool: DevicePoolSnapshot,
+    pub suballocation: Option<SuballocationSnapshot>,
     pub adapter: VulkanAdapterInfo,
     pub terminal_reason: Option<String>,
     pub jobs_started: u64,
@@ -187,6 +196,7 @@ pub struct VulkanExecutionTrace {
     pub cache: VulkanCacheTrace,
     pub staging: StagingJobTrace,
     pub device_pool: DevicePoolJobTrace,
+    pub suballocation: Option<SuballocationJobTrace>,
     pub validation_download_bytes: u64,
     pub mask_upload_bytes: Option<u64>,
     pub index_upload_bytes: Option<u64>,
@@ -206,6 +216,13 @@ pub struct ContextStagingPurge {
     pub removed: StagingPoolPurge,
 }
 pub type ContextDevicePoolPurge = ContextStagingPurge;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextSuballocationPurge {
+    pub context_index: usize,
+    pub native_session_id: u64,
+    /// None indicates this context uses whole-buffer mode.
+    pub removed: Option<SuballocationPurge>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceQueueStats {
     pub id: DeviceId,
@@ -228,6 +245,7 @@ pub struct DeviceInfo {
     pub max_inflight: usize,
     pub max_contexts: usize,
 }
+pub use aixr_execution_plan::{KernelPolicy as PreparedKernelPolicy, PreparedPackedConfig};
 #[derive(Debug, Clone)]
 pub struct PreparedCpuConfig {
     pub contexts: usize,
@@ -236,6 +254,10 @@ pub struct PreparedCpuConfig {
     pub tile_elements: usize,
     pub workers_per_context: usize,
     pub worker_queue_capacity: usize,
+    /// Explicit strict native packed constant RHS. Cache budget is per
+    /// context, separate from arena/tile scratch; None preserves the
+    /// original structural prepared CPU execution route.
+    pub packed_rhs: Option<PreparedPackedConfig>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuArenaTrace {
@@ -254,6 +276,16 @@ pub struct CpuArenaTrace {
     pub configured_workers: usize,
     pub distinct_workers_used: usize,
     pub tiles_executed: usize,
+    pub resident_rhs_count: usize,
+    pub resident_rhs_allocations: usize,
+    pub resident_rhs_capacity_bytes: usize,
+    /// Execution phase allocations, excludes context preparation.
+    pub resident_rhs_cache_allocations_this_run: usize,
+    /// Actual nonempty packed allocations on a cold context replacement.
+    pub resident_rhs_allocations_this_job: usize,
+    pub packed_simd_groups: usize,
+    pub packed_multirow_blocks: usize,
+    pub packed_scalar_elements: usize,
 }
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -320,6 +352,14 @@ impl RuntimeConfig {
                 || p.contexts
                     .checked_mul(p.scratch_budget_per_context)
                     .is_none()
+                || p.packed_rhs.is_some_and(|packing| {
+                    packing.kernel == PreparedKernelPolicy::Avx2Fma
+                        || p.arena_budget_per_context
+                            .checked_add(p.scratch_budget_per_context)
+                            .and_then(|bytes| bytes.checked_add(packing.max_cache_bytes))
+                            .and_then(|bytes| bytes.checked_mul(p.contexts))
+                            .is_none()
+                })
             {
                 return Err(Error::InvalidConfig(
                     "invalid prepared CPU context, worker or memory limit",

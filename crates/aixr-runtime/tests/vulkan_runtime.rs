@@ -716,3 +716,106 @@ fn actual_runtime_staging_pool_is_context_scoped_and_refills_after_purge() {
     assert_ne!(c.staging.delta.unwrap().new_allocations, 0);
     assert_ne!(c.device_pool.delta.unwrap().new_allocations, 0);
 }
+
+#[test]
+#[ignore = "requires explicitly selected Vulkan adapter"]
+fn real_registered_shared_suballocation_context_jobs_and_purge() {
+    use aixr_runtime::{SuballocationConfig, VulkanMemoryBudget};
+    let adapter = aixr_runtime::enumerate_vulkan_adapters()
+        .unwrap()
+        .into_iter()
+        .find(|adapter| {
+            adapter.adapter_index
+                == std::env::var("AIXR_VULKAN_TEST_DEVICE")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+        })
+        .unwrap();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        assert!(adapter.software_cpu);
+    }
+    let mut cfg = RuntimeConfig::bounded(8 << 20, 1);
+    let mut d = VulkanDeviceConfig::new(adapter.adapter_index, true);
+    d.expected_uuid = Some(adapter.uuid.clone());
+    d.constant_cache_bytes_per_context = 0;
+    d.constant_cache_entries_per_context = 0;
+    d.suballocation_per_context = Some(SuballocationConfig {
+        block_bytes: 4096,
+        max_blocks: 4,
+        max_idle_blocks: 2,
+        max_live_slices: 16,
+    });
+    d.device_memory_budget_per_context = Some(VulkanMemoryBudget {
+        max_device_bytes: 4 * 4096,
+        max_staging_bytes: 4096,
+        max_total_bytes: 5 * 4096,
+        max_allocations: 8,
+    });
+    cfg.vulkan_devices.push(d);
+    let runtime = Runtime::new(cfg).unwrap();
+    let device = runtime
+        .find_device(&format!("vulkan:{}", adapter.adapter_index))
+        .unwrap();
+    let session = runtime.open_session().unwrap();
+    let graph = sample_graph(FloatType::F32);
+    let reference = aixr_graph::oracle::reference_outputs(
+        &graph,
+        &TensorSet::new(),
+        &aixr_graph::Limits::default(),
+    )
+    .unwrap();
+    let run = || {
+        let event = runtime
+            .submit_graph(session, device, graph.clone(), TensorSet::new())
+            .unwrap();
+        let job = runtime
+            .wait(session, event, Duration::from_secs(30))
+            .unwrap();
+        let JobPhase::Succeeded(outputs) = job.phase else {
+            panic!("{:?}", job.phase)
+        };
+        let mut actual = TensorSet::new();
+        for output in outputs {
+            actual.insert(
+                output.name,
+                runtime.read_output(session, output.id).unwrap(),
+            );
+        }
+        assert!(
+            aixr_graph::oracle::compare_outputs(&actual, &reference, None)
+                .unwrap()
+                .passed
+        );
+        let trace = job.trace.vulkan.unwrap();
+        assert!(!trace.fallback_used);
+        trace.suballocation.unwrap()
+    };
+    let a = run();
+    assert_eq!(a.delta.unwrap().native_blocks_allocated, 2);
+    let b = run();
+    assert_eq!(b.delta.unwrap().native_blocks_allocated, 0);
+    assert!(b.delta.unwrap().slices_from_existing_blocks > 0);
+    let stats = runtime.vulkan_context_stats(device).unwrap();
+    assert_eq!(stats[0].suballocation, Some(b.after));
+    assert_eq!(stats[0].memory.device_live_bytes, b.after.backing_bytes);
+    let purged = runtime.purge_vulkan_suballocation(device).unwrap();
+    assert_eq!(purged[0].native_session_id, stats[0].native_session_id);
+    assert_eq!(purged[0].removed.unwrap().removed_blocks, 2);
+    assert_eq!(
+        runtime.vulkan_context_stats(device).unwrap()[0]
+            .memory
+            .device_live_bytes,
+        0
+    );
+    let c = run();
+    assert_eq!(c.delta.unwrap().native_blocks_allocated, 2);
+    runtime.purge_vulkan_suballocation(device).unwrap();
+    assert_eq!(
+        runtime.vulkan_context_stats(device).unwrap()[0]
+            .memory
+            .device_live_bytes,
+        0
+    );
+    runtime.close_session(session).unwrap();
+}

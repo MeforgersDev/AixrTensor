@@ -516,3 +516,260 @@ fn c_slots_consumed_once_on_success_error_and_not_on_preflight_failure() {
     once(&c);
     assert_eq!(out.token, 123);
 }
+
+fn dtype(code: u8, bits: u8) -> DLDataType {
+    DLDataType {
+        code,
+        bits,
+        lanes: 1,
+    }
+}
+
+#[test]
+fn native_i64_signed_stride_exact_extrema_and_independent_copy() {
+    let values = [
+        i64::MIN,
+        9_007_199_254_740_993,
+        -9_007_199_254_740_993,
+        i64::MAX,
+    ];
+    let bytes = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let (p, calls) = versioned(
+        bytes,
+        vec![2, 2],
+        Some(vec![2, -1]),
+        dtype(K_DL_INT, 64),
+        8,
+        4,
+        FLAG_READ_ONLY,
+    );
+    let native = unsafe { import_versioned_native_copy(p, 32, ImportLimits::default()) }.unwrap();
+    once(&calls);
+    let NativeTensor::I64(ref t) = native else {
+        panic!("I64 imported as another dtype");
+    };
+    let expected = [values[1], values[0], values[3], values[2]];
+    assert_eq!(t.shape(), &[2, 2]);
+    assert_eq!(t.to_vec().unwrap(), expected);
+    let export = export_versioned_native_copy(&native, ImportLimits::default()).unwrap();
+    let p = export.as_ptr();
+    unsafe {
+        let d = &(*p).dl_tensor;
+        assert_eq!(d.dtype, dtype(K_DL_INT, 64));
+        assert_eq!((*p).flags, FLAG_IS_COPIED);
+        assert_eq!(d.data as usize % 256, 0);
+        assert_eq!(std::slice::from_raw_parts(d.strides, 2), &[2, 1]);
+        assert_eq!(
+            std::slice::from_raw_parts(d.data.cast::<i64>(), 4),
+            expected
+        );
+        d.data.cast::<i64>().write(17);
+    }
+    assert_eq!(t.to_vec().unwrap(), expected);
+    let round =
+        unsafe { import_versioned_native_copy(export.into_raw(), 32, ImportLimits::default()) }
+            .unwrap();
+    let NativeTensor::I64(round) = round else {
+        panic!("I64 roundtrip dtype");
+    };
+    assert_eq!(
+        round.to_vec().unwrap(),
+        [17, expected[1], expected[2], expected[3]]
+    );
+}
+
+#[test]
+fn native_i32_permuted_view_and_legacy_rank_zero() {
+    let base =
+        aixr_integer::I32Tensor::from_vec(vec![i32::MIN, 8, -2, i32::MAX, 9, 0], &[2, 3]).unwrap();
+    let view = base.permute(&[1, 0]).unwrap();
+    let native = NativeTensor::from(view);
+    let export = export_legacy_native_copy(&native, ImportLimits::default()).unwrap();
+    let p = export.as_ptr();
+    unsafe {
+        assert_eq!((*p).dl_tensor.dtype, dtype(K_DL_INT, 32));
+        assert_eq!(std::slice::from_raw_parts((*p).dl_tensor.shape, 2), &[3, 2]);
+        assert_eq!(
+            std::slice::from_raw_parts((*p).dl_tensor.strides, 2),
+            &[2, 1]
+        );
+    }
+    let NativeTensor::I32(round) =
+        (unsafe { import_legacy_native_copy(export.into_raw(), 24, ImportLimits::default()) })
+            .unwrap()
+    else {
+        panic!("I32 dtype");
+    };
+    assert_eq!(round.to_vec().unwrap(), [i32::MIN, i32::MAX, 8, 9, -2, 0]);
+    let scalar =
+        NativeTensor::from(aixr_integer::I32Tensor::from_vec(vec![i32::MIN], &[]).unwrap());
+    let p = export_legacy_native_copy(&scalar, ImportLimits::default())
+        .unwrap()
+        .into_raw();
+    assert!(unsafe { (*p).dl_tensor.shape.is_null() && (*p).dl_tensor.strides.is_null() });
+    let NativeTensor::I32(value) =
+        (unsafe { import_legacy_native_copy(p, 4, ImportLimits::default()) }).unwrap()
+    else {
+        panic!("I32 scalar dtype");
+    };
+    assert_eq!(value.shape(), &[]);
+    assert_eq!(value.to_vec().unwrap(), vec![i32::MIN]);
+}
+
+#[test]
+fn native_u8_broadcast_bool_canonical_and_invalid_byte_cleanup() {
+    let (p, calls) = legacy(
+        vec![123, 255, 0],
+        vec![2, 2],
+        Some(vec![0, 1]),
+        dtype(K_DL_UINT, 8),
+        1,
+    );
+    let NativeTensor::U8(t) =
+        (unsafe { import_legacy_native_copy(p, 3, ImportLimits::default()) }).unwrap()
+    else {
+        panic!("U8 dtype");
+    };
+    once(&calls);
+    assert_eq!(t.to_vec().unwrap(), vec![255, 0, 255, 0]);
+    let (p, calls) = versioned(
+        vec![9, 0, 1, 1, 0],
+        vec![2, 2],
+        Some(vec![2, -1]),
+        dtype(K_DL_BOOL, 8),
+        2,
+        4,
+        0,
+    );
+    let native = unsafe { import_versioned_native_copy(p, 5, ImportLimits::default()) }.unwrap();
+    once(&calls);
+    let NativeTensor::Bool(t) = &native else {
+        panic!("BOOL dtype");
+    };
+    assert_eq!(t.to_vec().unwrap(), vec![true, false, false, true]);
+    let copy = export_versioned_native_copy(&native, ImportLimits::default()).unwrap();
+    unsafe {
+        assert_eq!((*copy.as_ptr()).dl_tensor.dtype, dtype(K_DL_BOOL, 8));
+        assert_eq!(
+            std::slice::from_raw_parts((*copy.as_ptr()).dl_tensor.data.cast::<u8>(), 4),
+            &[1, 0, 0, 1]
+        );
+    }
+    for invalid in [2, 255] {
+        let (p, calls) = legacy(vec![0, invalid], vec![2], None, dtype(K_DL_BOOL, 8), 0);
+        assert_eq!(
+            unsafe { import_legacy_native_copy(p, 2, ImportLimits::default()) }
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidData
+        );
+        once(&calls);
+    }
+    let empty = NativeTensor::from(aixr_integer::BoolTensor::from_vec(vec![], &[2, 0]).unwrap());
+    let p = export_versioned_native_copy(&empty, ImportLimits::default())
+        .unwrap()
+        .into_raw();
+    assert!(unsafe { (*p).dl_tensor.data.is_null() });
+    let NativeTensor::Bool(round) =
+        (unsafe { import_versioned_native_copy(p, 0, ImportLimits::default()) }).unwrap()
+    else {
+        panic!("empty BOOL dtype");
+    };
+    assert_eq!(round.shape(), &[2, 0]);
+    assert!(round.to_vec().unwrap().is_empty());
+}
+
+#[test]
+fn typed_descriptor_rejections_and_legacy_float_api_contract() {
+    for bad in [
+        dtype(K_DL_INT, 16),
+        dtype(K_DL_UINT, 32),
+        dtype(K_DL_BOOL, 1),
+        DLDataType {
+            code: K_DL_INT,
+            bits: 32,
+            lanes: 2,
+        },
+    ] {
+        let (p, calls) = legacy(vec![0; 8], vec![1], None, bad, 0);
+        assert_eq!(
+            unsafe { import_legacy_native_copy(p, 8, ImportLimits::default()) }
+                .unwrap_err()
+                .kind,
+            ErrorKind::UnsupportedDType
+        );
+        once(&calls);
+    }
+    let (p, calls) = legacy(vec![0; 8], vec![1], None, dtype(K_DL_INT, 64), 0);
+    assert_eq!(
+        unsafe { import_legacy_copy(p, 8, ImportLimits::default()) }
+            .unwrap_err()
+            .kind,
+        ErrorKind::UnsupportedDType
+    );
+    once(&calls);
+    let (p, calls) = versioned(
+        vec![0; 8],
+        vec![2],
+        Some(vec![-1]),
+        dtype(K_DL_INT, 64),
+        0,
+        4,
+        0,
+    );
+    assert_eq!(
+        unsafe { import_versioned_native_copy(p, 8, ImportLimits::default()) }
+            .unwrap_err()
+            .kind,
+        ErrorKind::Bounds
+    );
+    once(&calls);
+    let (p, calls) = versioned(
+        vec![0; 8],
+        vec![1],
+        Some(vec![1]),
+        dtype(K_DL_BOOL, 8),
+        0,
+        4,
+        FLAG_SUBBYTE_PADDED,
+    );
+    assert_eq!(
+        unsafe { import_versioned_native_copy(p, 8, ImportLimits::default()) }
+            .unwrap_err()
+            .kind,
+        ErrorKind::UnsupportedFlags
+    );
+    once(&calls);
+    let (p, calls) = versioned(vec![0; 8], vec![1], None, dtype(K_DL_INT, 64), 0, 4, 0);
+    assert_eq!(
+        unsafe { import_versioned_native_copy(p, 8, ImportLimits::default()) }
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidStride
+    );
+    once(&calls);
+    let (p, calls) = legacy(
+        vec![0; 8],
+        vec![3],
+        Some(vec![i64::MAX]),
+        dtype(K_DL_INT, 64),
+        0,
+    );
+    let e = unsafe { import_legacy_native_copy(p, 8, ImportLimits::default()) }
+        .unwrap_err()
+        .kind;
+    assert!(matches!(e, ErrorKind::Bounds | ErrorKind::Overflow));
+    once(&calls);
+    let limits = ImportLimits {
+        max_logical_bytes: 7,
+        ..ImportLimits::default()
+    };
+    let (p, calls) = legacy(vec![0; 8], vec![1], None, dtype(K_DL_INT, 64), 0);
+    assert_eq!(
+        unsafe { import_legacy_native_copy(p, 8, limits) }
+            .unwrap_err()
+            .kind,
+        ErrorKind::Limit
+    );
+    once(&calls);
+}

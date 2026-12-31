@@ -28,8 +28,12 @@ impl Default for DevicePoolConfig {
     }
 }
 
-/// Counts actual allocation activity, not logical tensor sizes or estimated
-/// bytes. The same native allocation cannot appear in both idle and leased.
+/// Counts native buffer activity, not logical tensor sizes or estimated
+/// bytes. In the default whole-buffer mode, each buffer has its own native
+/// allocation. In opt-in shared-block mode, checked-out bytes/count and
+/// new_allocations describe buffer ranges; query SuballocationUsage and
+/// MemoryUsage for actual shared backing allocations and bytes. The same
+/// native buffer cannot appear in both idle and leased.
 /// The MemoryUsage ledger also includes pending native reservations and
 /// allocations still being freed outside the pool lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +145,35 @@ pub(crate) enum DeviceKind {
     Parameter,
 }
 impl DeviceKind {
-    fn allocate(self, ctx: Arc<Context>, bytes: u64) -> Result<Allocation> {
+    fn allocate(
+        self,
+        ctx: Arc<Context>,
+        bytes: u64,
+        allocator: Option<&Arc<crate::suballocation::Suballocator>>,
+    ) -> Result<Allocation> {
+        if let Some(allocator) = allocator {
+            let (usage, category) = match self {
+                Self::Tensor => (
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                    crate::ledger::Category::Tensor,
+                ),
+                Self::Parameter => (
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    crate::ledger::Category::Parameter,
+                ),
+            };
+            return Allocation::new_with_suballocator(
+                ctx,
+                bytes,
+                usage,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::empty(),
+                category,
+                Some(allocator),
+            );
+        }
         match self {
             Self::Tensor => Allocation::device_storage(ctx, bytes),
             Self::Parameter => Allocation::parameter_storage(ctx, bytes),
@@ -179,6 +211,7 @@ impl State {
 pub(crate) struct DevicePool {
     ctx: Arc<Context>,
     state: Mutex<State>,
+    suballocator: Option<Arc<crate::suballocation::Suballocator>>,
 }
 fn pressure_error(error: &Error) -> bool {
     matches!(
@@ -194,7 +227,28 @@ fn pressure_error(error: &Error) -> bool {
 }
 impl DevicePool {
     pub(crate) fn new(ctx: Arc<Context>, config: DevicePoolConfig) -> Arc<Self> {
+        Self::with_allocator(ctx, config, None)
+    }
+    pub(crate) fn new_suballocated(
+        ctx: Arc<Context>,
+        config: crate::SuballocationConfig,
+    ) -> Result<Arc<Self>> {
+        let allocator = crate::suballocation::Suballocator::new(ctx.clone(), config)?;
+        // Keep buffer ranges out of the existing whole-device cache (which
+        // would otherwise conflate idle buffer bounds with free block ranges).
+        Ok(Self::with_allocator(
+            ctx,
+            DevicePoolConfig::DISABLED,
+            Some(allocator),
+        ))
+    }
+    fn with_allocator(
+        ctx: Arc<Context>,
+        config: DevicePoolConfig,
+        suballocator: Option<Arc<crate::suballocation::Suballocator>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            suballocator,
             ctx,
             state: Mutex::new(State {
                 entries: Vec::new(),
@@ -203,6 +257,16 @@ impl DevicePool {
                 recycling_disabled: false,
             }),
         })
+    }
+    pub(crate) fn suballocation_usage(&self) -> Option<crate::SuballocationUsage> {
+        self.suballocator
+            .as_ref()
+            .map(|allocator| allocator.snapshot())
+    }
+    pub(crate) fn purge_suballocation(&self) -> Option<crate::SuballocationPurge> {
+        self.suballocator
+            .as_ref()
+            .map(|allocator| allocator.purge())
     }
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state
@@ -319,7 +383,7 @@ impl DevicePool {
             let mut s = self.lock();
             s.usage.allocation_attempts = s.usage.allocation_attempts.saturating_add(1);
         }
-        kind.allocate(self.ctx.clone(), bytes)
+        kind.allocate(self.ctx.clone(), bytes, self.suballocator.as_ref())
     }
     fn checkin(&self, entry: Entry, generation: u64) {
         let size = entry.allocation.allocation_bytes;
@@ -359,8 +423,9 @@ impl DevicePool {
 /// its entire logical range before publishing a handle, and empty sentinels
 /// are inaccessible through logical reads.
 ///
-/// This is whole-buffer reuse, not suballocation or asynchronous native
-/// scheduling. No raw VkBuffer handle is exposed publicly.
+/// Default mode reuses whole buffers; opt-in shared-block mode destroys the
+/// buffer and returns its range to the suballocator. Neither is asynchronous
+/// native scheduling. No raw VkBuffer handle is exposed publicly.
 pub(crate) struct DeviceLease {
     pool: Weak<DevicePool>,
     entry: Option<Entry>,

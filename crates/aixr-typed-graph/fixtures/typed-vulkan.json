@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "inputs": [
+    {"id":"a","shape":[2,1],"dtype":"i32","constant":{"dtype":"i32","values":[-16777217,16777217]}},
+    {"id":"b","shape":[1,3],"dtype":"i32","constant":{"dtype":"i32","values":[-2,0,2]}},
+    {"id":"zero","shape":[],"dtype":"i32","constant":{"dtype":"i32","values":[0]}},
+    {"id":"byte","shape":[2,1],"dtype":"u8","constant":{"dtype":"u8","values":[0,255]}},
+    {"id":"shift","shape":[1,3],"dtype":"u8","constant":{"dtype":"u8","values":[1,2,254]}}
+  ],
+  "nodes": [
+    {"id":"product","inputs":["sum","sum"],"op":{"kind":"integer_binary","op":"mul","overflow":"wrapping"}},
+    {"id":"sum","inputs":["a","b"],"op":{"kind":"integer_binary","op":"add","overflow":"checked"}},
+    {"id":"positive","inputs":["sum","zero"],"op":{"kind":"compare","op":"gt"}},
+    {"id":"negative","inputs":["positive"],"op":{"kind":"not"}},
+    {"id":"byte_result","inputs":["byte","shift"],"op":{"kind":"integer_binary","op":"add","overflow":"saturating"}},
+    {"id":"sum_rows","inputs":["sum"],"op":{"kind":"integer_reduce","op":"sum","axis":1,"overflow":"checked"}},
+    {"id":"all_negative","inputs":["negative"],"op":{"kind":"bool_reduce_axes","op":"all","axes":[1],"keepdim":true}}
+  ],
+  "outputs":["sum","product","negative","byte_result","sum_rows","all_negative"]
+}

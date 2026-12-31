@@ -2,10 +2,14 @@
 use crate::{
     abi::*,
     error::{err, ErrorKind as K, Result},
-    layout::{plan_descriptor, ImportLimits, StrideConvention},
-    pointers,
+    layout::{
+        plan_descriptor, plan_typed_descriptor, DLPackDType, ImportLimits, StrideConvention,
+        ViewPlan,
+    },
+    pointers, NativeTensor,
 };
 use aixr_core::{DType, Tensor};
+use aixr_integer::{BoolTensor, I32Tensor, I64Tensor, U8Tensor};
 use std::ptr;
 
 pub struct LegacyOwner {
@@ -39,6 +43,24 @@ impl LegacyOwner {
         let desc = unsafe { ptr::addr_of!((*self.ptr).dl_tensor).read() };
         unsafe {
             copy_borrowed(
+                &desc,
+                backing_bytes,
+                StrideConvention::AllowNullCompact,
+                limits,
+            )
+        }
+    }
+    /// Copy any supported scalar native CPU dtype while ownership is live.
+    /// # Safety
+    /// Same readable extent and lifetime obligations as copy_tensor.
+    pub unsafe fn copy_native_tensor(
+        &self,
+        backing_bytes: usize,
+        limits: ImportLimits,
+    ) -> Result<NativeTensor> {
+        let desc = unsafe { ptr::addr_of!((*self.ptr).dl_tensor).read() };
+        unsafe {
+            copy_native_borrowed(
                 &desc,
                 backing_bytes,
                 StrideConvention::AllowNullCompact,
@@ -81,6 +103,22 @@ impl VersionedOwner {
     /// Caller guarantees true available backing extent, initialized metadata and
     /// readable data for every addressed element while the owner holds it.
     pub unsafe fn copy_tensor(&self, backing_bytes: usize, limits: ImportLimits) -> Result<Tensor> {
+        let (desc, convention) = unsafe { self.checked_descriptor() }?;
+        unsafe { copy_borrowed(&desc, backing_bytes, convention, limits) }
+    }
+    /// Copy any supported scalar native CPU dtype after validating the
+    /// versioned stable prefix and flags.
+    /// # Safety
+    /// Same readable extent and lifetime obligations as copy_tensor.
+    pub unsafe fn copy_native_tensor(
+        &self,
+        backing_bytes: usize,
+        limits: ImportLimits,
+    ) -> Result<NativeTensor> {
+        let (desc, convention) = unsafe { self.checked_descriptor() }?;
+        unsafe { copy_native_borrowed(&desc, backing_bytes, convention, limits) }
+    }
+    unsafe fn checked_descriptor(&self) -> Result<(DLTensor, StrideConvention)> {
         let v = self.version;
         if v.major != DLPACK_MAJOR || v.minor > DLPACK_MINOR {
             return Err(err(K::UnsupportedVersion, "unsupported DLPack version"));
@@ -100,7 +138,7 @@ impl VersionedOwner {
         } else {
             StrideConvention::Explicit
         };
-        unsafe { copy_borrowed(&desc, backing_bytes, convention, limits) }
+        Ok((desc, convention))
     }
 }
 impl Drop for VersionedOwner {
@@ -125,41 +163,93 @@ pub unsafe fn copy_borrowed(
     let plan = unsafe { plan_descriptor(desc, backing_bytes, convention, limits) }?;
     match plan.dtype {
         DType::F32 => {
-            let mut data = Vec::<f32>::new();
-            data.try_reserve_exact(plan.elements)
-                .map_err(|_| err(K::Allocation, "F32 copy allocation failed"))?;
-            for i in 0..plan.elements {
-                let offset = plan.offset_of(i)?;
-                // SAFETY: independently checked signed-stride address lies within
-                // caller-guaranteed readable allocation. Unaligned reads supported.
-                data.push(unsafe {
-                    desc.data
-                        .cast::<u8>()
-                        .add(offset)
-                        .cast::<f32>()
-                        .read_unaligned()
-                });
-            }
+            let data = unsafe { copy_values::<f32, _>(desc, &plan) }?;
             Tensor::from_f32(data, &plan.shape).map_err(Into::into)
         }
         DType::F64 => {
-            let mut data = Vec::<f64>::new();
-            data.try_reserve_exact(plan.elements)
-                .map_err(|_| err(K::Allocation, "F64 copy allocation failed"))?;
-            for i in 0..plan.elements {
-                let offset = plan.offset_of(i)?;
-                data.push(unsafe {
-                    desc.data
-                        .cast::<u8>()
-                        .add(offset)
-                        .cast::<f64>()
-                        .read_unaligned()
-                });
-            }
+            let data = unsafe { copy_values::<f64, _>(desc, &plan) }?;
             Tensor::from_f64(data, &plan.shape).map_err(Into::into)
         }
     }
 }
+/// Read a descriptor only into scalar types with all bit patterns valid.
+/// Caller must ensure T corresponds exactly to the validated scalar dtype.
+unsafe fn copy_values<T: Copy, D: Copy + Into<DLPackDType>>(
+    desc: &DLTensor,
+    plan: &ViewPlan<D>,
+) -> Result<Vec<T>> {
+    if std::mem::size_of::<T>() != plan.dtype.into().size_bytes() {
+        return Err(err(K::Native, "internal scalar copy size mismatch"));
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(plan.elements)
+        .map_err(|_| err(K::Allocation, "native tensor copy allocation failed"))?;
+    for i in 0..plan.elements {
+        let offset = plan.offset_of(i)?;
+        // SAFETY: checked signed-stride address is inside producer-guaranteed extent.
+        data.push(unsafe {
+            desc.data
+                .cast::<u8>()
+                .add(offset)
+                .cast::<T>()
+                .read_unaligned()
+        });
+    }
+    Ok(data)
+}
+
+/// Copy a plain borrowed CPU descriptor into a native six-dtype tensor;
+/// this does not invoke a producer deleter. BOOL8 is read as bytes first,
+/// and noncanonical bytes are rejected without creating an invalid Rust bool.
+/// # Safety
+/// Same allocation extent, pointer validity and nonmutation obligations as copy_borrowed.
+pub unsafe fn copy_native_borrowed(
+    desc: &DLTensor,
+    backing_bytes: usize,
+    convention: StrideConvention,
+    limits: ImportLimits,
+) -> Result<NativeTensor> {
+    let plan = unsafe { plan_typed_descriptor(desc, backing_bytes, convention, limits) }?;
+    Ok(match plan.dtype {
+        DLPackDType::F32 => NativeTensor::Float(Tensor::from_f32(
+            unsafe { copy_values::<f32, _>(desc, &plan) }?,
+            &plan.shape,
+        )?),
+        DLPackDType::F64 => NativeTensor::Float(Tensor::from_f64(
+            unsafe { copy_values::<f64, _>(desc, &plan) }?,
+            &plan.shape,
+        )?),
+        DLPackDType::I32 => NativeTensor::I32(I32Tensor::from_vec(
+            unsafe { copy_values::<i32, _>(desc, &plan) }?,
+            &plan.shape,
+        )?),
+        DLPackDType::I64 => NativeTensor::I64(I64Tensor::from_vec(
+            unsafe { copy_values::<i64, _>(desc, &plan) }?,
+            &plan.shape,
+        )?),
+        DLPackDType::U8 => NativeTensor::U8(U8Tensor::from_vec(
+            unsafe { copy_values::<u8, _>(desc, &plan) }?,
+            &plan.shape,
+        )?),
+        DLPackDType::Bool => {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(plan.elements)
+                .map_err(|_| err(K::Allocation, "Boolean copy allocation failed"))?;
+            for i in 0..plan.elements {
+                let offset = plan.offset_of(i)?;
+                let byte = unsafe { desc.data.cast::<u8>().add(offset).read() };
+                values.push(match byte {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(err(K::InvalidData, "noncanonical BOOL8 byte")),
+                });
+            }
+            NativeTensor::Bool(BoolTensor::from_vec(values, &plan.shape)?)
+        }
+    })
+}
+
 /// Acquire and consume the legacy token, invoking its deleter exactly once
 /// after a successful copy or any later rejection.
 ///
@@ -184,4 +274,28 @@ pub unsafe fn import_versioned_copy(
 ) -> Result<Tensor> {
     let owner = unsafe { VersionedOwner::take(ptr) }?;
     unsafe { owner.copy_tensor(backing_bytes, limits) }
+}
+
+/// Consume a legacy CPU token and copy any supported native scalar dtype.
+/// # Safety
+/// Same ownership and readable extent obligations as import_legacy_copy.
+pub unsafe fn import_legacy_native_copy(
+    ptr: *mut DLManagedTensor,
+    backing_bytes: usize,
+    limits: ImportLimits,
+) -> Result<NativeTensor> {
+    let owner = unsafe { LegacyOwner::take(ptr) }?;
+    unsafe { owner.copy_native_tensor(backing_bytes, limits) }
+}
+
+/// Consume a versioned CPU token and copy any supported native scalar dtype.
+/// # Safety
+/// Same ownership and readable extent obligations as import_versioned_copy.
+pub unsafe fn import_versioned_native_copy(
+    ptr: *mut DLManagedTensorVersioned,
+    backing_bytes: usize,
+    limits: ImportLimits,
+) -> Result<NativeTensor> {
+    let owner = unsafe { VersionedOwner::take(ptr) }?;
+    unsafe { owner.copy_native_tensor(backing_bytes, limits) }
 }

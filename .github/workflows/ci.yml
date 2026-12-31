@@ -109,6 +109,17 @@ jobs:
         run: |
           cargo test --locked -p aixr-vulkan --test vulkan_device_pool -- --ignored --test-threads=1 --nocapture
           cargo test --locked -p aixr-vulkan --lib device_pool -- --ignored --test-threads=1 --nocapture
+      - name: Native Vulkan shared device block suballocation and lifetime
+        run: |
+          cargo test --locked -p aixr-vulkan --test vulkan_suballocation -- --ignored --test-threads=1 --nocapture
+          cargo test --locked -p aixr-vulkan --lib suballocation::tests::actual_native_binding_alignment_and_lease_pressure -- --ignored --test-threads=1 --nocapture
+      - name: Native typed integer and Boolean Vulkan words
+        run: cargo test --locked -p aixr-vulkan --test vulkan_typed_words --test vulkan_typed_suballocation --test vulkan_typed_reductions -- --ignored --test-threads=1 --nocapture
+      - name: Strict typed Vulkan graph native execution
+        env:
+          AIXR_VULKAN_TEST_DEVICE: "0"
+          AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
+        run: cargo test --locked -p aixr-typed-graph --features vulkan --test typed_vulkan --test typed_vulkan_reductions -- --ignored --test-threads=1 --nocapture
       - name: Native Vulkan elementwise and spatial graph lowering
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"

@@ -13,6 +13,7 @@ mod layout;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod packed_simd;
 mod packing;
+mod resident;
 mod scalar;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod simd;
@@ -25,3 +26,4 @@ pub use gemm::{
 pub use packing::{
     matmul_packed, matmul_packed_with_report, PackedOutcome, PackingConfig, PackingReport,
 };
+pub use resident::{ResidentRhs, ResidentTileStats};

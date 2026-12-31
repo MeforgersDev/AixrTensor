@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "typed_word_arithmetic.glsl"
+// One invocation owns a complete output lane. We deliberately do not
+// parallelize terms within a lane: checked and saturating accumulation must
+// observe each intermediate in row-major logical order.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X { uint words[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Unused { uint words[]; } unused_input;
+layout(set=0,binding=2,std430) writeonly buffer Z { uint words[]; } z;
+layout(set=0,binding=3,std430) buffer Status { uint flags; } status;
+layout(set=0,binding=4,std430) readonly buffer Params { uint words[]; } params;
+void main() {
+    uint lane=gl_GlobalInvocationID.x;
+    if(lane>=params.words[0]) return;
+    uint width=params.words[1],op=params.words[2],policy=params.words[3];
+    uint dtype=params.words[4],rank=params.words[5];
+    // Reverse-axis [dimension,input_stride,is_selected] triples. Nonselected
+    // dimensions encode the output lane, selected encode the terms. Iterating
+    // selected positions 0..width preserves lexicographic input coordinates.
+    uint base_offset=0u,position=lane;
+    for(uint k=0u;k<rank;k++) {
+        uint p=6u+3u*k;
+        if(params.words[p+2u]==0u) {
+            uint dim=params.words[p];
+            base_offset+=(position%dim)*params.words[p+1u];
+            position/=dim;
+        }
+    }
+    uint accumulator=0u;
+    switch(op) {
+        case 0u: accumulator=0u; break; // sum
+        case 1u: accumulator=1u; break; // product
+        case 2u: accumulator=dtype==0u?INT_MAX_BITS:255u; break;
+        case 3u: accumulator=dtype==0u?INT_MIN_BITS:0u; break;
+        case 4u: accumulator=1u; break; // all
+        case 5u: accumulator=0u; break; // any
+    }
+    uint failure=0u,math_op=op==0u?0u:op==1u?2u:op==2u?5u:6u;
+    for(uint term=0u;term<width;term++) {
+        uint offset=base_offset,selected=term;
+        for(uint k=0u;k<rank;k++) {
+            uint p=6u+3u*k;
+            if(params.words[p+2u]!=0u) {
+                uint dim=params.words[p];
+                offset+=(selected%dim)*params.words[p+1u];
+                selected/=dim;
+            }
+        }
+        uint value=x.words[offset];
+        if(op==4u) accumulator &= value;
+        else if(op==5u) accumulator |= value;
+        else if(dtype==0u) accumulator=signed_math(math_op,accumulator,value,policy,failure);
+        else accumulator=byte_math(math_op,accumulator,value,policy,failure);
+    }
+    z.words[lane]=accumulator;
+    if(failure!=0u) atomicOr(status.flags,failure);
+}

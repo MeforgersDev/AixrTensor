@@ -7,6 +7,7 @@ pub mod io;
 pub mod oracle;
 pub mod schema;
 pub mod staging;
+pub mod suballocation;
 pub mod validate;
 pub use error::{GraphError, Result};
 pub use execute::{execute, RunReport};

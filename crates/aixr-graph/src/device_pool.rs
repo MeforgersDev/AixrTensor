@@ -1,6 +1,8 @@
 //! Native whole-device allocation cache telemetry. The pool retains real
 //! budgeted GPU allocations, independent from the constant cache and host
-//! staging pool. Reuse is not a count of individual tensor operations.
+//! staging pool. In shared-block mode the complete-buffer cache is disabled:
+//! checked-out bytes/count describe bound buffer ranges, not physical backing.
+//! Use SuballocationSnapshot and SessionMemoryReport for shared backing.
 use serde::Serialize;
 
 pub type DevicePoolConfig = crate::staging::StagingPoolConfig;

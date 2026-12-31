@@ -1,6 +1,6 @@
 # Reproducible native Vulkan kernels
 
-The eighteen SPIR-V modules in spv/ are generated directly from the GLSL
+The twenty SPIR-V modules in spv/ are generated directly from the GLSL
 compute sources in this directory. The runtime embeds these modules; Cargo
 does not require Python, GLSL tooling, an external tensor engine, or a driver
 just to compile the crate.
@@ -157,3 +157,32 @@ kernel uses five SSBOs and eight parameters
 1 and 2. It computes the affine transform within the same native
 dispatch using explicit exceptional-value product/add rules, no
 intermediate readback. See AFFINE_NORMALIZATION.md.
+
+## Integer and Bool words (Wave 15)
+
+`typed_words.comp` is a pure 32-bit integer shader. Its five storage
+bindings are X/Y/Z u32 words, atomic u32 status and u32 parameter metadata.
+Header [count, op, overflow_policy, logical_dtype, rank] is followed by
+reverse-axis [dimension, x_stride, y_stride] triples. Zero strides
+broadcast singletons. Signed multiplication uses signed extended integer
+multiply; the high word detects overflow without shaderInt64. Signed
+division guards zero and INT_MIN/-1; signed truncating remainder is
+computed by modular unsigned arithmetic around signed division, avoiding
+negative-operand GLSL remainder ambiguity. Status is initialized by native
+fill before dispatch, aggregated by atomic OR, and only read when an
+arithmetic operation can fail. Vulkan1.1 validation confirms no optional
+Int64 or floating instructions in this shader.
+
+### Ordered typed reductions
+
+`typed_reduce.comp` shares `typed_word_arithmetic.glsl` with the
+elementwise typed kernel. Same five storage bindings; binding 1 aliases
+the input as an unused valid descriptor. Header [output_count,lane_width,
+operation,overflow_policy,dtype,rank] precedes reverse-axis triples
+[dimension,input_stride,selected]. Each invocation owns one output lane,
+iterates selected terms in row-major logical order, and applies the
+overflow policy after every term. There is no subgroup/tree reduction
+for checked/saturating semantics. Empty-lane identities require no input
+reads. The checked host preflight enforces explicit maximum lane width
+and total scalar visits; the shared status word detects any checked
+intermediate overflow before exposing the result.

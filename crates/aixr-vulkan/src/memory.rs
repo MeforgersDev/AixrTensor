@@ -10,9 +10,13 @@ pub(crate) struct Allocation {
     pub(crate) bytes: vk::DeviceSize,
     pub(crate) allocation_bytes: vk::DeviceSize,
     flags: vk::MemoryPropertyFlags,
-    reservation: crate::ledger::Reservation,
+    backing: Backing,
 }
 
+enum Backing {
+    Dedicated(crate::ledger::Reservation),
+    Shared(crate::suballocation::RangeLease),
+}
 impl Allocation {
     pub(crate) fn new(
         ctx: Arc<Context>,
@@ -21,6 +25,18 @@ impl Allocation {
         required: vk::MemoryPropertyFlags,
         preferred: vk::MemoryPropertyFlags,
         category: crate::ledger::Category,
+    ) -> Result<Self> {
+        Self::new_with_suballocator(ctx, bytes, usage, required, preferred, category, None)
+    }
+
+    pub(crate) fn new_with_suballocator(
+        ctx: Arc<Context>,
+        bytes: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+        category: crate::ledger::Category,
+        allocator: Option<&Arc<crate::suballocation::Suballocator>>,
     ) -> Result<Self> {
         ctx.check_health()?;
         if bytes == 0 {
@@ -32,27 +48,74 @@ impl Allocation {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { ctx.device.create_buffer(&create_info, None) }
             .map_err(|e| Error::vk("vkCreateBuffer", e))?;
-        let requirements = unsafe { ctx.device.get_buffer_memory_requirements(buffer) };
-        let mem_type = choose_memory_type(
-            &ctx.memory,
-            requirements.memory_type_bits,
-            required,
-            preferred,
-        );
-        let (memory_type_index, flags) = match mem_type {
-            Some(value) => value,
-            None => {
-                if ctx.may_destroy() {
-                    unsafe { ctx.device.destroy_buffer(buffer, None) }
+        // Vulkan 1.1 is mandatory for Context. Query dedicated requirements
+        // before any memory choice; such a buffer must not share backing.
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut requirements2 = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        unsafe {
+            ctx.device.get_buffer_memory_requirements2(
+                &vk::BufferMemoryRequirementsInfo2::default().buffer(buffer),
+                &mut requirements2,
+            );
+        }
+        let requirements = requirements2.memory_requirements;
+        let requires_dedicated = dedicated.requires_dedicated_allocation != 0;
+        let prefers_dedicated = dedicated.prefers_dedicated_allocation != 0;
+        let create_backing = (|| {
+            let (memory_type_index, flags) = choose_memory_type(
+                &ctx.memory,
+                requirements.memory_type_bits,
+                required,
+                preferred,
+            )
+            .ok_or(Error::NoMemoryType {
+                required,
+                type_bits: requirements.memory_type_bits,
+            })?;
+            if let Some(allocator) = allocator {
+                if let Some(lease) = allocator.acquire(
+                    requirements,
+                    memory_type_index,
+                    category,
+                    requires_dedicated,
+                    prefers_dedicated,
+                )? {
+                    let memory = lease.memory();
+                    let offset = lease.offset();
+                    return Ok((memory, offset, flags, Backing::Shared(lease)));
                 }
-                return Err(Error::NoMemoryType {
-                    required,
-                    type_bits: requirements.memory_type_bits,
-                });
             }
-        };
-        let mut reservation = match ctx.ledger.reserve(category, requirements.size) {
-            Ok(value) => value,
+            let allocate_dedicated = || {
+                let reservation = ctx.ledger.reserve(category, requirements.size)?;
+                let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+                let mut allocate_info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type_index);
+                if requires_dedicated || prefers_dedicated {
+                    allocate_info = allocate_info.push_next(&mut dedicated_info);
+                }
+                let memory = unsafe { ctx.device.allocate_memory(&allocate_info, None) }
+                    .map_err(|e| Error::vk("vkAllocateMemory", e))?;
+                Ok((memory, reservation))
+            };
+            let mut result = allocate_dedicated();
+            // Oversized/driver-dedicated requests may reclaim idle shared
+            // backing on a native admission failure; live/staging memory
+            // never evicted, exactly one retry with the same budget.
+            if result
+                .as_ref()
+                .is_err_and(crate::suballocation::pressure_error)
+                && allocator.is_some_and(|pool| pool.evict_idle_for_pressure())
+            {
+                result = allocate_dedicated();
+            }
+            let (memory, reservation) = result?;
+            // Commit after successful native bind, matching the original
+            // direct-allocation accounting contract.
+            Ok((memory, 0, flags, Backing::Dedicated(reservation)))
+        })();
+        let (memory, offset, flags, mut backing) = match create_backing {
+            Ok(result) => result,
             Err(err) => {
                 if ctx.may_destroy() {
                     unsafe { ctx.device.destroy_buffer(buffer, None) };
@@ -60,30 +123,31 @@ impl Allocation {
                 return Err(err);
             }
         };
-        let allocate_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(memory_type_index);
-        let memory = match unsafe { ctx.device.allocate_memory(&allocate_info, None) } {
-            Ok(memory) => memory,
-            Err(e) => {
-                if ctx.may_destroy() {
-                    unsafe { ctx.device.destroy_buffer(buffer, None) }
-                }
-                return Err(Error::vk("vkAllocateMemory", e));
-            }
+        let bind = match &backing {
+            Backing::Dedicated(_) => unsafe {
+                ctx.device.bind_buffer_memory(buffer, memory, offset)
+            },
+            Backing::Shared(lease) => lease.bind(buffer),
         };
-        if let Err(e) = unsafe { ctx.device.bind_buffer_memory(buffer, memory, 0) } {
+        if let Err(e) = bind {
             if ctx.may_destroy() {
-                unsafe {
-                    ctx.device.destroy_buffer(buffer, None);
-                    ctx.device.free_memory(memory, None);
+                match &backing {
+                    Backing::Dedicated(_) => unsafe {
+                        ctx.device.destroy_buffer(buffer, None);
+                        ctx.device.free_memory(memory, None);
+                    },
+                    Backing::Shared(lease) => lease.destroy_buffer(buffer),
                 }
-            } else {
+            } else if let Backing::Dedicated(reservation) = &mut backing {
                 reservation.retain();
             }
+            // Shared range's sole lease returns it only after destroying the
+            // unbound buffer, or retires the block when completion is unknown.
             return Err(Error::vk("vkBindBufferMemory", e));
         }
-        reservation.commit();
+        if let Backing::Dedicated(reservation) = &mut backing {
+            reservation.commit();
+        }
         Ok(Self {
             ctx,
             buffer,
@@ -91,8 +155,16 @@ impl Allocation {
             bytes,
             allocation_bytes: requirements.size,
             flags,
-            reservation,
+            backing,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_binding(&self) -> (vk::DeviceMemory, vk::DeviceSize) {
+        match &self.backing {
+            Backing::Dedicated(_) => (self.memory, 0),
+            Backing::Shared(lease) => (self.memory, lease.offset()),
+        }
     }
 
     pub(crate) fn device_storage(ctx: Arc<Context>, bytes: u64) -> Result<Self> {
@@ -184,6 +256,13 @@ impl Allocation {
         Ok(())
     }
     pub(crate) fn read_f32(&mut self, count: usize) -> Result<Vec<f32>> {
+        self.read_words(count)
+    }
+    /// Native integer readback, not reinterpretation through floating values.
+    pub(crate) fn read_u32(&mut self, count: usize) -> Result<Vec<u32>> {
+        self.read_words(count)
+    }
+    fn read_words<T: ReadbackWord>(&mut self, count: usize) -> Result<Vec<T>> {
         self.ctx.check_health()?;
         let byte_count = count.checked_mul(4).ok_or(Error::Overflow)?;
         if u64::try_from(byte_count).map_err(|_| Error::Overflow)? > self.bytes {
@@ -195,7 +274,7 @@ impl Allocation {
         result
             .try_reserve_exact(count)
             .map_err(|e| Error::Internal(format!("host output allocation: {e}")))?;
-        result.resize(count, 0.0f32);
+        result.resize(count, T::default());
         if byte_count == 0 {
             return Ok(result);
         }
@@ -232,12 +311,23 @@ impl Allocation {
         Ok(result)
     }
 }
+// Private implementations only: exactly four bytes, initialized storage, and
+// all possible bit patterns valid for the raw device-memory copy.
+trait ReadbackWord: Copy + Default {}
+impl ReadbackWord for f32 {}
+impl ReadbackWord for u32 {}
+
 struct Mapping<'a> {
     allocation: &'a Allocation,
     ptr: *mut std::ffi::c_void,
 }
 impl<'a> Mapping<'a> {
     fn new(allocation: &'a mut Allocation) -> Result<Self> {
+        if !matches!(allocation.backing, Backing::Dedicated(_)) {
+            return Err(Error::Internal(
+                "shared device-local allocations cannot be mapped".into(),
+            ));
+        }
         let ptr = unsafe {
             allocation.ctx.device.map_memory(
                 allocation.memory,
@@ -269,13 +359,18 @@ impl Drop for Mapping<'_> {
 impl Drop for Allocation {
     fn drop(&mut self) {
         if self.ctx.may_destroy() {
-            unsafe {
-                self.ctx.device.destroy_buffer(self.buffer, None);
-                self.ctx.device.free_memory(self.memory, None);
+            match &self.backing {
+                Backing::Dedicated(_) => unsafe {
+                    self.ctx.device.destroy_buffer(self.buffer, None);
+                    self.ctx.device.free_memory(self.memory, None);
+                },
+                Backing::Shared(lease) => lease.destroy_buffer(self.buffer),
             }
-        } else {
-            self.reservation.retain();
+        } else if let Backing::Dedicated(reservation) = &mut self.backing {
+            reservation.retain();
         }
+        // Backing::Shared drops the unique range lease after VkBuffer
+        // destruction. The block remains alive while any other lease does.
     }
 }
 fn choose_memory_type(
@@ -310,7 +405,8 @@ impl GpuBuffer {
     pub fn logical_bytes(&self) -> u64 {
         (self.elements as u64) * 4
     }
-    /// Device allocation size from Vulkan, including driver alignment padding.
+    /// Vulkan memory requirement size including driver padding. For shared
+    /// suballocation this is the range size, not the backing block size.
     pub fn allocation_bytes(&self) -> u64 {
         self.allocation.allocation_bytes
     }

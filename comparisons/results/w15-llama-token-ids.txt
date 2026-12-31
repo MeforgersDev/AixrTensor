@@ -1,0 +1,11 @@
+W15 actual pinned llama.cpp CPU 7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1, single thread, F32 activation/KV, FlashAttention disabled. Two original same-file standard-GQA GGUF fixtures; token IDs only.
+Untied fixture SHA256 5d0966382e90037855e1f99aa090370a9e51144a45925a5916816a9a9099553e (6656 B)
+Tied fixture SHA256 782b2470cd62de1aa32f313e4d585f48d990407e79eee611e87e24e85aca774f (6304 B)
+llama.cpp full vs llama.cpp incremental: 54 values, max_abs=1.192092895508e-7
+Aixr dense full vs actual llama.cpp full: 54 values, max_abs=1.192092895508e-7
+Aixr compact incremental vs actual llama.cpp incremental: 54 values, max_abs=8.940696716309e-8
+Aixr dense full vs Aixr compact incremental: 54 values, max_abs=0.000000000000e0
+llama.cpp full vs llama.cpp incremental: 54 values, max_abs=1.192092895508e-7
+Aixr dense full vs actual llama.cpp full: 54 values, max_abs=1.192092895508e-7
+Aixr compact incremental vs actual llama.cpp incremental: 54 values, max_abs=5.960464477539e-8
+Aixr dense full vs Aixr compact incremental: 54 values, max_abs=0.000000000000e0

@@ -71,6 +71,9 @@ pub(crate) trait GraphBackend: Send + Sync {
     fn purge_vulkan_device_pool(&self) -> Result<Vec<crate::ContextDevicePoolPurge>> {
         Err(Error::UnsupportedDevice("not a Vulkan device".into()))
     }
+    fn purge_vulkan_suballocation(&self) -> Result<Vec<crate::ContextSuballocationPurge>> {
+        Err(Error::UnsupportedDevice("not a Vulkan device".into()))
+    }
 }
 pub(crate) struct NativeCpu;
 impl GraphBackend for NativeCpu {
@@ -233,6 +236,13 @@ fn cache(s: aixr_graph::vulkan::CacheReport) -> crate::VulkanCacheTrace {
 impl NativeVulkan {
     pub fn open(config: &VulkanDeviceConfig, adapter: VulkanAdapterInfo) -> Result<Self> {
         use aixr_graph::vulkan::{SessionSelector, VulkanGraphSession};
+        if config.suballocation_per_context.is_some()
+            && config.device_pool_per_context != crate::DevicePoolConfig::DISABLED
+        {
+            return Err(Error::UnsupportedDevice(
+                "shared suballocation and whole-buffer cache are mutually exclusive".into(),
+            ));
+        }
         let uuid = uuid_bytes(&adapter.uuid)?;
         let mut contexts = Vec::with_capacity(config.max_contexts);
         for _ in 0..config.max_contexts {
@@ -245,18 +255,31 @@ impl NativeVulkan {
                     max_allocations: b.max_allocations,
                 },
             );
-            let context = VulkanGraphSession::open_with_allocation_pools(
-                SessionSelector::ExpectedUuid {
-                    index: adapter.adapter_index,
-                    uuid,
-                },
-                config.allow_software,
-                config.constant_cache_bytes_per_context,
-                config.constant_cache_entries_per_context,
-                budget,
-                config.staging_pool_per_context,
-                config.device_pool_per_context,
-            )
+            let selector = SessionSelector::ExpectedUuid {
+                index: adapter.adapter_index,
+                uuid,
+            };
+            let context = if let Some(shared) = config.suballocation_per_context {
+                VulkanGraphSession::open_with_suballocation(
+                    selector,
+                    config.allow_software,
+                    config.constant_cache_bytes_per_context,
+                    config.constant_cache_entries_per_context,
+                    budget,
+                    config.staging_pool_per_context,
+                    shared,
+                )
+            } else {
+                VulkanGraphSession::open_with_allocation_pools(
+                    selector,
+                    config.allow_software,
+                    config.constant_cache_bytes_per_context,
+                    config.constant_cache_entries_per_context,
+                    budget,
+                    config.staging_pool_per_context,
+                    config.device_pool_per_context,
+                )
+            }
             .map_err(graph_error)?;
             let observed = context.statistics().map_err(graph_error)?.adapter;
             Self::verify_identity(&adapter, &observed)?;
@@ -369,6 +392,7 @@ impl GraphBackend for NativeVulkan {
             cache: cache(job.cache),
             staging: job.staging,
             device_pool: job.device_pool,
+            suballocation: job.suballocation,
             adapter: self.adapter.clone(),
             dispatches: d.dispatches,
             tensor_upload_bytes: d.tensor_upload_bytes,
@@ -450,6 +474,21 @@ impl GraphBackend for NativeVulkan {
             })
             .collect()
     }
+    fn purge_vulkan_suballocation(&self) -> Result<Vec<crate::ContextSuballocationPurge>> {
+        self.contexts
+            .iter()
+            .enumerate()
+            .map(|(context_index, context)| {
+                let s = context.statistics().map_err(graph_error)?;
+                Self::verify_identity(&self.adapter, &s.adapter)?;
+                Ok(crate::ContextSuballocationPurge {
+                    context_index,
+                    native_session_id: s.native_session_id,
+                    removed: context.purge_suballocation().map_err(graph_error)?,
+                })
+            })
+            .collect()
+    }
     fn vulkan_statistics(&self) -> Result<Vec<VulkanContextStats>> {
         self.contexts
             .iter()
@@ -482,6 +521,7 @@ impl GraphBackend for NativeVulkan {
                     cache: cache(s.cache),
                     staging: s.staging,
                     device_pool: s.device_pool,
+                    suballocation: s.suballocation,
                 })
             })
             .collect()

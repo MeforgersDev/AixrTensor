@@ -7,6 +7,7 @@ use super::{
 use aixr_cpu_executor::{
     CancellationToken, CpuPool, ExecutorError, PoolConfig as WorkerConfig, Tile,
 };
+use aixr_cpu_opt::{KernelPolicy, ResidentRhs, ResolvedKernel};
 use aixr_graph::schema::{FloatType, Graph, Limits, Operation, Scalar, TensorData, TensorSet};
 use aixr_memory::{Buffer, BufferPool, PoolConfig, Request};
 use serde::Serialize;
@@ -26,6 +27,13 @@ pub struct ParallelConfig {
     pub scratch_budget: usize,
     pub tile_elements: usize,
     pub workers: WorkerConfig,
+}
+/// Opt-in immutable rank-two RHS panel cache. Its actual retained capacity
+/// is bounded independently of the existing host arena and tile scratch.
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedPackedConfig {
+    pub max_cache_bytes: usize,
+    pub kernel: KernelPolicy,
 }
 #[derive(Debug, Serialize)]
 pub struct WorkerEvidence {
@@ -51,6 +59,14 @@ pub struct ParallelEvidence {
     pub input_scalar_capacity_bytes: usize,
     pub output_scalar_capacity_bytes: usize,
     pub workers: WorkerEvidence,
+    pub resident_rhs_count: usize,
+    /// Actual nonempty packed Vec allocations retained by this context.
+    pub resident_rhs_allocations: usize,
+    pub resident_rhs_capacity_bytes: usize,
+    pub resident_rhs_cache_allocations_this_run: usize,
+    pub packed_simd_groups: usize,
+    pub packed_multirow_blocks: usize,
+    pub packed_scalar_elements: usize,
 }
 #[derive(Debug, Serialize)]
 pub struct ParallelNodeTrace {
@@ -61,6 +77,10 @@ pub struct ParallelNodeTrace {
     pub alias: bool,
     pub tiles_executed: usize,
     pub elapsed_ns: u128,
+    pub route: &'static str,
+    pub packed_simd_groups: usize,
+    pub packed_multirow_blocks: usize,
+    pub packed_scalar_elements: usize,
 }
 #[derive(Debug, Serialize)]
 pub struct ParallelReport {
@@ -87,16 +107,37 @@ pub struct PreparedExecution {
     worker_pool: CpuPool,
     indexed: Vec<Option<Arc<super::indexed::Indexed>>>,
     scratch_bound: usize,
+    packed: Vec<Option<PackedUse>>,
+    packed_count: usize,
+    packed_allocations: usize,
+    packed_bytes: usize,
     successful_runs: usize,
 }
 impl PreparedExecution {
     pub fn new(g: &Graph, l: &Limits, config: ParallelConfig) -> Result<Self> {
-        Self::prepare(g, l, config, true)
+        Self::prepare(g, l, config, true, None)
     }
     pub fn new_distinct(g: &Graph, l: &Limits, config: ParallelConfig) -> Result<Self> {
-        Self::prepare(g, l, config, false)
+        Self::prepare(g, l, config, false, None)
     }
-    fn prepare(g: &Graph, l: &Limits, config: ParallelConfig, reuse: bool) -> Result<Self> {
+    /// Enable actual retained rank-two RHS for compatible inline matmul
+    /// weights, including vector and batch-invariant RHS. Other nodes use the ordinary arena route, and each
+    /// route is reported. Failure to fit an eligible weight is an error.
+    pub fn new_packed(
+        g: &Graph,
+        l: &Limits,
+        config: ParallelConfig,
+        packing: PreparedPackedConfig,
+    ) -> Result<Self> {
+        Self::prepare(g, l, config, true, Some(packing))
+    }
+    fn prepare(
+        g: &Graph,
+        l: &Limits,
+        config: ParallelConfig,
+        reuse: bool,
+        packing: Option<PreparedPackedConfig>,
+    ) -> Result<Self> {
         if config.tile_elements == 0 {
             return Err(bad("tile_elements must be positive"));
         }
@@ -123,6 +164,8 @@ impl PreparedExecution {
         if scratch_bound > config.scratch_budget {
             return Err(bad("tile scratch preflight exceeds budget"));
         }
+        let (packed, packed_count, packed_allocations, packed_bytes) =
+            prepare_packed(g, &p, packing)?;
         let arena_pool = BufferPool::new(PoolConfig::bounded(config.arena_budget)).map_err(ext)?;
         let mut buffers = Vec::new();
         buffers.try_reserve_exact(p.slots.len()).map_err(ext)?;
@@ -151,6 +194,10 @@ impl PreparedExecution {
             worker_pool,
             indexed,
             scratch_bound,
+            packed,
+            packed_count,
+            packed_allocations,
+            packed_bytes,
             successful_runs: 0,
         })
     }
@@ -207,6 +254,9 @@ impl PreparedExecution {
                 }
             }
             let before_tiles = actual.tiles.load(Ordering::Relaxed);
+            let before_simd = actual.packed_simd.load(Ordering::Relaxed);
+            let before_multirow = actual.packed_multirow.load(Ordering::Relaxed);
+            let before_scalar = actual.packed_scalar.load(Ordering::Relaxed);
             if !alias(n.op) {
                 let a = &self.plan.values[&n.inputs[0]];
                 let b = n.inputs.get(1).map(|id| &self.plan.values[id]);
@@ -216,6 +266,7 @@ impl PreparedExecution {
                 let op = NodeWork {
                     operation: n.op,
                     indexed: self.indexed[idx].clone(),
+                    packed: self.packed[idx].clone(),
                     a: self.buffers[a.slot].clone(),
                     a_meta: a.meta.clone(),
                     b: b.map(|b| (self.buffers[b.slot].clone(), b.meta.clone())),
@@ -251,6 +302,17 @@ impl PreparedExecution {
                 alias: alias(n.op),
                 tiles_executed: actual.tiles.load(Ordering::Relaxed) - before_tiles,
                 elapsed_ns: start.elapsed().as_nanos(),
+                route: match self.packed[idx].as_ref().map(|p| p.rhs.kernel()) {
+                    Some(ResolvedKernel::Avx2) => "resident_rhs_avx2",
+                    Some(ResolvedKernel::Scalar) => "resident_rhs_scalar",
+                    _ if alias(n.op) => "view_alias",
+                    _ => "arena_scalar",
+                },
+                packed_simd_groups: actual.packed_simd.load(Ordering::Relaxed) - before_simd,
+                packed_multirow_blocks: actual.packed_multirow.load(Ordering::Relaxed)
+                    - before_multirow,
+                packed_scalar_elements: actual.packed_scalar.load(Ordering::Relaxed)
+                    - before_scalar,
             });
         }
         let mut outputs = TensorSet::new();
@@ -313,6 +375,13 @@ impl PreparedExecution {
                 scratch_preflight_bound_bytes: self.scratch_bound,
                 input_scalar_capacity_bytes: input_scalar_bytes,
                 output_scalar_capacity_bytes: output_scalar_bytes,
+                resident_rhs_count: self.packed_count,
+                resident_rhs_allocations: self.packed_allocations,
+                resident_rhs_capacity_bytes: self.packed_bytes,
+                resident_rhs_cache_allocations_this_run: 0,
+                packed_simd_groups: actual.packed_simd.load(Ordering::Relaxed),
+                packed_multirow_blocks: actual.packed_multirow.load(Ordering::Relaxed),
+                packed_scalar_elements: actual.packed_scalar.load(Ordering::Relaxed),
                 workers: WorkerEvidence {
                     configured_workers: self.config.workers.workers,
                     queue_capacity: self.config.workers.queue_capacity,
@@ -329,8 +398,91 @@ impl PreparedExecution {
         })
     }
 }
+#[derive(Clone)]
+struct PackedUse {
+    rhs: Arc<ResidentRhs>,
+    rows: usize,
+}
+type PackedPreparation = (Vec<Option<PackedUse>>, usize, usize, usize);
+fn prepare_packed(
+    g: &Graph,
+    plan: &Plan,
+    cfg: Option<PreparedPackedConfig>,
+) -> Result<PackedPreparation> {
+    let mut nodes = vec![None; g.nodes.len()];
+    let Some(cfg) = cfg else {
+        return Ok((nodes, 0, 0, 0));
+    };
+    let mut cache: BTreeMap<&str, Arc<ResidentRhs>> = BTreeMap::new();
+    let mut bytes = 0;
+    // Input definitions are immutable in this cloned graph and external
+    // replacement of inline data is rejected by resolve_inputs.
+    for (index, node) in g.nodes.iter().enumerate() {
+        if node.op != Operation::Matmul {
+            continue;
+        }
+        let a = &plan.values[&node.inputs[0]].meta;
+        let b = &plan.values[&node.inputs[1]].meta;
+        if a.shape.is_empty() || b.shape.len() != 2 {
+            continue;
+        }
+        let id = node.inputs[1].as_str();
+        let Some(input) = g.inputs.iter().find(|i| i.id == id) else {
+            continue;
+        };
+        let Some(data) = input.data.as_ref() else {
+            continue;
+        };
+        let packed = if let Some(packed) = cache.get(id) {
+            packed.clone()
+        } else {
+            let remaining = cfg
+                .max_cache_bytes
+                .checked_sub(bytes)
+                .ok_or_else(|| bad("resident RHS budget"))?;
+            let packed = ResidentRhs::new(
+                b.dtype.core(),
+                b.shape[0],
+                b.shape[1],
+                data.iter().map(|s| s.value()),
+                remaining,
+                cfg.kernel,
+            )
+            .map_err(ext)?;
+            bytes = add(bytes, packed.capacity_bytes())?;
+            let packed = Arc::new(packed);
+            cache.insert(id, packed.clone());
+            packed
+        };
+        // A rank-two RHS shared across all leading batch rows permits
+        // folding the contiguous LHS into one row matrix, without
+        // broadcast expansion. A vector contributes exactly one row.
+        let rows = a.shape[..a.shape.len() - 1]
+            .iter()
+            .try_fold(1, |rows, &dim| mul(rows, dim))?;
+        if mul(rows, b.shape[0])? != a.elements
+            || mul(rows, b.shape[1])? != plan.values[&node.id].meta.elements
+        {
+            return Err(bad("resident RHS folded row extent"));
+        }
+        nodes[index] = Some(PackedUse { rhs: packed, rows });
+    }
+    if cache.is_empty() {
+        return Err(bad(
+            "packed execution requires an inline rank-two RHS matmul",
+        ));
+    }
+    let allocations = cache
+        .values()
+        .filter(|rhs| rhs.capacity_bytes() != 0)
+        .count();
+    Ok((nodes, cache.len(), allocations, bytes))
+}
 #[derive(Default)]
 struct ActualWork {
+    packed_simd: AtomicUsize,
+    packed_multirow: AtomicUsize,
+    packed_scalar: AtomicUsize,
     tiles: AtomicUsize,
     threads: Mutex<HashSet<ThreadId>>,
 }
@@ -390,6 +542,7 @@ use aixr_graph::validate::ValueInfo;
 struct NodeWork {
     operation: Operation,
     indexed: Option<Arc<super::indexed::Indexed>>,
+    packed: Option<PackedUse>,
     a: SlotBuffer,
     a_meta: ValueInfo,
     b: Option<(SlotBuffer, ValueInfo)>,
@@ -403,7 +556,30 @@ impl NodeWork {
         let dt = self.out_meta.dtype;
         let size = mul(tile.end - tile.start, dt.byte_size())?;
         let mut scratch = self.scratch.allocate(size)?;
-        {
+        if let Some(packed) = &self.packed {
+            let a = self.a.read().map_err(ext)?;
+            scratch.bytes.resize(size, 0);
+            let stats = packed
+                .rhs
+                .multiply_tile(
+                    packed.rows,
+                    a.read(0, mul(self.a_meta.elements, dt.byte_size())?)
+                        .map_err(ext)?,
+                    tile.range(),
+                    &mut scratch.bytes,
+                    || cancel.is_cancelled(),
+                )
+                .map_err(ext)?;
+            self.actual
+                .packed_simd
+                .fetch_add(stats.simd_groups, Ordering::Relaxed);
+            self.actual
+                .packed_multirow
+                .fetch_add(stats.multirow_blocks, Ordering::Relaxed);
+            self.actual
+                .packed_scalar
+                .fetch_add(stats.scalar_elements, Ordering::Relaxed);
+        } else {
             let a = self.a.read().map_err(ext)?;
             let b = self
                 .b

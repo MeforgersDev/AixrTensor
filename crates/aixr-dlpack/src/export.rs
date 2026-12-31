@@ -3,6 +3,7 @@ use crate::{
     abi::*,
     error::{err, ErrorKind as K, Result},
     layout::{compact_strides, ImportLimits},
+    NativeTensor,
 };
 use aixr_core::{DType, Tensor};
 use std::{
@@ -21,7 +22,7 @@ struct Manager {
     strides: Vec<i64>,
 }
 impl Manager {
-    fn new(t: &Tensor, limits: ImportLimits) -> Result<(Box<Self>, DLDataType)> {
+    fn new(t: &NativeTensor, limits: ImportLimits) -> Result<(Box<Self>, DLDataType)> {
         if t.rank() > limits.max_rank {
             return Err(err(K::InvalidRank, "export rank exceeds limit"));
         }
@@ -56,36 +57,31 @@ impl Manager {
             shape,
             strides,
         });
-        match t.dtype() {
-            DType::F32 => {
-                let v = t.to_vec_f32()?;
-                for (i, x) in v.iter().enumerate() {
-                    manager.put(
-                        i.checked_mul(4)
-                            .ok_or_else(|| err(K::Overflow, "export index overflow"))?,
-                        &x.to_ne_bytes(),
-                    )?;
+        macro_rules! write_values {
+            ($values:expr) => {{
+                for (i, value) in ($values).into_iter().enumerate() {
+                    let offset = i
+                        .checked_mul(size)
+                        .ok_or_else(|| err(K::Overflow, "export index overflow"))?;
+                    manager.put(offset, &value.to_ne_bytes())?;
                 }
-            }
-            DType::F64 => {
-                let v = t.to_vec_f64()?;
-                for (i, x) in v.iter().enumerate() {
-                    manager.put(
-                        i.checked_mul(8)
-                            .ok_or_else(|| err(K::Overflow, "export index overflow"))?,
-                        &x.to_ne_bytes(),
-                    )?;
+            }};
+        }
+        match t {
+            NativeTensor::Float(t) => match t.dtype() {
+                DType::F32 => write_values!(t.to_vec_f32()?),
+                DType::F64 => write_values!(t.to_vec_f64()?),
+            },
+            NativeTensor::I32(t) => write_values!(t.to_vec()?),
+            NativeTensor::I64(t) => write_values!(t.to_vec()?),
+            NativeTensor::U8(t) => write_values!(t.to_vec()?),
+            NativeTensor::Bool(t) => {
+                for (i, value) in t.to_vec()?.into_iter().enumerate() {
+                    manager.put(i, &[u8::from(value)])?;
                 }
             }
         }
-        Ok((
-            manager,
-            DLDataType {
-                code: K_DL_FLOAT,
-                bits: (size * 8) as u8,
-                lanes: 1,
-            },
-        ))
+        Ok((manager, t.dtype().abi()))
     }
     fn put(&mut self, offset: usize, data: &[u8]) -> Result<()> {
         let block = offset / ALIGN;
@@ -206,6 +202,10 @@ unsafe extern "C" fn drop_versioned(ptr: *mut DLManagedTensorVersioned) {
 /// Explicitly copy a native tensor into independent writable aligned storage.
 /// The original native tensor is never aliased. Legacy DLPack has no copy flag.
 pub fn export_legacy_copy(t: &Tensor, limits: ImportLimits) -> Result<LegacyExport> {
+    export_legacy_native_copy(&NativeTensor::Float(t.clone()), limits)
+}
+/// Export an independent aligned copy of any native supported CPU dtype.
+pub fn export_legacy_native_copy(t: &NativeTensor, limits: ImportLimits) -> Result<LegacyExport> {
     let (mut manager, dtype) = Manager::new(t, limits)?;
     let dl_tensor = manager.descriptor(dtype)?;
     let managed = Box::new(DLManagedTensor {
@@ -219,6 +219,13 @@ pub fn export_legacy_copy(t: &Tensor, limits: ImportLimits) -> Result<LegacyExpo
 }
 /// Explicitly copy native data; emit DLPack 1.4, explicit strides, and IS_COPIED.
 pub fn export_versioned_copy(t: &Tensor, limits: ImportLimits) -> Result<VersionedExport> {
+    export_versioned_native_copy(&NativeTensor::Float(t.clone()), limits)
+}
+/// Export a native typed independent aligned CPU copy with IS_COPIED.
+pub fn export_versioned_native_copy(
+    t: &NativeTensor,
+    limits: ImportLimits,
+) -> Result<VersionedExport> {
     let (mut manager, dtype) = Manager::new(t, limits)?;
     let dl_tensor = manager.descriptor(dtype)?;
     let managed = Box::new(DLManagedTensorVersioned {

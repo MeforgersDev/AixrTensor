@@ -3,7 +3,7 @@
 mod execution;
 mod load;
 pub use execution::Session;
-pub use load::{load, load_allow_text_metadata, Limits, Model, WeightReport};
+pub use load::{load, load_allow_text_metadata, load_llama, Limits, Model, WeightReport};
 
 #[derive(Debug)]
 pub enum Error {

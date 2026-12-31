@@ -132,3 +132,47 @@ a checked admission cost. These are logical units, not hardware
 instructions, measured FLOPs or timings. The common Runtime applies its
 own global graph work cap before admitting native typed sessions. Inspect
 and execution reports publish the validated estimate for reproducibility.
+
+## Strict native typed Vulkan (optional feature)
+
+`vulkan-run` selects exactly one explicit Vulkan adapter and never invokes
+the CPU graph executor. Software permission must be explicit:
+
+```sh
+cargo run --locked -p aixr-typed-graph --features vulkan -- \
+  vulkan-run crates/aixr-typed-graph/fixtures/typed-vulkan.json 0 physical
+cargo run --locked -p aixr-typed-graph --features vulkan -- \
+  vulkan-run crates/aixr-typed-graph/fixtures/typed-vulkan.json 0 allow-software
+```
+
+The native GPU subset accepts I32, U8 and Bool; all seven integer binary
+operators (including div/rem), neg/abs, all integer comparisons, Bool
+Eq/Ne, logical And/Or/Xor/Not, reshape aliases, materialized broadcast, and
+integer Sum/Product/Min/Max and Bool All/Any single/all/multi-axis reductions.
+The actual embedded integer-only shader uses checked 32-bit word
+addressing with rank at most 16. U8 and Bool are explicitly widened to
+four-byte words on this Vulkan path, not packed byte storage. Checked,
+saturating and wrapping arithmetic follow widened integer semantics; zero
+divisor fails regardless of overflow policy. One scalar device status
+readback is made only for operations that can fail.
+
+The API `execute_vulkan_validated(&validated, &inputs, &gpu, max_resident_bytes)`
+preflights every dtype, node, shape and widened resident-word admission
+before any tensor transfer, including dead nodes and empty tensors. I64,
+F32/F64 in this dialect, and all unimplemented operators fail explicitly.
+Supported node outputs stay device-resident until last consumer; only graph
+outputs and arithmetic status words are downloaded. The report contains
+actual adapter identity, session-counter deltas (exclusive session needed
+for isolated accounting), no fallback, and a conservative sum of widened
+word backing. The physical Vulkan ledger separately controls allocations.
+
+`TypedSession`, the common asynchronous Runtime typed API, and the typed
+C ABI remain CPU-only; this is the standalone strict Vulkan graph path,
+not a claim of device-integrated session scheduling or physical GPU testing.
+See [native typed Vulkan details](../aixr-vulkan/TYPED_OPERATIONS.md).
+
+Reduction graph admission also enforces the native default limits of
+65,536 terms per output lane and 16,777,216 total term visits before any
+input upload. Ordered checked/saturating semantics, axes and keepdim,
+empty identities and explicit empty-extrema rejection match the typed CPU
+dialect on the supported shape domain.

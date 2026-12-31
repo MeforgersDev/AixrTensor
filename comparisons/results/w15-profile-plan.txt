@@ -1,0 +1,6 @@
+W15 integrated repeat after project gates; shared AMD EPYC 9V74 Linux x86_64 host; actual native prepared float32 input; no physical GPU claim.
+Conformance: 8192 values, max_abs=5.35383222e-6, input=fnv1a64:bf7d9ebe2e5a1949
+native synchronous core CPU; inputs prepared before measurement; cold=fresh-input first call, not a hardware-cache flush; output validation and destruction outside timer; warm median/p95=240973/457369 ns, fresh median/p95=268996/582748 ns
+Native profile selected: DeviceId(0), measured-sample p95 estimate=457369 ns, predicted makespan=457369 ns, transfer=0 B
+Raw warm samples ns: [310418, 457369, 234463, 268655, 233793, 240973, 231279, 334824, 245590, 233552, 232170, 257959, 232220, 254003, 231329, 253823, 283728, 232861, 229757, 232350, 256797, 233863, 229816, 237358, 297378, 319001, 342746, 240022, 232941, 613865, 375806]
+Raw fresh samples ns: [486413, 259722, 267333, 582748, 265270, 552593, 376317, 252841, 255826, 258459, 426503, 268996, 258229, 257528, 258860, 255785, 326773, 351490, 278980, 250587, 397719, 593504, 260272, 286843, 283637, 253933, 389287, 381245, 260102, 259461, 319592]

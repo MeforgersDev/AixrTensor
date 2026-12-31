@@ -126,9 +126,89 @@ static void malformed_and_version(void){
     assert(strstr(message,"handle")&&aixr_dlpack_last_error_code()==AIXR_DL_HANDLE);
     printf("Negative stride, invalid bounds/device/flags, stable-version prefix and consumed slots passed\n");
 }
+struct TypedManager {
+    uint8_t bytes[32];
+    int64_t shape[2], strides[2];
+    int *calls;
+};
+static void typed_delete(DLManagedTensorVersioned *self) {
+    struct TypedManager *m=self->manager_ctx; (*m->calls)++; free(m); free(self);
+}
+static DLManagedTensorVersioned *typed(int *calls, unsigned code, unsigned bits,
+                                     const void *values, size_t bytes, int reverse) {
+    struct TypedManager *m=calloc(1,sizeof(*m)); assert(m&&bytes<=sizeof(m->bytes));
+    DLManagedTensorVersioned *p=calloc(1,sizeof(*p)); assert(p);
+    memcpy(m->bytes,values,bytes); m->shape[0]=2; m->shape[1]=2;
+    m->strides[0]=2; m->strides[1]=reverse?-1:1; m->calls=calls;
+    p->version.major=DLPACK_MAJOR_VERSION; p->version.minor=DLPACK_MINOR_VERSION;
+    p->flags=DLPACK_FLAG_BITMASK_READ_ONLY; p->manager_ctx=m; p->deleter=typed_delete;
+    p->dl_tensor.data=m->bytes; p->dl_tensor.device.device_type=kDLCPU;
+    p->dl_tensor.device.device_id=0; p->dl_tensor.ndim=2;
+    p->dl_tensor.dtype.code=(uint8_t)code; p->dl_tensor.dtype.bits=(uint8_t)bits;
+    p->dl_tensor.dtype.lanes=1; p->dl_tensor.shape=m->shape;
+    p->dl_tensor.strides=m->strides; p->dl_tensor.byte_offset=reverse?bits/8:0;
+    return p;
+}
+static void typed_roundtrip(void) {
+    int calls=0; size_t n=0;
+    const int64_t big[4]={INT64_MIN,INT64_C(9007199254740993),INT64_MAX,-INT64_C(9007199254740993)};
+    const int64_t rev[4]={big[1],big[0],big[3],big[2]};
+    DLManagedTensorVersioned *p=typed(&calls,kDLInt,64,big,sizeof(big),1);
+    aixr_dlpack_tensor_t handle={0};
+    OK(aixr_dlpack_import_versioned_copy(&p,sizeof(big),&handle));
+    assert(!p&&calls==1);
+    int64_t got[4]={0};
+    OK(aixr_dlpack_tensor_read_i64(handle,NULL,0,&n)); assert(n==4);
+    assert(aixr_dlpack_tensor_read_i64(handle,got,3,&n)==AIXR_DL_BUFFER_TOO_SMALL);
+    assert(n==4&&got[0]==0);
+    OK(aixr_dlpack_tensor_read_i64(handle,got,4,&n)); assert(n==4&&memcmp(got,rev,sizeof(rev))==0);
+    assert(aixr_dlpack_tensor_read_f64(handle,NULL,0,&n)==AIXR_DL_DTYPE);
+    OK(aixr_dlpack_export_versioned_copy(handle,&p));
+    assert(p->flags==DLPACK_FLAG_BITMASK_IS_COPIED&&p->dl_tensor.dtype.code==kDLInt&&p->dl_tensor.dtype.bits==64);
+    assert(memcmp(p->dl_tensor.data,rev,sizeof(rev))==0&&(uintptr_t)p->dl_tensor.data%256==0);
+    ((int64_t*)p->dl_tensor.data)[0]=17;
+    OK(aixr_dlpack_tensor_read_i64(handle,got,4,&n)); assert(got[0]==rev[0]);
+    OK(aixr_dlpack_tensor_release(handle));
+    OK(aixr_dlpack_import_versioned_copy(&p,sizeof(big),&handle));
+    OK(aixr_dlpack_tensor_read_i64(handle,got,4,&n)); assert(got[0]==17&&got[1]==INT64_MIN);
+    OK(aixr_dlpack_tensor_release(handle));
+    const int32_t a[4]={INT32_MIN,3,INT32_MAX,-7}; int32_t b[4];
+    p=typed(&calls,kDLInt,32,a,sizeof(a),0);
+    OK(aixr_dlpack_import_versioned_copy(&p,sizeof(a),&handle)); assert(calls==2&&!p);
+    OK(aixr_dlpack_tensor_read_i32(handle,b,4,&n)); assert(memcmp(a,b,sizeof(a))==0);
+    DLManagedTensor *legacy=NULL; OK(aixr_dlpack_export_legacy_copy(handle,&legacy));
+    assert(legacy->dl_tensor.dtype.code==kDLInt&&legacy->dl_tensor.dtype.bits==32);
+    OK(aixr_dlpack_tensor_release(handle)); OK(aixr_dlpack_release_legacy(&legacy)); assert(!legacy);
+    const uint8_t u[4]={0,255,42,7}; uint8_t bytes[4]={0};
+    p=typed(&calls,kDLUInt,8,u,sizeof(u),0);
+    OK(aixr_dlpack_import_versioned_copy(&p,sizeof(u),&handle)); assert(calls==3&&!p);
+    OK(aixr_dlpack_tensor_read_u8(handle,bytes,4,&n)); assert(memcmp(u,bytes,4)==0);
+    assert(aixr_dlpack_tensor_read_bool(handle,bytes,4,&n)==AIXR_DL_DTYPE);
+    OK(aixr_dlpack_tensor_release(handle));
+    const uint8_t truth[4]={1,0,0,1};
+    p=typed(&calls,kDLBool,8,truth,sizeof(truth),0);
+    OK(aixr_dlpack_import_versioned_copy(&p,sizeof(truth),&handle)); assert(calls==4&&!p);
+    OK(aixr_dlpack_tensor_read_bool(handle,bytes,4,&n)); assert(memcmp(truth,bytes,4)==0);
+    assert(aixr_dlpack_tensor_read_u8(handle,bytes,4,&n)==AIXR_DL_DTYPE);
+    OK(aixr_dlpack_export_versioned_copy(handle,&p));
+    assert(p->dl_tensor.dtype.code==kDLBool&&p->dl_tensor.dtype.bits==8&&p->flags==DLPACK_FLAG_BITMASK_IS_COPIED);
+    assert(memcmp(p->dl_tensor.data,truth,4)==0);
+    OK(aixr_dlpack_release_versioned(&p)); OK(aixr_dlpack_tensor_release(handle));
+    const uint8_t malformed[4]={1,0,2,1};
+    p=typed(&calls,kDLBool,8,malformed,sizeof(malformed),0); handle.token=123;
+    assert(aixr_dlpack_import_versioned_copy(&p,4,&handle)==AIXR_DL_DATA);
+    assert(!p&&calls==5&&handle.token==123);
+    p=typed(&calls,kDLInt,64,big,sizeof(big),1); p->dl_tensor.byte_offset=0;
+    assert(aixr_dlpack_import_versioned_copy(&p,sizeof(big),&handle)==AIXR_DL_BOUNDS);
+    assert(!p&&calls==6&&handle.token==123);
+    p=typed(&calls,kDLBool,1,truth,sizeof(truth),0);
+    assert(aixr_dlpack_import_versioned_copy(&p,4,&handle)==AIXR_DL_DTYPE);
+    assert(!p&&calls==7);
+    puts("Native exact I32/I64/U8/BOOL8 copies, extrema, canonical bool, copy flag and deleter passed");
+}
 int main(void){
     assert(aixr_dlpack_abi_version()==UINT32_C(0x00010000));
-    check_layout();copy_and_lifetime();malformed_and_version();
+    check_layout();copy_and_lifetime();malformed_and_version();typed_roundtrip();
     puts("Native DLPack C harness all assertions passed");
     return 0;
 }

@@ -69,3 +69,24 @@ speedup.
 Benchmark dimensions, total element counts, estimated work and sample counts
 are bounded before allocating fixtures. `--verify-only` runs conformance
 without collecting timing samples. Failed conformance prevents timing.
+
+## Conformance-gated measured topology profile
+
+`measure_cpu_profile` collects warm repeated-input and fresh-input first-call
+native CPU execution samples **only after** independent F64 conformance
+passes, validates each observed result bitwise against the qualified native
+output, and constructs the planner's measured kernel profile with exact
+shape/dtype, fingerprint, timestamp and sample count. Cold here means a
+newly prepared input's first operation, **not** a hardware cache flush.
+The scratch charge is an explicit conservative caller-supplied planning
+budget, not measured RSS. Samples and combined fresh preparation are bounded.
+
+~~~sh
+cargo run --release -p aixr-bench --example profile_plan -- 'my-host|native-rust-cpu'
+~~~
+
+This example actually runs a 128×96×64 native MatMul, then feeds its
+measurement into the existing freshness-checked topology scheduler. The
+selected predicted duration comes from the measured warm p95, not an
+invented profile. This is a CPU observation and analytical plan; no
+physical link, accelerator or universal performance inference is made.

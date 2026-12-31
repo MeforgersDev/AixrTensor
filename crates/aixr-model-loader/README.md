@@ -111,3 +111,22 @@ and no upstream executable was used for these logits. The prior GGUF
 reader module separately verified upstream parser fields on a real metadata
 fixture and Q4_0/Q8_0 decode bit patterns. This module verifies native
 end-to-end execution, not full upstream checkpoint support.
+
+## Explicit standard Llama token-ID subset
+
+The custom dialect above remains the default. An opt-in standard
+`general.architecture=llama` route validates supported uniform geometry,
+GQA/MHA, full adjacent-pair unscaled RoPE, RMSNorm and SwiGLU metadata
+and tensor shapes. A missing output matrix explicitly ties to token
+embeddings; a malformed supplied output rejects. Dense tied output
+materializes F32 data within the weight budget. It does not claim standard
+text tokenization, arbitrary model families, arbitrary RoPE scaling or
+arbitrary pretrained checkpoints.
+
+~~~sh
+cargo run -p aixr-model-loader --example create_llama_fixture -- /tmp/aixr-llama.gguf tied
+cargo run -p aixr-model-loader -- --llama-token-ids /tmp/aixr-llama.gguf 1 3
+~~~
+
+Use the separate native compact decoder route with the same token IDs
+for borrowed encoded weights and exact incremental contract.

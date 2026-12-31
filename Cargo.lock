@@ -14,6 +14,7 @@ name = "aixr-bench"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-plan",
  "serde",
  "serde_json",
 ]
@@ -71,6 +72,7 @@ name = "aixr-dlpack"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-integer",
 ]
 
 [[package]]
@@ -87,6 +89,7 @@ name = "aixr-execution-plan"
 version = "0.1.0"
 dependencies = [
  "aixr-cpu-executor",
+ "aixr-cpu-opt",
  "aixr-graph",
  "aixr-memory",
  "serde",
@@ -106,6 +109,7 @@ name = "aixr-formula-compiler"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-runtime",
 ]
 
 [[package]]
@@ -391,6 +395,7 @@ dependencies = [
  "aixr-core",
  "aixr-cpu-executor",
  "aixr-integer",
+ "aixr-vulkan",
  "serde",
  "serde_json",
 ]

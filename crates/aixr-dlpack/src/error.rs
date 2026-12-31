@@ -19,6 +19,7 @@ pub enum ErrorKind {
     BufferTooSmall = 15,
     Native = 16,
     Panic = 17,
+    InvalidData = 18,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {

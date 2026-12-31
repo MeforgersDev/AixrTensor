@@ -26,3 +26,7 @@ pub use ir::{
 pub use parser::parse_formula;
 pub use range::Interval;
 pub use value::{DomainPolicy, Type, Value};
+
+mod graph;
+pub use aixr_runtime::typed_graph as graph_tensor;
+pub use graph::{FormulaGraphExecution, FormulaGraphPlan, FormulaGraphSession};

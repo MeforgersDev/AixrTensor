@@ -15,8 +15,8 @@ Source contract inspected:
 - Header 46–60, 353–387: versioned layout and stable deleter prefix on a major
   mismatch. Consumer must call the original deleter and must not access unknown
   tensor data layout.
-- Header 77, 133–141, 153, 192–228: CPU device/id 0; scalar floating dtype code,
-  bits and lanes, native endianness.
+- Header 77, 133–141, 153, 192–228: CPU device/id 0; scalar signed/unsigned integer, floating and Boolean dtype codes,
+  bits and lanes, native endianness. Boolean is code 6, bits 8, lanes 1.
 - Header 232–290: allocation pointer and alignment recommendation/compatibility,
   shape, signed element strides, byte offset, zero-sized NULL data.
   DLPack >=1.2 requires explicit strides for rank > 0. Earlier NULL strides
@@ -34,6 +34,19 @@ in `src/abi.rs`; the exact upstream license and attribution notice accompany
 them. No producer/consumer implementation, upstream binary, Python capsule
 code or third-party tensor framework is vendored.
 
-The Rust and C tests exercise the supported CPU F32/F64 **copy-only** subset.
+The Rust and C tests exercise the supported CPU F32/F64/I32/I64/U8/BOOL8 **copy-only** subset.
 They do not qualify Python exchange protocol support or any GPU/device
 interop, zero-copy or physical memory security claim.
+
+## Pinned actual consumer source comparison (W15)
+
+PyTorch v2.8.0, commit
+[ba56102387ef21a3b04b357e5b183d48f0afefc7](https://github.com/pytorch/pytorch/tree/ba56102387ef21a3b04b357e5b183d48f0afefc7),
+BSD-style repository LICENSE. Actual
+[`aten/src/ATen/DLConvertor.cpp`](https://github.com/pytorch/pytorch/blob/ba56102387ef21a3b04b357e5b183d48f0afefc7/aten/src/ATen/DLConvertor.cpp)
+was inspected: `getDLDataType`, `toScalarType` (168–264),
+`ATenDLMTensor` and `toDLPack/fromDLPack` (274–339).
+ATen handles broader dtype/device capabilities and wraps managed storage with
+lifetime callbacks. Aixr deliberately creates independent checked CPU copies
+and retains strict caller extent/ownership obligations; this is a source
+comparison only. No PyTorch runtime or ABI equivalence claim.

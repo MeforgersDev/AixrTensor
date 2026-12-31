@@ -1,0 +1,289 @@
+//! Standard GGUF Llama token-ID subset. A separate explicit opt-in keeps the
+//! original custom dialect strict. This is not a tokenizer implementation.
+use super::{add, float, mul, string, uint, Error, Gguf, Limits, Result, Value};
+use aixr_decoder::Config;
+use std::collections::BTreeMap;
+
+/// Validated architecture geometry and exact tensor schema. Missing output
+/// weight is allowed only for the standard Llama family, and then uses the
+/// token embedding matrix as the output projection.
+#[derive(Debug, Clone)]
+pub struct LlamaLayout {
+    pub config: Config,
+    pub shapes: BTreeMap<String, Vec<usize>>,
+    pub tied_output: bool,
+}
+
+fn optional_uint(g: &Gguf<'_>, key: &'static str, default: usize) -> Result<usize> {
+    if g.metadata.contains_key(key) {
+        uint(g, key)
+    } else {
+        Ok(default)
+    }
+}
+
+fn optional_float(g: &Gguf<'_>, key: &'static str, default: f64) -> Result<f64> {
+    // Standard architecture floats use the GGUF F32 metadata field.
+    match g.metadata.get(key) {
+        None => Ok(default),
+        Some(Value::F32(f)) => Ok(f64::from(*f)),
+        _ => Err(Error::InvalidMetadata(key)),
+    }
+}
+
+fn optional_exact_uint(g: &Gguf<'_>, key: &'static str, expected: usize) -> Result<()> {
+    if optional_uint(g, key, expected)? != expected {
+        return Err(Error::InvalidMetadata(key));
+    }
+    Ok(())
+}
+
+fn optional_exact_float(g: &Gguf<'_>, key: &'static str, expected: f64) -> Result<()> {
+    if optional_float(g, key, expected)? != expected {
+        return Err(Error::InvalidMetadata(key));
+    }
+    Ok(())
+}
+
+fn array<'a, 'b>(g: &'b Gguf<'a>, key: &'static str, kind: u32) -> Result<Option<&'b [Value<'a>]>> {
+    match g.metadata.get(key) {
+        None => Ok(None),
+        Some(Value::Array { kind: k, items }) if *k == kind => Ok(Some(items)),
+        _ => Err(Error::InvalidMetadata(key)),
+    }
+}
+
+const GEOMETRY: &[&str] = &[
+    "llama.vocab_size",
+    "llama.embedding_length",
+    "llama.block_count",
+    "llama.attention.head_count",
+    "llama.attention.head_count_kv",
+    "llama.feed_forward_length",
+    "llama.context_length",
+    "llama.rope.dimension_count",
+    "llama.rope.freq_base",
+    "llama.rope.scaling.type",
+    "llama.rope.scaling.factor",
+    "llama.rope.scale_linear",
+    "llama.rope.scaling.finetuned",
+    "llama.rope.scaling.original_context_length",
+    "llama.attention.layer_norm_rms_epsilon",
+    "llama.attention.key_length",
+    "llama.attention.value_length",
+    "llama.expert_count",
+    "llama.expert_used_count",
+];
+
+const INFO_STRINGS: &[&str] = &[
+    "general.name",
+    "general.description",
+    "general.author",
+    "general.version",
+    "general.organization",
+    "general.license",
+    "general.basename",
+    "general.finetune",
+    "general.size_label",
+    "general.url",
+    "general.repo_url",
+    "tokenizer.ggml.model",
+    "tokenizer.ggml.pre",
+    "tokenizer.chat_template",
+];
+
+const TOKEN_IDS: &[&str] = &[
+    "tokenizer.ggml.bos_token_id",
+    "tokenizer.ggml.eos_token_id",
+    "tokenizer.ggml.unknown_token_id",
+    "tokenizer.ggml.padding_token_id",
+    "tokenizer.ggml.separator_token_id",
+    "tokenizer.ggml.eot_token_id",
+    "tokenizer.ggml.eom_token_id",
+];
+
+const TOKEN_FLAGS: &[&str] = &[
+    "tokenizer.ggml.add_bos_token",
+    "tokenizer.ggml.add_eos_token",
+    "tokenizer.ggml.add_space_prefix",
+    "tokenizer.ggml.remove_extra_whitespaces",
+];
+
+fn validate_known_keys(g: &Gguf<'_>) -> Result<()> {
+    for &key in g.metadata.keys() {
+        if !GEOMETRY.contains(&key)
+            && !INFO_STRINGS.contains(&key)
+            && !TOKEN_IDS.contains(&key)
+            && !TOKEN_FLAGS.contains(&key)
+            && !matches!(
+                key,
+                "general.architecture"
+                    | "general.type"
+                    | "general.alignment"
+                    | "general.file_type"
+                    | "general.quantization_version"
+                    | "tokenizer.ggml.tokens"
+                    | "tokenizer.ggml.scores"
+                    | "tokenizer.ggml.token_type"
+                    | "tokenizer.ggml.merges"
+            )
+        {
+            return Err(Error::UnknownMetadata(key.to_string()));
+        }
+    }
+    for &key in INFO_STRINGS {
+        if g.metadata.contains_key(key) {
+            string(g, key)?;
+        }
+    }
+    for key in [
+        "general.alignment",
+        "general.file_type",
+        "general.quantization_version",
+    ] {
+        if g.metadata.contains_key(key) {
+            uint(g, key)?;
+        }
+    }
+    if g.metadata.contains_key("general.type") && string(g, "general.type")? != "model" {
+        return Err(Error::InvalidMetadata("general.type"));
+    }
+    for &key in TOKEN_FLAGS {
+        if g.metadata.contains_key(key) && !matches!(g.metadata.get(key), Some(Value::Bool(_))) {
+            return Err(Error::InvalidMetadata(key));
+        }
+    }
+    Ok(())
+}
+
+fn vocab(g: &Gguf<'_>) -> Result<usize> {
+    // Token IDs are externally supplied; the vocabulary array establishes
+    // output cardinality only. No BPE/SentencePiece or template evaluation.
+    let tokens = array(g, "tokenizer.ggml.tokens", 8)?;
+    let n = if g.metadata.contains_key("llama.vocab_size") {
+        uint(g, "llama.vocab_size")?
+    } else {
+        tokens.map(<[_]>::len).ok_or(Error::MissingMetadata(
+            "llama.vocab_size or tokenizer.ggml.tokens",
+        ))?
+    };
+    if n == 0 || tokens.is_some_and(|t| t.len() != n) {
+        return Err(Error::InvalidMetadata("tokenizer.ggml.tokens"));
+    }
+    for (key, kind) in [
+        ("tokenizer.ggml.scores", 6),
+        ("tokenizer.ggml.token_type", 5),
+    ] {
+        if let Some(items) = array(g, key, kind)? {
+            if items.len() != n {
+                return Err(Error::InvalidMetadata(key));
+            }
+            if kind == 6
+                && items
+                    .iter()
+                    .any(|v| !matches!(v, Value::F32(f) if f.is_finite()))
+            {
+                return Err(Error::InvalidMetadata(key));
+            }
+        }
+    }
+    array(g, "tokenizer.ggml.merges", 8)?;
+    for &key in TOKEN_IDS {
+        if g.metadata.contains_key(key) && uint(g, key)? >= n {
+            return Err(Error::InvalidMetadata(key));
+        }
+    }
+    Ok(n)
+}
+
+/// Standard GGUF dense bias-free Llama subset. Requires full adjacent-pair
+/// RoPE, unscaled frequencies, uniform per-layer geometry, no MoE, no tensor
+/// overrides. Rejects any unknown metadata rather than silently ignoring a
+/// potentially semantic extension. Tensor payloads are still checked by the
+/// subsequent native dense or compact loader.
+pub fn llama_layout(g: &Gguf<'_>, limits: &Limits) -> Result<LlamaLayout> {
+    if string(g, "general.architecture")? != "llama" {
+        return Err(Error::InvalidMetadata("general.architecture"));
+    }
+    validate_known_keys(g)?;
+    let q = uint(g, "llama.attention.head_count")?;
+    let eps_key = "llama.attention.layer_norm_rms_epsilon";
+    if !matches!(g.metadata.get(eps_key), Some(Value::F32(_))) {
+        return Err(Error::InvalidMetadata(eps_key));
+    }
+    let c = Config {
+        vocab: vocab(g)?,
+        width: uint(g, "llama.embedding_length")?,
+        layers: uint(g, "llama.block_count")?,
+        query_heads: q,
+        kv_heads: optional_uint(g, "llama.attention.head_count_kv", q)?,
+        hidden: uint(g, "llama.feed_forward_length")?,
+        max_sequence: uint(g, "llama.context_length")?,
+        rope_base: optional_float(g, "llama.rope.freq_base", 10000.)?,
+        epsilon: float(g, eps_key)?,
+        max_elements: limits.max_weight_elements.max(limits.max_cache_elements),
+    };
+    if c.max_sequence > limits.max_sequence {
+        return Err(Error::Limit("sequence"));
+    }
+    if c.layers > limits.max_layers {
+        return Err(Error::Limit("layers"));
+    }
+    c.validate()?;
+    let hd = c.head_dim()?;
+    optional_exact_uint(g, "llama.attention.key_length", hd)?;
+    optional_exact_uint(g, "llama.attention.value_length", hd)?;
+    optional_exact_uint(g, "llama.rope.dimension_count", hd)?;
+    optional_exact_uint(g, "llama.expert_count", 0)?;
+    optional_exact_uint(g, "llama.expert_used_count", 0)?;
+    if g.metadata.contains_key("llama.rope.scaling.type")
+        && !matches!(string(g, "llama.rope.scaling.type")?, "none" | "linear")
+    {
+        return Err(Error::InvalidMetadata("llama.rope.scaling.type"));
+    }
+    optional_exact_float(g, "llama.rope.scaling.factor", 1.)?;
+    optional_exact_float(g, "llama.rope.scale_linear", 1.)?;
+    if let Some(v) = g.metadata.get("llama.rope.scaling.finetuned") {
+        if !matches!(v, Value::Bool(false)) {
+            return Err(Error::InvalidMetadata("llama.rope.scaling.finetuned"));
+        }
+    }
+    optional_exact_uint(
+        g,
+        "llama.rope.scaling.original_context_length",
+        c.max_sequence,
+    )?;
+    let cache = mul(mul(mul(2, c.kv_width()?)?, c.max_sequence)?, c.layers)?;
+    if cache > limits.max_cache_elements {
+        return Err(Error::Limit("cache elements"));
+    }
+
+    let tied_output = !g.descriptors().iter().any(|d| d.name == "output.weight");
+    let mut shapes = super::expected_shapes(&c)?;
+    if tied_output {
+        shapes.remove("output.weight");
+    }
+
+    // Also preflight logical dense-equivalent size, counting the tied output
+    // once more. Dense materialization needs that extra allocation; compact
+    // mode conservatively applies the same logical weight budget.
+    let mut total = 0usize;
+    for shape in shapes.values() {
+        let elements = shape.iter().try_fold(1usize, |n, &d| mul(n, d))?;
+        if elements > limits.container.max_elements {
+            return Err(Error::Limit("tensor elements"));
+        }
+        total = add(total, elements)?;
+    }
+    if tied_output {
+        total = add(total, mul(c.width, c.vocab)?)?;
+    }
+    if total > limits.max_weight_elements {
+        return Err(Error::Limit("weight elements"));
+    }
+    Ok(LlamaLayout {
+        config: c,
+        shapes,
+        tied_output,
+    })
+}

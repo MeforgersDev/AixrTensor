@@ -285,6 +285,7 @@ fn queued_partition_jobs_preserve_native_context_and_original_oracle() {
         device_pool: Default::default(),
         staging_pool: Default::default(),
         memory_budget: None,
+        suballocation: None,
     };
     let r = AsyncPipelineRuntime::open(&[c], l.clone(), QueueLimits::bounded(1 << 20)).unwrap();
     let s = r.open_session().unwrap();
@@ -384,6 +385,7 @@ fn actual_queued_device_budget_failure_releases_logical_charge_and_recovers() {
         cache_entries: 0,
         device_pool: Default::default(),
         staging_pool: Default::default(),
+        suballocation: None,
         memory_budget: Some(MemoryBudgetSpec {
             max_device_bytes: 0,
             max_staging_bytes: 1024,
@@ -462,6 +464,7 @@ fn actual_staging_pool_async_queue_owns_persistent_native_context() {
         cache_bytes: 0,
         cache_entries: 0,
         memory_budget: None,
+        suballocation: None,
         device_pool: aixr_pipeline_runtime::DevicePoolConfig {
             max_cached_bytes: 64 * 1024,
             max_cached_allocations: 32,
@@ -541,4 +544,102 @@ fn actual_staging_pool_async_queue_owns_persistent_native_context() {
             > 0
     );
     assert_eq!(r.stats().unwrap().charged_logical_bytes, 0);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires explicit actual Vulkan adapter UUID"]
+fn real_async_pipeline_shared_suballocation_reuse_and_purge() {
+    use aixr_pipeline_runtime::{
+        partition::{partition, verify_original, Policy},
+        DevicePoolConfig, StagingPoolConfig, SuballocationConfig, VulkanRegistration,
+    };
+    let graph: aixr_graph::Graph =
+        serde_json::from_slice(include_bytes!("../fixtures/partition.axt.json")).unwrap();
+    let inputs: TensorSet =
+        serde_json::from_slice(include_bytes!("../fixtures/partition.inputs.json")).unwrap();
+    let limits = PipelineLimits::default();
+    let pipeline = partition(
+        &graph,
+        Policy::VulkanWithCpu {
+            device: "accel".into(),
+        },
+        &limits,
+    )
+    .unwrap()
+    .pipeline;
+    let config = VulkanRegistration {
+        id: "accel".into(),
+        uuid: std::env::var("AIXR_PIPELINE_TEST_UUID").unwrap(),
+        expected_index: None,
+        allow_software: true,
+        cache_bytes: 0,
+        cache_entries: 0,
+        memory_budget: None,
+        staging_pool: StagingPoolConfig::DISABLED,
+        device_pool: DevicePoolConfig::DISABLED,
+        suballocation: Some(SuballocationConfig {
+            block_bytes: 4096,
+            max_blocks: 4,
+            max_idle_blocks: 2,
+            max_live_slices: 16,
+        }),
+    };
+    let mut conflict = config.clone();
+    conflict.device_pool = DevicePoolConfig {
+        max_cached_bytes: 4096,
+        max_cached_allocations: 4,
+    };
+    assert!(
+        AsyncPipelineRuntime::open(&[conflict], limits.clone(), QueueLimits::bounded(1 << 20))
+            .is_err()
+    );
+    let runtime =
+        AsyncPipelineRuntime::open(&[config], limits.clone(), QueueLimits::bounded(1 << 20))
+            .unwrap();
+    let s1 = runtime.open_session().unwrap();
+    let s2 = runtime.open_session().unwrap();
+    let identity = runtime.suballocation_stats().unwrap()[0].native_session_id;
+    let run = |session| {
+        let e = runtime
+            .submit(session, pipeline.clone(), inputs.clone())
+            .unwrap();
+        assert_eq!(
+            runtime
+                .wait(session, e, Duration::from_secs(30))
+                .unwrap()
+                .phase,
+            Phase::Completed
+        );
+        let report = runtime.take_result(session, e).unwrap().report.unwrap();
+        assert!(
+            verify_original(&graph, &inputs, &report, &limits)
+                .unwrap()
+                .passed
+        );
+        assert!(!report.fallback_used);
+        assert!(report.trace[0].suballocation.is_none());
+        assert_eq!(report.trace[1].native_session_id, Some(identity));
+        report.trace[1].suballocation.unwrap()
+    };
+    let first = run(s1);
+    let second = run(s2);
+    assert_eq!(first.delta.unwrap().native_blocks_allocated, 2);
+    assert_eq!(second.delta.unwrap().native_blocks_allocated, 0);
+    assert!(second.delta.unwrap().slices_from_existing_blocks > 0);
+    let stat = runtime.suballocation_stats().unwrap();
+    assert_eq!(stat[0].suballocation, Some(second.after));
+    assert_eq!(stat[0].device_live_bytes, second.after.backing_bytes);
+    let removed = runtime.purge_suballocation("accel").unwrap().unwrap();
+    assert_eq!(removed.removed_blocks, 2);
+    assert_eq!(
+        runtime.suballocation_stats().unwrap()[0].device_live_bytes,
+        0
+    );
+    let third = run(s1);
+    assert_eq!(third.delta.unwrap().native_blocks_allocated, 2);
+    runtime.purge_suballocation("accel").unwrap();
+    runtime.close_session(s1).unwrap();
+    runtime.close_session(s2).unwrap();
+    runtime.shutdown().unwrap();
 }

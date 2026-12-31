@@ -179,7 +179,7 @@ fn queue_command(a: &[String]) -> Result<u8, Box<dyn std::error::Error>> {
     println!(
         "{}",
         serde_json::to_string(
-            &serde_json::json!({"queue":runtime.stats()?,"staging_pools":runtime.staging_pool_stats()?,"device_pools":runtime.device_pool_stats()?})
+            &serde_json::json!({"queue":runtime.stats()?,"staging_pools":runtime.staging_pool_stats()?,"device_pools":runtime.device_pool_stats()?,"suballocation":runtime.suballocation_stats()?})
         )?
     );
     Ok(0)

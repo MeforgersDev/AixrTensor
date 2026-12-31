@@ -14,6 +14,11 @@ use std::{
     fmt,
 };
 
+mod accumulation;
+pub use accumulation::{
+    AccumulatedStep, AccumulatingTrainer, AccumulationConfig, AccumulationLimits,
+    AccumulationStatistics, GraphOptimizer, Microbatch, TrainingCancellation,
+};
 mod advanced;
 mod checkpoint;
 mod lowering;
@@ -37,6 +42,7 @@ pub enum Error {
     Corrupt(&'static str),
     Overflow,
     Allocation,
+    Cancelled,
 }
 impl From<aixr_graph::GraphError> for Error {
     fn from(e: aixr_graph::GraphError) -> Self {
@@ -70,6 +76,7 @@ impl fmt::Display for Error {
             Self::Corrupt(s) => write!(f, "graph grad checkpoint corrupt: {s}"),
             Self::Overflow => f.write_str("graph grad size overflow"),
             Self::Allocation => f.write_str("graph grad allocation failed"),
+            Self::Cancelled => f.write_str("graph grad training cancelled"),
         }
     }
 }

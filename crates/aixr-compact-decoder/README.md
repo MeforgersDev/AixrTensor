@@ -96,3 +96,26 @@ Full upstream same-checkpoint execution **NOT_RUN**: original fixture is
 Aixr-specific dialect and not an upstream pretrained model. Actual comparison
 is native compact inference vs native dense inference with identical bytes,
 plus independent analytic case. No external inference engine in runtime.
+
+## Opt-in standard Llama token-ID route
+
+~~~sh
+cargo run -p aixr-model-loader --example create_llama_fixture -- /tmp/aixr-llama.gguf tied
+cargo run -p aixr-compact-decoder -- --llama-token-ids /tmp/aixr-llama.gguf 1 3
+~~~
+
+The native compact loader borrows encoded matrices from the validated
+shared Llama geometry, including the tied output alias if the file omits
+an output matrix. Logical output dot work is charged even when weights
+alias. The default custom text/session ABI is unchanged. This supported
+token-ID model subset does not establish tokenizer or arbitrary model
+compatibility. The optional native same-file reference checker is under
+`tests/reference/run_llama_reference.sh`; its llama.cpp library is
+built externally and never becomes a runtime dependency.
+
+The pinned CPU llama.cpp same-file checker actually executed W15 tied
+and untied original standard GQA GGUF fixtures, one thread/F32 KV,
+216 external logit comparisons, maximum absolute difference
+1.192092895508e-7. Native dense and compact paths were exact in these
+fixtures. See [recorded evidence](../../comparisons/results/w15-llama-token-ids.txt).
+No general model or hardware throughput comparison is implied.

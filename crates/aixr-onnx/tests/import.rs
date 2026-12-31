@@ -508,3 +508,485 @@ fn reshape_packed_shape_to_scalar_and_nonfinite_initializers() {
     let json = serde_json::to_vec(&g).unwrap();
     assert!(String::from_utf8(json).unwrap().contains("-inf"));
 }
+
+fn attrs(name: &str, v: &[i64]) -> Enc {
+    msg(
+        5,
+        vec![
+            s(1, name),
+            int(20, 7),
+            bytes(
+                8,
+                &v.iter().flat_map(|&x| var(x as u64)).collect::<Vec<_>>(),
+            ),
+        ],
+    )
+}
+fn i64s(v: &[i64]) -> Enc {
+    v.iter().flat_map(|&x| x.to_le_bytes()).collect()
+}
+fn float_data(ty: i64, v: &[f64]) -> Enc {
+    if ty == 1 {
+        f32s(&v.iter().map(|&x| x as f32).collect::<Vec<_>>())
+    } else {
+        f64s(v)
+    }
+}
+fn reductions_fixture(ty: i64) -> Enc {
+    model(vec![
+        val(11, "X", ty, &[2, 3]),
+        tensor("axes", 7, &[1], 9, i64s(&[-1])),
+        tensor("empty", 7, &[0], 7, vec![]),
+        tensor("lo", ty, &[], 9, float_data(ty, &[-1.])),
+        tensor("hi", ty, &[], 9, float_data(ty, &[4.])),
+        tensor("threshold", ty, &[], 9, float_data(ty, &[2.])),
+        node("ReduceSum", &["X", "axes"], "S", vec![attr("keepdims", 0)]),
+        node("ReduceMean", &["X"], "M", vec![attrs("axes", &[0])]),
+        node("ReduceMax", &["X"], "Xmax", vec![attr("keepdims", 0)]),
+        node(
+            "ReduceMin",
+            &["X"],
+            "Xmin",
+            vec![attrs("axes", &[-2]), attr("keepdims", 0)],
+        ),
+        node("ReduceLogSumExp", &["X"], "L", vec![attrs("axes", &[1])]),
+        node(
+            "ReduceSum",
+            &["X", "empty"],
+            "N",
+            vec![attr("noop_with_empty_axes", 1), attr("keepdims", 0)],
+        ),
+        node("Clip", &["X", "lo", "hi"], "C", vec![]),
+        node("Clip", &["X", "", "hi"], "Upper", vec![]),
+        node("Max", &["X", "threshold"], "Hi", vec![]),
+        node("Min", &["X", "threshold"], "Lo", vec![]),
+        val(12, "S", ty, &[2]),
+        val(12, "M", ty, &[1, 3]),
+        val(12, "Xmax", ty, &[]),
+        val(12, "Xmin", ty, &[3]),
+        val(12, "L", ty, &[2, 1]),
+        val(12, "N", ty, &[2, 3]),
+        val(12, "C", ty, &[2, 3]),
+        val(12, "Upper", ty, &[2, 3]),
+        val(12, "Hi", ty, &[2, 3]),
+        val(12, "Lo", ty, &[2, 3]),
+    ])
+}
+const X: [f64; 6] = [1., -2., 3., 4., -5., 6.];
+fn reduction_input(ty: i64) -> TensorSet {
+    [(
+        "X".into(),
+        TensorData {
+            shape: vec![2, 3],
+            dtype: if ty == 1 {
+                FloatType::F32
+            } else {
+                FloatType::F64
+            },
+            data: X.into_iter().map(Scalar::Number).collect(),
+        },
+    )]
+    .into()
+}
+fn expected_reductions() -> Vec<(&'static str, Vec<usize>, Vec<f64>)> {
+    let lse = |r: &[f64]| {
+        let m = r.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        m + r.iter().map(|&x| (x - m).exp()).sum::<f64>().ln()
+    };
+    vec![
+        ("S", vec![2], vec![2., 5.]),
+        ("M", vec![1, 3], vec![2.5, -3.5, 4.5]),
+        ("Xmax", vec![], vec![6.]),
+        ("Xmin", vec![3], vec![1., -5., 3.]),
+        ("L", vec![2, 1], vec![lse(&X[..3]), lse(&X[3..])]),
+        ("N", vec![2, 3], X.to_vec()),
+        ("C", vec![2, 3], X.map(|x| x.clamp(-1., 4.)).to_vec()),
+        ("Upper", vec![2, 3], X.map(|x| x.min(4.)).to_vec()),
+        ("Hi", vec![2, 3], X.map(|x| x.max(2.)).to_vec()),
+        ("Lo", vec![2, 3], X.map(|x| x.min(2.)).to_vec()),
+    ]
+}
+#[test]
+fn opset13_reduction_and_clip_binary_extrema_native_math() {
+    let l = Limits::default();
+    for ty in [1, 11] {
+        let g = import(&reductions_fixture(ty), &l).unwrap();
+        let r = aixr_graph::execute(&g, &reduction_input(ty), &l).unwrap();
+        assert!(!r.fallback_used);
+        assert_eq!(g.nodes.len(), 10);
+        // Two INT64 axes constants are compile-time data; no disguised float conversion.
+        assert_eq!(g.inputs.len(), 4);
+        for (id, shape, expected) in expected_reductions() {
+            let out = &r.outputs[id];
+            assert_eq!(out.shape, shape);
+            assert_eq!(
+                out.dtype,
+                if ty == 1 {
+                    FloatType::F32
+                } else {
+                    FloatType::F64
+                }
+            );
+            let tol = if id == "L" {
+                if ty == 1 {
+                    1e-6
+                } else {
+                    1e-12
+                }
+            } else {
+                0.
+            };
+            for (&got, &expected) in values(&r, id).iter().zip(&expected) {
+                assert!((got - expected).abs() <= tol, "{id} {got} != {expected}");
+            }
+        }
+    }
+}
+#[test]
+fn reduce_sum_opset13_axes_default_optional_placeholder_and_noop() {
+    let l = Limits::default();
+    for (inputs, extra, shape, expected) in [
+        (vec!["A"], vec![], vec![1, 1], vec![21.]),
+        (vec!["A", ""], vec![attr("keepdims", 0)], vec![], vec![21.]),
+        (
+            vec!["A", ""],
+            vec![attr("noop_with_empty_axes", 1), attr("keepdims", 0)],
+            vec![2, 3],
+            vec![1., 2., 3., 4., 5., 6.],
+        ),
+        (vec!["A", "empty"], vec![], vec![1, 1], vec![21.]),
+        (
+            vec!["A", "empty"],
+            vec![attr("noop_with_empty_axes", 1)],
+            vec![2, 3],
+            vec![1., 2., 3., 4., 5., 6.],
+        ),
+        (
+            vec!["A", "axes"],
+            vec![attr("noop_with_empty_axes", 1)],
+            vec![1, 3],
+            vec![5., 7., 9.],
+        ),
+    ] {
+        let mut m = vec![tensor("A", 11, &[2, 3], 9, f64s(&[1., 2., 3., 4., 5., 6.]))];
+        if inputs.contains(&"axes") {
+            m.push(tensor("axes", 7, &[1], 7, var((-2i64) as u64)));
+        }
+        if inputs.contains(&"empty") {
+            m.push(tensor("empty", 7, &[0], 9, vec![]));
+        }
+        m.extend([
+            node("ReduceSum", &inputs, "R", extra),
+            val(12, "R", 11, &shape),
+        ]);
+        let r =
+            aixr_graph::execute(&import(&model(m), &l).unwrap(), &TensorSet::new(), &l).unwrap();
+        assert_eq!(values(&r, "R"), expected);
+    }
+}
+#[test]
+fn native_reductions_scalar_multi_axis_and_empty_lanes() {
+    let l = Limits::default();
+    for op in [
+        "ReduceSum",
+        "ReduceMean",
+        "ReduceMax",
+        "ReduceMin",
+        "ReduceLogSumExp",
+    ] {
+        let g = import(
+            &model(vec![
+                tensor("A", 11, &[], 9, f64s(&[3.])),
+                node(op, &["A"], "R", vec![]),
+                val(12, "R", 11, &[]),
+            ]),
+            &l,
+        )
+        .unwrap();
+        assert_eq!(
+            values(
+                &aixr_graph::execute(&g, &TensorSet::new(), &l).unwrap(),
+                "R"
+            ),
+            [3.]
+        );
+    }
+    // Actual all-axis empty attr semantics of v13 attribute-based reducers.
+    let g = import(
+        &model(vec![
+            tensor(
+                "A",
+                11,
+                &[2, 2, 2],
+                9,
+                f64s(&[1., 2., 3., 4., 5., 6., 7., 8.]),
+            ),
+            node(
+                "ReduceMean",
+                &["A"],
+                "R",
+                vec![attrs("axes", &[]), attr("keepdims", 0)],
+            ),
+            val(12, "R", 11, &[]),
+        ]),
+        &l,
+    )
+    .unwrap();
+    assert_eq!(
+        values(
+            &aixr_graph::execute(&g, &TensorSet::new(), &l).unwrap(),
+            "R"
+        ),
+        [4.5]
+    );
+    let g = import(
+        &model(vec![
+            tensor(
+                "A",
+                11,
+                &[2, 2, 2],
+                9,
+                f64s(&[1., 2., 3., 4., 5., 6., 7., 8.]),
+            ),
+            node(
+                "ReduceMax",
+                &["A"],
+                "R",
+                vec![attrs("axes", &[-1, 0]), attr("keepdims", 0)],
+            ),
+            val(12, "R", 11, &[2]),
+        ]),
+        &l,
+    )
+    .unwrap();
+    assert_eq!(
+        values(
+            &aixr_graph::execute(&g, &TensorSet::new(), &l).unwrap(),
+            "R"
+        ),
+        [6., 8.]
+    );
+    // Empty reduction lane native sum and logsumexp have spec identities.
+    let g = import(
+        &model(vec![
+            tensor("A", 11, &[2, 0], 9, vec![]),
+            tensor("axes", 7, &[1], 9, i64s(&[1])),
+            node("ReduceSum", &["A", "axes"], "S", vec![attr("keepdims", 0)]),
+            node(
+                "ReduceLogSumExp",
+                &["A"],
+                "L",
+                vec![attrs("axes", &[1]), attr("keepdims", 0)],
+            ),
+            val(12, "S", 11, &[2]),
+            val(12, "L", 11, &[2]),
+        ]),
+        &l,
+    )
+    .unwrap();
+    let r = aixr_graph::execute(&g, &TensorSet::new(), &l).unwrap();
+    assert_eq!(values(&r, "S"), [0.; 2]);
+    assert_eq!(values(&r, "L"), [f64::NEG_INFINITY; 2]);
+    for op in ["ReduceMean", "ReduceMax", "ReduceMin"] {
+        assert!(import(
+            &model(vec![
+                tensor("A", 11, &[2, 0], 9, vec![]),
+                node(
+                    op,
+                    &["A"],
+                    "R",
+                    vec![attrs("axes", &[1]), attr("keepdims", 0)]
+                ),
+                val(12, "R", 11, &[2])
+            ]),
+            &l
+        )
+        .is_err());
+        // Unreduced empty dimension gives no output elements; defined vacuity.
+        let g = import(
+            &model(vec![
+                tensor("A", 11, &[2, 0], 9, vec![]),
+                node(
+                    op,
+                    &["A"],
+                    "R",
+                    vec![attrs("axes", &[0]), attr("keepdims", 0)],
+                ),
+                val(12, "R", 11, &[0]),
+            ]),
+            &l,
+        )
+        .unwrap();
+        assert!(values(
+            &aixr_graph::execute(&g, &TensorSet::new(), &l).unwrap(),
+            "R"
+        )
+        .is_empty());
+    }
+    // Stable logs across values for which exp itself overflows.
+    let g = import(
+        &model(vec![
+            tensor("A", 11, &[2], 9, f64s(&[1000., 1001.])),
+            node("ReduceLogSumExp", &["A"], "R", vec![attr("keepdims", 0)]),
+            val(12, "R", 11, &[]),
+        ]),
+        &l,
+    )
+    .unwrap();
+    let actual = values(
+        &aixr_graph::execute(&g, &TensorSet::new(), &l).unwrap(),
+        "R",
+    )[0];
+    assert!((actual - (1001. + (-1f64).exp().ln_1p())).abs() < 1e-12);
+}
+#[test]
+fn clip_defaults_are_dtype_finite_extrema_and_explicit_bounds() {
+    let l = Limits::default();
+    for ty in [1, 11] {
+        let max = if ty == 1 {
+            f64::from(f32::MAX)
+        } else {
+            f64::MAX
+        };
+        let g = import(
+            &model(vec![
+                tensor(
+                    "A",
+                    ty,
+                    &[3],
+                    9,
+                    float_data(ty, &[f64::NEG_INFINITY, 3., f64::INFINITY]),
+                ),
+                node("Clip", &["A"], "R", vec![]),
+                val(12, "R", ty, &[3]),
+            ]),
+            &l,
+        )
+        .unwrap();
+        assert_eq!(
+            values(
+                &aixr_graph::execute(&g, &TensorSet::new(), &l).unwrap(),
+                "R"
+            ),
+            [-max, 3., max]
+        );
+    }
+}
+#[test]
+fn malformed_reduction_and_clip_contracts_are_rejected() {
+    let l = Limits::default();
+    let fail = |op: &str, ins: &[&str], extra: Vec<Enc>, mut initializers: Vec<Enc>| {
+        initializers.insert(0, val(11, "A", 11, &[2, 3]));
+        initializers.extend([node(op, ins, "R", extra), val(12, "R", 11, &[2, 3])]);
+        assert!(import(&model(initializers), &l).is_err(), "{op} {ins:?}");
+    };
+    fail("ReduceSum", &["A"], vec![attrs("axes", &[1])], vec![]);
+    fail(
+        "ReduceSum",
+        &["A"],
+        vec![attr("noop_with_empty_axes", 2)],
+        vec![],
+    );
+    fail(
+        "ReduceMean",
+        &["A"],
+        vec![attr("noop_with_empty_axes", 1)],
+        vec![],
+    );
+    fail("ReduceMean", &["A"], vec![attr("keepdims", -1)], vec![]);
+    fail("ReduceMax", &["A"], vec![attr("axes", 1)], vec![]);
+    fail("ReduceMin", &["A"], vec![attrs("axes", &[1, -1])], vec![]);
+    fail("ReduceLogSumExp", &["A"], vec![attrs("axes", &[2])], vec![]);
+    fail(
+        "ReduceSum",
+        &["A", "axes"],
+        vec![],
+        vec![tensor("axes", 7, &[2], 9, i64s(&[1, -1]))],
+    );
+    fail(
+        "ReduceSum",
+        &["A", "axes"],
+        vec![],
+        vec![tensor("axes", 11, &[1], 9, f64s(&[1.]))],
+    );
+    fail("ReduceSum", &["", "A"], vec![], vec![]);
+    fail("ReduceSum", &["A", "", ""], vec![], vec![]);
+    fail("ReduceMean", &["A", ""], vec![], vec![]);
+    fail("Clip", &["A", "A"], vec![], vec![]);
+    fail(
+        "Clip",
+        &["A", "lo"],
+        vec![],
+        vec![tensor("lo", 11, &[1], 9, f64s(&[-1.]))],
+    );
+    fail(
+        "Clip",
+        &["A", "lo"],
+        vec![],
+        vec![tensor("lo", 1, &[], 9, f32s(&[-1.]))],
+    );
+    fail(
+        "Clip",
+        &["A", "lo", "hi"],
+        vec![],
+        vec![
+            tensor("lo", 11, &[], 9, f64s(&[2.])),
+            tensor("hi", 11, &[], 9, f64s(&[1.])),
+        ],
+    );
+    fail(
+        "Clip",
+        &["A", "lo"],
+        vec![],
+        vec![tensor("lo", 11, &[], 9, f64s(&[f64::NAN]))],
+    );
+    fail("Clip", &["A"], vec![attr("min", 0)], vec![]);
+    fail("Max", &["A", "A", "A"], vec![], vec![]);
+    fail("Min", &["A"], vec![], vec![]);
+}
+#[test]
+fn reduction_cli_and_optional_actual_ort_reference() {
+    use std::{fs, process::Command};
+    let path = std::env::temp_dir().join(format!("aixr-onnx-reduction-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let bin = env!("CARGO_BIN_EXE_aixr-onnx");
+    for ty in [1, 11] {
+        let source = path.join(format!("reduction-{ty}.onnx"));
+        let native = path.join(format!("reduction-{ty}.json"));
+        let input = path.join(format!("input-{ty}.json"));
+        fs::write(&source, reductions_fixture(ty)).unwrap();
+        fs::write(&input, serde_json::to_vec(&reduction_input(ty)).unwrap()).unwrap();
+        let r = Command::new(bin)
+            .arg("import")
+            .arg(&source)
+            .arg(&native)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let r = Command::new(bin)
+            .arg("run")
+            .arg(&source)
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert_eq!(json["outputs"]["S"]["data"], serde_json::json!([2., 5.]));
+        assert_eq!(
+            json["outputs"]["C"]["data"],
+            serde_json::json!([1., -1., 3., 4., -1., 4.])
+        );
+        if let Some(refcli) = std::env::var_os("AIXR_ONNX_ORT_REDUCTION") {
+            let r = Command::new(&refcli)
+                .arg(&source)
+                .arg(ty.to_string())
+                .output()
+                .unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            let output = String::from_utf8(r.stdout).unwrap();
+            assert!(output.contains("PARITY PASS"));
+            println!("{output}");
+        }
+    }
+    fs::remove_dir_all(path).unwrap();
+}

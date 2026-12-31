@@ -8,12 +8,14 @@ mod case;
 mod compare;
 mod measure;
 mod oracle;
+mod profile;
 mod report;
 
 pub use case::{Config, PreparedCase, Workload};
 pub use compare::{compare, Comparison};
 pub use measure::{run_benchmark, run_conformance, TimingStats};
 pub use oracle::{elementwise_chain_f64, matmul_f64, row_sum_f64};
+pub use profile::{measure_cpu_profile, CpuProfileObservation, ProfileConfig};
 pub use report::{BenchmarkReport, ConformanceReport, MemoryEstimate};
 
 use std::fmt;

@@ -9,6 +9,7 @@ pub enum CpuError {
     Allocation { elements: usize },
     WorkerSpawn(String),
     WorkerPanic,
+    Cancelled,
     InternalShape(String),
 }
 pub type Result<T> = std::result::Result<T, CpuError>;
@@ -30,6 +31,7 @@ impl fmt::Display for CpuError {
             }
             Self::WorkerSpawn(e) => write!(f, "could not spawn matrix worker: {e}"),
             Self::WorkerPanic => f.write_str("matrix worker panicked"),
+            Self::Cancelled => f.write_str("resident GEMM cancelled"),
             Self::InternalShape(s) => write!(f, "invalid internal matrix slice: {s}"),
         }
     }

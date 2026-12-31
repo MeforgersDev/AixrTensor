@@ -7,6 +7,9 @@ use crate::{
     execute::{RunReport, VulkanAdapterReport},
     schema::{Graph, Limits, TensorSet},
     staging::{StagingJobTrace, StagingPoolConfig, StagingPoolPurge, StagingPoolSnapshot},
+    suballocation::{
+        SuballocationConfig, SuballocationJobTrace, SuballocationPurge, SuballocationSnapshot,
+    },
 };
 use aixr_vulkan::{
     AdapterPolicy, AdapterSelector, ExecutionStats, GpuBuffer, MemoryBudget, MemoryUsage,
@@ -130,6 +133,8 @@ pub struct SessionJob {
     pub counters_delta: Option<StatsSnapshot>,
     pub staging: StagingJobTrace,
     pub device_pool: DevicePoolJobTrace,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suballocation: Option<SuballocationJobTrace>,
     pub cache: CacheReport,
 }
 #[derive(Debug, Serialize)]
@@ -137,10 +142,12 @@ pub struct SessionStatistics {
     pub adapter: VulkanAdapterReport,
     /// Process-local native context identity, never a raw Vulkan handle.
     pub native_session_id: u64,
-    /// Actual buffer allocations, not device heap capacity or process RSS.
+    /// Actual VkDeviceMemory backing, not device heap capacity or process RSS.
     pub memory: SessionMemoryReport,
     pub staging: StagingPoolSnapshot,
     pub device_pool: DevicePoolSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suballocation: Option<SuballocationSnapshot>,
     pub state: SessionState,
     pub terminal_reason: Option<String>,
     pub jobs_started: u64,
@@ -398,6 +405,10 @@ struct Inner {
 pub struct VulkanGraphSession {
     inner: Mutex<Inner>,
 }
+enum AllocationMode {
+    WholeBuffers(DevicePoolConfig),
+    SharedBlocks(SuballocationConfig),
+}
 impl VulkanGraphSession {
     /// Explicit nonzero device UUID required. Optional expected ordinal is
     /// verified atomically on the actual creation handle by the backend.
@@ -462,6 +473,46 @@ impl VulkanGraphSession {
         staging_pool: StagingPoolConfig,
         device_pool: DevicePoolConfig,
     ) -> Result<Self> {
+        Self::open_configured(
+            selector,
+            allow_software,
+            cache_bytes,
+            max_cache_entries,
+            budget,
+            staging_pool,
+            AllocationMode::WholeBuffers(device_pool),
+        )
+    }
+    /// Use native shared VkDeviceMemory blocks in the same persistent graph
+    /// executor, with independent staging and constant-cache limits.
+    pub fn open_with_suballocation(
+        selector: SessionSelector,
+        allow_software: bool,
+        cache_bytes: usize,
+        max_cache_entries: usize,
+        budget: MemoryBudget,
+        staging_pool: StagingPoolConfig,
+        suballocation: SuballocationConfig,
+    ) -> Result<Self> {
+        Self::open_configured(
+            selector,
+            allow_software,
+            cache_bytes,
+            max_cache_entries,
+            budget,
+            staging_pool,
+            AllocationMode::SharedBlocks(suballocation),
+        )
+    }
+    fn open_configured(
+        selector: SessionSelector,
+        allow_software: bool,
+        cache_bytes: usize,
+        max_cache_entries: usize,
+        budget: MemoryBudget,
+        staging_pool: StagingPoolConfig,
+        mode: AllocationMode,
+    ) -> Result<Self> {
         if max_cache_entries > 4096 {
             return Err(E::Limit("resident cache entry cap".into()));
         }
@@ -476,13 +527,22 @@ impl VulkanGraphSession {
                 AdapterSelector::ExpectedUuid { index, uuid }
             }
         };
-        let backend = VulkanBackend::open_with_allocation_pools(
-            backend_selector,
-            policy,
-            budget,
-            staging_pool.into(),
-            device_pool.into(),
-        )
+        let backend = match mode {
+            AllocationMode::WholeBuffers(device_pool) => VulkanBackend::open_with_allocation_pools(
+                backend_selector,
+                policy,
+                budget,
+                staging_pool.into(),
+                device_pool.into(),
+            ),
+            AllocationMode::SharedBlocks(config) => VulkanBackend::open_with_suballocation(
+                backend_selector,
+                policy,
+                budget,
+                staging_pool.into(),
+                config.into(),
+            ),
+        }
         .map_err(|e| match e {
             aixr_vulkan::Error::InvalidAdapterUuid
             | aixr_vulkan::Error::AdapterUuidNotFound(_)
@@ -532,6 +592,11 @@ impl VulkanGraphSession {
     pub fn purge_device_pool(&self) -> Result<DevicePoolPurge> {
         Ok(self.lock()?.backend.purge_device_pool().into())
     }
+    /// Explicit shared-block purge retires blocks containing resident
+    /// constants; those VkBuffers remain live and readable.
+    pub fn purge_suballocation(&self) -> Result<Option<SuballocationPurge>> {
+        Ok(self.lock()?.backend.purge_suballocation().map(Into::into))
+    }
     pub fn memory_usage(&self) -> Result<MemoryUsage> {
         Ok(self.lock()?.backend.memory_usage())
     }
@@ -543,6 +608,7 @@ impl VulkanGraphSession {
             memory: inner.backend.memory_usage().into(),
             staging: inner.backend.staging_pool_usage().into(),
             device_pool: inner.backend.device_pool_usage().into(),
+            suballocation: inner.backend.suballocation_usage().map(Into::into),
             state: if inner.terminal_reason.is_some() {
                 SessionState::Terminal
             } else {
@@ -579,6 +645,7 @@ impl VulkanGraphSession {
             inner.cache.clear();
             inner.backend.purge_staging_pool();
             inner.backend.purge_device_pool();
+            inner.backend.purge_suballocation();
             return Err(E::Execution {
                 node: "Vulkan session terminal".into(),
                 detail: e.to_string(),
@@ -592,6 +659,10 @@ impl VulkanGraphSession {
         let before = StatsSnapshot::from(inner.backend.stats());
         let staging_before = StagingPoolSnapshot::from(inner.backend.staging_pool_usage());
         let device_pool_before = DevicePoolSnapshot::from(inner.backend.device_pool_usage());
+        let suballocation_before = inner
+            .backend
+            .suballocation_usage()
+            .map(SuballocationSnapshot::from);
         let start = Instant::now();
         let device = format!("vulkan:{}", inner.backend.info().index);
         let Inner { backend, cache, .. } = &mut *inner;
@@ -635,10 +706,24 @@ impl VulkanGraphSession {
         let device_pool_delta = device_pool_after
             .counters
             .checked_delta(device_pool_before.counters);
+        let suballocation_delta = match (
+            suballocation_before,
+            inner
+                .backend
+                .suballocation_usage()
+                .map(SuballocationSnapshot::from),
+        ) {
+            (Some(before), Some(after)) => after.counters.checked_delta(before.counters).map(Some),
+            (None, None) => Ok(None),
+            _ => Err(E::Validation(
+                "Vulkan suballocation mode changed within a session".into(),
+            )),
+        };
         if let Err(e) = staging_delta
             .as_ref()
             .map(|_| ())
             .and(device_pool_delta.as_ref().map(|_| ()))
+            .and(suballocation_delta.as_ref().map(|_| ()))
         {
             inner.terminal_reason = Some(e.to_string());
             inner.cache.clear();
@@ -649,6 +734,7 @@ impl VulkanGraphSession {
         if inner.terminal_reason.is_some() {
             inner.backend.purge_staging_pool();
             inner.backend.purge_device_pool();
+            inner.backend.purge_suballocation();
         }
         let staging_after = StagingPoolSnapshot::from(inner.backend.staging_pool_usage());
         let staging = StagingJobTrace {
@@ -668,6 +754,16 @@ impl VulkanGraphSession {
                 .checked_delta(device_pool_before.counters)
                 .ok(),
         };
+        let suballocation = suballocation_before.and_then(|before| {
+            inner.backend.suballocation_usage().map(|usage| {
+                let after = SuballocationSnapshot::from(usage);
+                SuballocationJobTrace {
+                    before,
+                    after,
+                    delta: after.counters.checked_delta(before.counters).ok(),
+                }
+            })
+        });
         let (status, report, error) = match result {
             Ok(report) if inner.terminal_reason.is_none() => {
                 (JobStatus::Completed, Some(report), None)
@@ -703,6 +799,7 @@ impl VulkanGraphSession {
             counters_delta: delta,
             staging,
             device_pool,
+            suballocation,
             cache: cache_report,
         })
     }
