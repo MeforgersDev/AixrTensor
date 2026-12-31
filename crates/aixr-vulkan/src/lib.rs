@@ -17,6 +17,7 @@ mod memory;
 mod pipeline;
 mod quantized;
 mod spatial;
+mod staging_pool;
 mod transfer;
 
 pub use backend::{
@@ -35,4 +36,5 @@ pub use quantized::GpuQuantizedWeights;
 pub use spatial::{
     preflight_conv2d, preflight_pool2d, Conv2dOptions, Pool2dOptions, PoolKind, SpatialWorkLimit,
 };
+pub use staging_pool::{StagingPoolConfig, StagingPoolPurge, StagingPoolUsage};
 pub use transfer::{TransferAdapter, TransferBudget, TransferPath, TransferReport};

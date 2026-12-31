@@ -234,6 +234,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-pipeline-capi"
+version = "0.1.0"
+dependencies = [
+ "aixr-graph",
+ "aixr-pipeline-runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aixr-pipeline-runtime"
 version = "0.1.0"
 dependencies = [
@@ -272,6 +282,7 @@ dependencies = [
  "aixr-execution-plan",
  "aixr-graph",
  "aixr-memory",
+ "aixr-typed-graph",
  "aixr-vulkan",
  "serde_json",
 ]

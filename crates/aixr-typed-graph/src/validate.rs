@@ -88,8 +88,16 @@ fn arity(op: &Op) -> usize {
         | IntegerMatmul { .. }
         | Compare { .. }
         | Logical { .. }
-        | Gather { .. } => 2,
-        IntegerScatterAdd { .. } | FloatScatterAdd { .. } | ScatterSet { .. } => 3,
+        | Gather { .. }
+        | IndexSelect { .. }
+        | GatherAxis { .. }
+        | GatherNd { .. } => 2,
+        IntegerScatterAdd { .. }
+        | FloatScatterAdd { .. }
+        | ScatterSet { .. }
+        | IntegerScatterNdAdd { .. }
+        | FloatScatterNdAdd { .. }
+        | ScatterNdSet { .. } => 3,
         _ => 1,
     }
 }
@@ -297,6 +305,50 @@ fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
                 return Err(bad("unsupported explicit cast mode/dtype pair"));
             }
             (a.shape.clone(), *to)
+        }
+        IndexSelect { axis } | GatherAxis { axis } => {
+            let b = args[1];
+            if b.dtype != DType::I64 {
+                return Err(bad("indices must be I64"));
+            }
+            if matches!(op, IndexSelect { .. }) && b.shape.len() != 1 {
+                return Err(bad("index_select requires rank-one indices"));
+            }
+            (
+                aixr_integer::axis_gather_shape(&a.shape, *axis, &b.shape)?,
+                dt,
+            )
+        }
+        GatherNd { batch_dims } => {
+            let b = args[1];
+            if b.dtype != DType::I64 {
+                return Err(bad("indices must be I64"));
+            }
+            (
+                aixr_integer::nd_gather_shape(&a.shape, &b.shape, *batch_dims)?,
+                dt,
+            )
+        }
+        IntegerScatterNdAdd { batch_dims, .. }
+        | FloatScatterNdAdd { batch_dims }
+        | ScatterNdSet { batch_dims } => {
+            let b = args[1];
+            let c = args[2];
+            if b.dtype != DType::I64 || c.dtype != dt {
+                return Err(bad("coordinate scatter dtype mismatch"));
+            }
+            if !(match op {
+                IntegerScatterNdAdd { .. } => dt.is_integer(),
+                FloatScatterNdAdd { .. } => dt.is_float(),
+                ScatterNdSet { .. } => true,
+                _ => false,
+            }) {
+                return Err(bad("coordinate scatter operator dtype mismatch"));
+            }
+            if c.shape != aixr_integer::nd_gather_shape(&a.shape, &b.shape, *batch_dims)? {
+                return Err(bad("coordinate scatter update shape mismatch"));
+            }
+            (a.shape.clone(), dt)
         }
         Gather { axis } => {
             let b = args[1];

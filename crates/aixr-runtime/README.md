@@ -206,3 +206,85 @@ This is not physical free VRAM, total process memory, or a driver-wide limit.
 The strict graph backend now lowers native indexed operations and logical
 views, with distinct metadata-upload and scalar-validation-readback
 counters. See [graph capabilities](../aixr-graph/CAPABILITIES.md).
+
+## Native typed CPU sessions inside Runtime
+
+The typed graph path uses the same existing Runtime instance, registered CPU
+DeviceId, SessionId table, scheduler mutex, global admission caps, and shared
+host BufferPool. It is not a second Runtime or F64 conversion layer.
+aixr_runtime::typed_graph re-exports the explicitly typed graph dialect
+(I32/I64/U8/Bool/F32/F64); native persistent TypedSession workers execute
+the validated graph. Only the registered native CPU device is supported;
+Vulkan and prepared CPU arena execution are not routed/fallen back to.
+Use ordinary submit_graph exclusively for ordinary float sessions.
+
+Typical lifecycle:
+
+    let owner = runtime.open_typed_session(runtime.cpu_device(), &graph, &limits, config)?;
+    let job = runtime.reserve_typed_job(owner)?;
+    let result = runtime.execute_typed_job(owner, job, external)?;
+    runtime.close_session(owner)?;
+
+open_typed_session checks configured runtime shape/count/total element
+limits and typed graph limits, plus per-graph logical byte estimate. Typed
+limits do not implement the floating graph scalar-work estimator. Worker
+count across all typed sessions (including retiring pools) is bounded by
+RuntimeConfig.workers; typed worker pools are separate from existing float
+dispatcher workers, not a combined hardware thread cap.
+
+reserve_typed_job obtains a monotonic runtime/session-scoped TypedJobId
+and actual host-pool admission reservation (logical native values, external
+inputs and returned output estimate). Reservation is not memory backing for
+typed tensors, not RSS. Native typed session itself also validates inputs
+and enforces its own logical/job limits. Global max_inflight and max_events
+are shared across float and typed work; typed session limits bound pending
+and running typed reservations. Typed output is returned as owned
+JobReport directly, not stored in float output handles; it is outside
+in-flight reservation after delivery. Caller controls retained outputs.
+
+execute_typed_job is synchronous, consumes the reserved handle on execution
+completion, and preserves exact typed payloads. Concurrent caller threads
+can run multiple reservations against the same persistent session, without
+holding the runtime scheduler lock during native execution. No separate
+asynchronous submission thread or retained typed output queue is claimed.
+typed_job_status reports Reserved/Running and cancellation flag while
+handle is live. Cancel is cooperative; reserved jobs can be cancelled then
+executed (returns error) or released. Paused dispatch rejects execution
+without consuming the reservation; reserve itself is allowed. An ordinary
+float event cannot be used as a typed job ID. Foreign or stale IDs reject.
+
+close_session invalidates typed handles, removes pending reservations and
+requests running cancellations. Running jobs drain before ownership retires;
+the worker pool is dropped/joined outside the scheduler lock, retirement
+is counted even during teardown. Shutdown waits for typed running jobs and
+worker retirement. TypedRuntimeStats shows typed sessions, reservations,
+running work, logical bytes and outcomes; typed_session_stats snapshots the
+persistent executor. Existing RuntimeStats and device_queue_stats describe
+legacy float work only, except shared session/pool counts. Typed completed/
+failed/cancelled counters are terminal execution outcomes; unused reservation
+release/close is not executed work.
+
+Tests verify actual concurrent execution and persistent worker identity,
+I64 exactness above 2^53 and at INT64_MAX, Bool outputs, shared ordinary/typed
+admission, stale/foreign ownership, paused work, invalid/overflow cleanup,
+pre-cancellation and closing a running million-element typed graph. No
+conversion to floating graph or external tensor engine.
+
+### Reference comparison
+
+Actual ONNX Runtime checkout
+https://github.com/microsoft/onnxruntime pinned
+f217402897f40ebba457e2421bc0a4702771968e, MIT repository LICENSE.
+onnxruntime/core/session/inference_session.cc::InferenceSession::Initialize
+(1797) prepares the reusable session; InferenceSession::Run (2663 onward)
+accepts OrtValue feeds/fetches, tracks concurrent runs and session thread
+pool spinning. Our Runtime owns prepared typed sessions and accepts owned
+typed inputs, using persistent native TypedSession workers and explicit
+reservation handles. onnxruntime/core/session/onnxruntime_c_api.cc::
+OrtApis::CreateSession (721), CreateSessionFromArray (733), calls to
+session->Run (815 onward) embody explicit session creation/run ownership.
+GetTensorMutableData (1079) exposes typed tensor data; this path returns
+owned typed Rust data. RunOptionsSetTerminate/UnsetTerminate API table
+(2702/2703) reflects cancellation requests; native typed executor checks
+its cooperative token instead. No upstream code copied or ORT API/model
+compatibility claim; external ORT execution **NOT_RUN** for this dialect.

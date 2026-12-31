@@ -257,6 +257,77 @@ fn join(args: &[&Value], axis: usize, stack: bool) -> Result<Value> {
         Value::Bool(_) => typed!(Bool, BoolTensor),
     })
 }
+fn float_gather_plan(x: &Tensor, plan: &aixr_integer::IndexPlan) -> Result<Tensor> {
+    let flat = x.contiguous()?.reshape(&[x.numel()])?;
+    let selected = ops::index_select(&flat, 0, &plan.flat_indices()?)?;
+    Ok(selected.reshape(plan.output_shape())?)
+}
+fn float_scatter_plan(
+    x: &Tensor,
+    y: &Tensor,
+    plan: &aixr_integer::IndexPlan,
+    add: bool,
+) -> Result<Tensor> {
+    let ix = plan.flat_indices()?;
+    if add {
+        let xflat = x.contiguous()?.reshape(&[x.numel()])?;
+        let yflat = y.contiguous()?.reshape(&[y.numel()])?;
+        return Ok(ops::scatter_add(&xflat, 0, &ix, &yflat)?.reshape(x.shape())?);
+    }
+    Ok(match x.dtype() {
+        aixr_core::DType::F32 => {
+            let mut out = x.to_vec_f32()?;
+            let updates = y.to_vec_f32()?;
+            for (i, v) in ix.into_iter().zip(updates) {
+                out[i] = v;
+            }
+            Tensor::from_f32(out, x.shape())?
+        }
+        aixr_core::DType::F64 => {
+            let mut out = x.to_vec_f64()?;
+            let updates = y.to_vec_f64()?;
+            for (i, v) in ix.into_iter().zip(updates) {
+                out[i] = v;
+            }
+            Tensor::from_f64(out, x.shape())?
+        }
+    })
+}
+fn gather_plan(a: &Value, p: &aixr_integer::IndexPlan) -> Result<Value> {
+    Ok(match a {
+        Value::Float(x) => Value::Float(float_gather_plan(x, p)?),
+        Value::I32(x) => Value::I32(p.gather(x)?),
+        Value::I64(x) => Value::I64(p.gather(x)?),
+        Value::U8(x) => Value::U8(p.gather(x)?),
+        Value::Bool(x) => Value::Bool(p.gather(x)?),
+    })
+}
+fn scatter_plan(
+    a: &Value,
+    b: &Value,
+    p: &aixr_integer::IndexPlan,
+    overflow: Option<aixr_integer::OverflowPolicy>,
+) -> Result<Value> {
+    macro_rules! integral {
+        ($x:ident,$y:ident,$v:ident) => {
+            Value::$v(if let Some(policy) = overflow {
+                p.scatter_add($x, $y, policy)?
+            } else {
+                p.scatter_set($x, $y)?
+            })
+        };
+    }
+    Ok(match (a, b) {
+        (Value::I32(x), Value::I32(y)) => integral!(x, y, I32),
+        (Value::I64(x), Value::I64(y)) => integral!(x, y, I64),
+        (Value::U8(x), Value::U8(y)) => integral!(x, y, U8),
+        (Value::Bool(x), Value::Bool(y)) if overflow.is_none() => Value::Bool(p.scatter_set(x, y)?),
+        (Value::Float(x), Value::Float(y)) if overflow.is_none() => {
+            Value::Float(float_scatter_plan(x, y, p, false)?)
+        }
+        _ => return Err(mismatch()),
+    })
+}
 fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
     use Op::*;
     let a = args[0];
@@ -383,6 +454,34 @@ fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
             crate::BoolReduce::Any => bools(a)?.any(axis)?,
         }),
         Cast { to, mode } => cast(a, to, mode)?,
+        IndexSelect { axis } | GatherAxis { axis } => {
+            let plan = aixr_integer::axis_index_plan(a.shape(), axis, ids(args[1])?)?;
+            gather_plan(a, &plan)?
+        }
+        GatherNd { batch_dims } => {
+            let plan = aixr_integer::nd_index_plan(a.shape(), ids(args[1])?, batch_dims)?;
+            gather_plan(a, &plan)?
+        }
+        IntegerScatterNdAdd {
+            batch_dims,
+            overflow,
+        } => {
+            let plan = aixr_integer::nd_index_plan(a.shape(), ids(args[1])?, batch_dims)?;
+            scatter_plan(a, args[2], &plan, Some(overflow.native()))?
+        }
+        FloatScatterNdAdd { batch_dims } => {
+            let plan = aixr_integer::nd_index_plan(a.shape(), ids(args[1])?, batch_dims)?;
+            Value::Float(float_scatter_plan(
+                floats(a)?,
+                floats(args[2])?,
+                &plan,
+                true,
+            )?)
+        }
+        ScatterNdSet { batch_dims } => {
+            let plan = aixr_integer::nd_index_plan(a.shape(), ids(args[1])?, batch_dims)?;
+            scatter_plan(a, args[2], &plan, None)?
+        }
         Gather { axis } => {
             let ix = ids(args[1])?;
             match a {

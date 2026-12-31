@@ -155,6 +155,7 @@ impl Job {
 }
 #[derive(Default)]
 struct State {
+    typed: crate::typed::TypedState,
     shutdown: bool,
     paused: bool,
     next_session: u64,
@@ -484,6 +485,11 @@ impl Runtime {
                 return Err(Error::Shutdown);
             }
             self.shared.session(&s, session)?;
+            if s.typed.owners.contains_key(&session) {
+                return Err(Error::GraphUnsupported(
+                    "typed session requires typed graph API".into(),
+                ));
+            }
             if device.runtime != self.id() {
                 return Err(Error::ForeignHandle);
             }
@@ -493,7 +499,7 @@ impl Runtime {
                 })?;
 
             let c = &self.shared.config;
-            if s.inflight >= c.max_inflight {
+            if s.inflight + s.typed.jobs.len() >= c.max_inflight {
                 return Err(Error::Busy {
                     resource: "global inflight",
                     limit: c.max_inflight,
@@ -512,7 +518,7 @@ impl Runtime {
                     limit: c.max_session_inflight,
                 });
             }
-            if s.events.len() >= c.max_events {
+            if s.events.len() + s.typed.jobs.len() >= c.max_events {
                 return Err(Error::Busy {
                     resource: "event record",
                     limit: c.max_events,
@@ -736,8 +742,14 @@ impl Runtime {
     pub fn close_session(&self, session: SessionId) -> Result<()> {
         let mut s = self.shared.lock();
         self.shared.session(&s, session)?;
-        close_locked(&self.shared, &mut s, session);
+        let typed = if s.typed.owners.contains_key(&session) {
+            close_typed_locked(&mut s, session)
+        } else {
+            close_locked(&self.shared, &mut s, session);
+            None
+        };
         drop(s);
+        retire_typed(&self.shared, typed);
         self.shared.wake.notify_all();
         Ok(())
     }
@@ -806,7 +818,8 @@ impl Runtime {
             || s.outputs.len() + reserved > self.shared.config.max_output_handles
             || s.events.len() > self.shared.config.max_events
             || s.sessions.len() > self.shared.config.max_sessions
-            || inflight > self.shared.config.max_inflight
+            || inflight + s.typed.jobs.len() > self.shared.config.max_inflight
+            || s.events.len() + s.typed.jobs.len() > self.shared.config.max_events
         {
             return Err(Error::Internal("resource table count mismatch"));
         }
@@ -834,6 +847,24 @@ impl Runtime {
                 return Err(Error::Internal("queue event mismatch"));
             }
         }
+        if s.typed.workers() > self.shared.config.workers
+            || s.typed
+                .owners
+                .iter()
+                .any(|(id, _)| !s.sessions.contains_key(id))
+            || s.typed.jobs.iter().any(|(id, j)| {
+                let owner = SessionId {
+                    runtime: id.runtime,
+                    seq: id.session,
+                };
+                !s.typed.owners.contains_key(&owner)
+                    || s.sessions
+                        .get(&owner)
+                        .is_none_or(|r| !r.open && j.phase != crate::TypedJobPhase::Running)
+            })
+        {
+            return Err(Error::Internal("typed resource table mismatch"));
+        }
         self.shared.pool.validate_accounting()?;
         Ok(())
     }
@@ -846,11 +877,24 @@ impl Runtime {
             .iter()
             .filter_map(|(id, r)| r.open.then_some(*id))
             .collect();
+        let mut typed = Vec::new();
         for session in sessions {
-            close_locked(&self.shared, &mut s, session);
+            if s.typed.owners.contains_key(&session) {
+                typed.extend(close_typed_locked(&mut s, session));
+            } else {
+                close_locked(&self.shared, &mut s, session);
+            }
         }
         drop(s);
+        for owner in typed {
+            retire_typed(&self.shared, Some(owner));
+        }
         self.shared.wake.notify_all();
+        let mut s = self.shared.lock();
+        while !s.typed.jobs.is_empty() || s.typed.retiring_workers != 0 {
+            s = self.shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(s);
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         for h in workers.drain(..) {
             let _ = h.join();
@@ -1038,6 +1082,386 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
     }
 }
 
+// These methods intentionally reuse the same State lock as the floating graph
+// path. Native TypedSession work and teardown occur outside that lock.
+impl Runtime {
+    /// Create a persistent native CPU typed session. Uses one regular owner
+    /// slot and a bounded separate typed worker pool; no F64 coercion.
+    pub fn open_typed_session(
+        &self,
+        device: DeviceId,
+        graph: &aixr_typed_graph::Graph,
+        limits: &aixr_typed_graph::Limits,
+        config: aixr_typed_graph::SessionConfig,
+    ) -> Result<SessionId> {
+        if device.runtime != self.id() {
+            return Err(Error::ForeignHandle);
+        }
+        if device != self.cpu_device() {
+            return Err(Error::UnsupportedDevice(
+                "typed graph supports registered native CPU only".into(),
+            ));
+        }
+        let c = &self.shared.config;
+        if config.workers.workers == 0
+            || config.workers.workers > c.workers
+            || config.max_inflight_jobs > c.max_session_inflight
+            || config.max_inflight_logical_bytes > c.host_pool.budget_bytes
+        {
+            return Err(Error::InvalidConfig(
+                "typed session exceeds runtime worker/job/byte limits",
+            ));
+        }
+        // Validate before allocating workers; keep the final admission check
+        // in the scheduler lock to avoid racing other session creation.
+        if c.prepared_cpu.is_some() {
+            return Err(Error::GraphUnsupported(
+                "typed graphs do not use prepared CPU arena".into(),
+            ));
+        }
+        if graph.inputs.len() > c.graph_limits.max_inputs
+            || graph.nodes.len() > c.graph_limits.max_nodes
+            || graph.outputs.len() > c.graph_limits.max_outputs
+        {
+            return Err(Error::GraphValidation(
+                "typed graph exceeds runtime graph count limits".into(),
+            ));
+        }
+        let validated = aixr_typed_graph::validate(graph, limits)
+            .map_err(|e| Error::GraphValidation(e.to_string()))?;
+        let mut total_elements = 0usize;
+        for v in validated.values().values() {
+            if v.shape.len() > c.graph_limits.max_rank
+                || v.shape.iter().any(|&d| d > c.graph_limits.max_dim)
+                || v.elements > c.graph_limits.max_elements
+            {
+                return Err(Error::GraphValidation(
+                    "typed graph exceeds runtime shape limits".into(),
+                ));
+            }
+            total_elements = total_elements
+                .checked_add(v.elements)
+                .ok_or(Error::Overflow)?;
+        }
+        if total_elements > c.graph_limits.max_total_elements {
+            return Err(Error::GraphValidation(
+                "typed graph exceeds runtime total element limit".into(),
+            ));
+        }
+        if validated.total_logical_bytes() > c.max_graph_logical_bytes {
+            return Err(Error::Busy {
+                resource: "typed graph logical byte estimate",
+                limit: c.max_graph_logical_bytes,
+            });
+        }
+        let mut s = self.shared.lock();
+        if s.shutdown {
+            return Err(Error::Shutdown);
+        }
+        if s.sessions.len() >= c.max_sessions {
+            return Err(Error::Busy {
+                resource: "session",
+                limit: c.max_sessions,
+            });
+        }
+        if s.typed
+            .workers()
+            .checked_add(config.workers.workers)
+            .ok_or(Error::Overflow)?
+            > c.workers
+        {
+            return Err(Error::Busy {
+                resource: "typed worker",
+                limit: c.workers,
+            });
+        }
+        let id = SessionId {
+            runtime: self.id(),
+            seq: s.next_session,
+        };
+        let next = s.next_session.checked_add(1).ok_or(Error::Overflow)?;
+        let executor = aixr_typed_graph::TypedSession::new(graph, limits, config)
+            .map_err(|e| Error::GraphValidation(e.to_string()))?;
+        s.next_session = next;
+        s.sessions.insert(
+            id,
+            SessionRecord {
+                open: true,
+                inflight: 0,
+            },
+        );
+        s.typed.owners.insert(
+            id,
+            crate::typed::TypedOwner {
+                executor: Arc::new(executor),
+                workers: config.workers.workers,
+            },
+        );
+        Ok(id)
+    }
+    /// Reserve a job identity and logical host-pool charge. Caller may
+    /// cancel or release it before running. No input has been consumed.
+    pub fn reserve_typed_job(&self, session: SessionId) -> Result<crate::TypedJobId> {
+        let mut s = self.shared.lock();
+        if s.shutdown {
+            return Err(Error::Shutdown);
+        }
+        self.shared.session(&s, session)?;
+        let c = &self.shared.config;
+        let owner = s
+            .typed
+            .owners
+            .get(&session)
+            .ok_or_else(|| Error::GraphUnsupported("not a typed session".into()))?;
+        let max = owner.executor.config().max_inflight_jobs;
+        if s.typed.count(session) >= max {
+            return Err(Error::Busy {
+                resource: "typed session inflight",
+                limit: max,
+            });
+        }
+        if s.inflight + s.typed.jobs.len() >= c.max_inflight {
+            return Err(Error::Busy {
+                resource: "global inflight",
+                limit: c.max_inflight,
+            });
+        }
+        if s.events.len() + s.typed.jobs.len() >= c.max_events {
+            return Err(Error::Busy {
+                resource: "event record",
+                limit: c.max_events,
+            });
+        }
+        let bytes = owner.executor.reservation().total_bytes;
+        let total = bytes
+            .checked_mul(s.typed.count(session) + 1)
+            .ok_or(Error::Overflow)?;
+        if total > owner.executor.config().max_inflight_logical_bytes {
+            return Err(Error::Busy {
+                resource: "typed session logical bytes",
+                limit: owner.executor.config().max_inflight_logical_bytes,
+            });
+        }
+        let reservation = self.shared.pool.reserve(Request::new(bytes, 1))?;
+        let id = crate::TypedJobId {
+            runtime: self.id(),
+            session: session.seq,
+            seq: s.typed.next_job,
+        };
+        s.typed.next_job = s.typed.next_job.checked_add(1).ok_or(Error::Overflow)?;
+        s.typed.jobs.insert(
+            id,
+            crate::typed::TypedJob {
+                phase: crate::TypedJobPhase::Reserved,
+                cancel: aixr_typed_graph::CancellationToken::new(),
+                logical_bytes: bytes,
+                _reservation: reservation,
+            },
+        );
+        Ok(id)
+    }
+    pub fn typed_job_status(
+        &self,
+        session: SessionId,
+        job: crate::TypedJobId,
+    ) -> Result<crate::TypedJobStatus> {
+        let s = self.shared.lock();
+        self.shared.session(&s, session)?;
+        check_typed_id(self.id(), session, job)?;
+        let r = s.typed.jobs.get(&job).ok_or(Error::StaleEvent)?;
+        Ok(crate::TypedJobStatus {
+            id: job,
+            device: self.cpu_device(),
+            phase: r.phase,
+            cancel_requested: r.cancel.is_cancelled(),
+        })
+    }
+    /// Cancellation is cooperative at typed executor cancellation points.
+    pub fn cancel_typed_job(&self, session: SessionId, job: crate::TypedJobId) -> Result<()> {
+        let s = self.shared.lock();
+        self.shared.session(&s, session)?;
+        check_typed_id(self.id(), session, job)?;
+        s.typed
+            .jobs
+            .get(&job)
+            .ok_or(Error::StaleEvent)?
+            .cancel
+            .cancel();
+        Ok(())
+    }
+    /// Release an unused reservation. Running jobs must be cancelled/drained.
+    pub fn release_typed_job(&self, session: SessionId, job: crate::TypedJobId) -> Result<()> {
+        let mut s = self.shared.lock();
+        self.shared.session(&s, session)?;
+        check_typed_id(self.id(), session, job)?;
+        let r = s.typed.jobs.get(&job).ok_or(Error::StaleEvent)?;
+        if r.phase == crate::TypedJobPhase::Running {
+            return Err(Error::Busy {
+                resource: "running typed job",
+                limit: 1,
+            });
+        }
+        s.typed.jobs.remove(&job);
+        Ok(())
+    }
+    /// Consume one reserved handle synchronously. Result owns its typed
+    /// tensors and is not retained in Runtime output tables. Other callers
+    /// may run different reserved jobs concurrently or cancel this one.
+    pub fn execute_typed_job(
+        &self,
+        session: SessionId,
+        job: crate::TypedJobId,
+        external: aixr_typed_graph::TensorSet,
+    ) -> Result<crate::TypedRuntimeReport> {
+        let (executor, cancel) = {
+            let mut s = self.shared.lock();
+            if s.shutdown {
+                return Err(Error::Shutdown);
+            }
+            self.shared.session(&s, session)?;
+            check_typed_id(self.id(), session, job)?;
+            if s.paused {
+                return Err(Error::Busy {
+                    resource: "paused dispatch",
+                    limit: 0,
+                });
+            }
+            let executor = s
+                .typed
+                .owners
+                .get(&session)
+                .ok_or(Error::StaleSession)?
+                .executor
+                .clone();
+            let r = s.typed.jobs.get_mut(&job).ok_or(Error::StaleEvent)?;
+            if r.phase == crate::TypedJobPhase::Running {
+                return Err(Error::Busy {
+                    resource: "running typed job",
+                    limit: 1,
+                });
+            }
+            r.phase = crate::TypedJobPhase::Running;
+            (executor, r.cancel.clone())
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor.run(external, &cancel)
+        }))
+        .map_err(|_| Error::WorkerPanicked)
+        .and_then(|r| r.map_err(|e| Error::GraphExecution(e.to_string())));
+        let mut s = self.shared.lock();
+        let cancelled =
+            cancel.is_cancelled() || s.shutdown || s.sessions.get(&session).is_none_or(|x| !x.open);
+        s.typed
+            .jobs
+            .remove(&job)
+            .ok_or(Error::Internal("missing typed running job"))?;
+        let result = if cancelled {
+            s.typed.cancelled = s.typed.cancelled.saturating_add(1);
+            Err(Error::GraphExecution("typed job cancelled".into()))
+        } else {
+            match outcome {
+                Ok(report) => {
+                    s.typed.completed = s.typed.completed.saturating_add(1);
+                    Ok(crate::TypedRuntimeReport {
+                        id: job,
+                        device: self.cpu_device(),
+                        report,
+                    })
+                }
+                Err(e) => {
+                    s.typed.failed = s.typed.failed.saturating_add(1);
+                    Err(e)
+                }
+            }
+        };
+        drop(executor); // map still owns the pool; no join under scheduler lock
+        let closed = s.sessions.get(&session).is_some_and(|r| !r.open);
+        let retiring = if closed && s.typed.count(session) == 0 {
+            s.sessions.remove(&session);
+            take_typed_owner(&mut s, session)
+        } else {
+            None
+        };
+        drop(s);
+        retire_typed(&self.shared, retiring);
+        self.shared.wake.notify_all();
+        result
+    }
+    pub fn typed_session_stats(
+        &self,
+        session: SessionId,
+    ) -> Result<aixr_typed_graph::SessionStats> {
+        let s = self.shared.lock();
+        self.shared.session(&s, session)?;
+        Ok(s.typed
+            .owners
+            .get(&session)
+            .ok_or(Error::StaleSession)?
+            .executor
+            .stats())
+    }
+    pub fn typed_stats(&self) -> crate::TypedRuntimeStats {
+        let s = self.shared.lock();
+        let running = s.typed.running();
+        crate::TypedRuntimeStats {
+            sessions: s
+                .typed
+                .owners
+                .keys()
+                .filter(|id| s.sessions.get(id).is_some_and(|r| r.open))
+                .count(),
+            closed_draining_sessions: s
+                .typed
+                .owners
+                .keys()
+                .filter(|id| s.sessions.get(id).is_some_and(|r| !r.open))
+                .count(),
+            reserved: s.typed.jobs.len() - running,
+            running,
+            worker_threads: s.typed.workers(),
+            reserved_logical_bytes: s.typed.jobs.values().map(|j| j.logical_bytes).sum(),
+            completed: s.typed.completed,
+            failed: s.typed.failed,
+            cancelled: s.typed.cancelled,
+        }
+    }
+}
+fn check_typed_id(runtime: u64, session: SessionId, job: crate::TypedJobId) -> Result<()> {
+    if job.runtime != runtime || job.session != session.seq {
+        return Err(Error::ForeignHandle);
+    }
+    Ok(())
+}
+fn close_typed_locked(s: &mut State, session: SessionId) -> Option<crate::typed::TypedOwner> {
+    s.sessions.get_mut(&session).expect("typed owner").open = false;
+    for (id, j) in &s.typed.jobs {
+        if id.session == session.seq {
+            j.cancel.cancel();
+        }
+    }
+    s.typed
+        .jobs
+        .retain(|id, j| id.session != session.seq || j.phase == crate::TypedJobPhase::Running);
+    if s.typed.count(session) == 0 {
+        s.sessions.remove(&session);
+        take_typed_owner(s, session)
+    } else {
+        None
+    }
+}
+fn take_typed_owner(s: &mut State, id: SessionId) -> Option<crate::typed::TypedOwner> {
+    let owner = s.typed.owners.remove(&id)?;
+    s.typed.retiring_workers += owner.workers;
+    Some(owner)
+}
+fn retire_typed(shared: &Shared, owner: Option<crate::typed::TypedOwner>) {
+    if let Some(owner) = owner {
+        let workers = owner.workers;
+        drop(owner); // native pool joins outside scheduler lock
+        shared.lock().typed.retiring_workers -= workers;
+        shared.wake.notify_all();
+    }
+}
 #[cfg(test)]
 mod failure_tests {
     use super::*;

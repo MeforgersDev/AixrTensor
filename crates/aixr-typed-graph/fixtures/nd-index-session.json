@@ -1,0 +1,16 @@
+{
+ "version":1,
+ "inputs":[
+  {"id":"base","shape":[2,3,2],"dtype":"i64"},
+  {"id":"ix","shape":[2,2,1],"dtype":"i64","constant":{"dtype":"i64","values":[1,1,2,0]}},
+  {"id":"updates","shape":[2,2,2],"dtype":"i64","constant":{"dtype":"i64","values":[1,2,3,4,5,6,7,8]}},
+  {"id":"select","shape":[2],"dtype":"i64","constant":{"dtype":"i64","values":[1,0]}}
+ ],
+ "nodes":[
+  {"id":"gathered","inputs":["base","ix"],"op":{"kind":"gather_nd","batch_dims":1}},
+  {"id":"added","inputs":["base","ix","updates"],"op":{"kind":"integer_scatter_nd_add","batch_dims":1,"overflow":"checked"}},
+  {"id":"selected","inputs":["added","select"],"op":{"kind":"index_select","axis":0}},
+  {"id":"mask","inputs":["selected"],"op":{"kind":"cast","to":"bool","mode":"truthy"}}
+ ],
+ "outputs":["gathered","selected","mask"]
+}

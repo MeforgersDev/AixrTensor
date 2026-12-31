@@ -42,6 +42,7 @@ jobs:
           bash crates/aixr-typed-capi/tests/run_c_harness.sh release
           bash crates/aixr-typed-graph-capi/tests/run_c_harness.sh release
           bash crates/aixr-text-capi/tests/run_c_harness.sh release
+          bash crates/aixr-pipeline-capi/tests/run_c_harness.sh release
       - name: Native DLPack ABI (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -101,12 +102,14 @@ jobs:
       - name: Actual software Vulkan adapter identity and reusable sessions
         run: cargo test --locked -p aixr-vulkan --test vulkan_session -- --ignored --test-threads=1 --nocapture
       - name: Native Vulkan elementwise and spatial kernels
-        run: cargo test --locked -p aixr-vulkan --test vulkan_elementwise --test vulkan_spatial --test vulkan_affine -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked -p aixr-vulkan --test vulkan_elementwise --test vulkan_spatial --test vulkan_affine --test vulkan_staging_pool -- --ignored --test-threads=1 --nocapture
+      - name: Native Vulkan staging pool lifetime
+        run: cargo test --locked -p aixr-vulkan --lib staging_pool_lifetime_tests -- --ignored --test-threads=1 --nocapture
       - name: Native Vulkan elementwise and spatial graph lowering
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"
           AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
-        run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_spatial_graph --test vulkan_affine_graph -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_spatial_graph --test vulkan_affine_graph --test vulkan_matmul_broadcast -- --ignored --test-threads=1 --nocapture
       - name: Explicit heterogeneous pipeline and partition
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"
@@ -115,6 +118,7 @@ jobs:
           UUID="$(cargo run --locked --quiet -p aixr-graph --features vulkan --bin aixr -- devices --json | jq -er '.[] | select(.id == "vulkan:0" and .adapter.kind == "SoftwareCpu") | .adapter.uuid')"
           test "${#UUID}" -eq 32
           AIXR_PIPELINE_TEST_UUID="$UUID" cargo test --locked -p aixr-pipeline-runtime --features vulkan -- --include-ignored --test-threads=1 --nocapture
+          AIXR_PIPELINE_TEST_UUID="$UUID" bash crates/aixr-pipeline-capi/tests/run_c_harness.sh debug vulkan
       - name: Native Vulkan allocation budget and lifetime
         run: cargo test --locked -p aixr-vulkan --test vulkan_memory_budget -- --ignored --test-threads=1 --nocapture
       - name: Native Vulkan indexed and materialized-view graph

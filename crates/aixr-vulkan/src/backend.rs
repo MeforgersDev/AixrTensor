@@ -169,6 +169,7 @@ pub struct VulkanBackend {
     ctx: Arc<Context>,
     pipelines: Arc<Mutex<HashMap<Kernel, Arc<Pipeline>>>>,
     stats: Arc<Stats>,
+    staging_pool: Arc<crate::staging_pool::StagingPool>,
 }
 impl VulkanBackend {
     pub fn new(adapter_index: usize, policy: AdapterPolicy) -> Result<Self> {
@@ -183,8 +184,19 @@ impl VulkanBackend {
         policy: AdapterPolicy,
         budget: crate::MemoryBudget,
     ) -> Result<Self> {
+        Self::open_with_staging_pool(selector, policy, budget, crate::StagingPoolConfig::DISABLED)
+    }
+    /// Open a native session with an explicitly bounded reusable host staging cache.
+    pub fn open_with_staging_pool(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+        pool_config: crate::StagingPoolConfig,
+    ) -> Result<Self> {
+        let ctx = Context::new(selector, policy, budget)?;
         Ok(Self {
-            ctx: Context::new(selector, policy, budget)?,
+            staging_pool: crate::staging_pool::StagingPool::new(ctx.clone(), pool_config),
+            ctx,
             pipelines: Arc::new(Mutex::new(HashMap::new())),
             stats: Arc::new(Stats::default()),
         })
@@ -218,6 +230,14 @@ impl VulkanBackend {
     pub fn memory_usage(&self) -> crate::MemoryUsage {
         self.ctx.ledger.snapshot()
     }
+    /// Real staging allocation cache and cumulative activity.
+    pub fn staging_pool_usage(&self) -> crate::StagingPoolUsage {
+        self.staging_pool.snapshot()
+    }
+    /// Remove idle staging cache entries; older in-flight leases will not recycle.
+    pub fn purge_staging_pool(&self) -> crate::StagingPoolPurge {
+        self.staging_pool.purge()
+    }
     pub fn stats(&self) -> ExecutionStats {
         self.stats.snapshot()
     }
@@ -250,10 +270,12 @@ impl VulkanBackend {
         }
         if !values.is_empty() {
             let bytes = output.logical_bytes();
-            let mut staging =
-                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self
+                .staging_pool
+                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_f32(values)?;
             self.copy_upload(&staging, &output.allocation, bytes)?;
+            staging.finish();
             add_counter(&self.stats.tensor_upload_bytes, bytes);
         }
         Ok(())
@@ -277,11 +299,9 @@ impl VulkanBackend {
         if region.bytes == 0 {
             return Ok(Vec::new());
         }
-        let mut staging = Allocation::staging(
-            self.ctx.clone(),
-            region.bytes,
-            vk::BufferUsageFlags::TRANSFER_DST,
-        )?;
+        let mut staging = self
+            .staging_pool
+            .acquire(region.bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
         let duration = self.ctx.submit(|command| unsafe {
             self.ctx.device.cmd_copy_buffer(
                 command,
@@ -303,6 +323,7 @@ impl VulkanBackend {
         })?;
         self.stats.completed(duration);
         let result = staging.read_f32(region.elements)?;
+        staging.finish();
         add_counter(&self.stats.download_bytes, region.bytes);
         Ok(result)
     }
@@ -429,10 +450,12 @@ impl VulkanBackend {
         }
         let bytes = memory::f32_buffer_bytes(params.len(), self.info().max_storage_buffer_range)?;
         let dest = Allocation::parameter_storage(self.ctx.clone(), bytes)?;
-        let mut staging =
-            Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let mut staging = self
+            .staging_pool
+            .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
         staging.write_u32(params)?;
         self.copy_upload(&staging, &dest, bytes)?;
+        staging.finish();
         add_counter(&self.stats.parameter_upload_bytes, bytes);
         Ok(dest)
     }
@@ -750,10 +773,12 @@ impl VulkanBackend {
         let words = crate::indexing::integer_words(indices)?;
         let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
         if !words.is_empty() {
-            let mut staging =
-                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self
+                .staging_pool
+                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_u32(&words)?;
             self.copy_upload(&staging, &allocation, bytes)?;
+            staging.finish();
             add_counter(&self.stats.tensor_upload_bytes, bytes);
         }
         Ok(crate::GpuIndices {
@@ -1010,10 +1035,12 @@ impl VulkanBackend {
         let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
         if !tensor.is_empty() {
             let words = packed_words(tensor.bits())?;
-            let mut staging =
-                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self
+                .staging_pool
+                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_u32(&words)?;
             self.copy_upload(&staging, &allocation, bytes)?;
+            staging.finish();
             add_counter(&self.stats.tensor_upload_bytes, bytes);
         }
         Ok(crate::GpuCompactTensor {
@@ -1123,10 +1150,12 @@ impl VulkanBackend {
         let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
         if payload_bytes != 0 {
             let words = payload_words(weights.packed_bytes())?;
-            let mut staging =
-                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self
+                .staging_pool
+                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_u32(&words)?;
             self.copy_upload(&staging, &allocation, bytes)?;
+            staging.finish();
             add_counter(&self.stats.tensor_upload_bytes, bytes);
         }
         let scales = self.upload(weights.scales())?;
@@ -1249,10 +1278,12 @@ impl VulkanBackend {
                 .try_reserve_exact(values.len())
                 .map_err(|e| Error::Internal(format!("host mask allocation: {e}")))?;
             encoded.extend(values.iter().map(|&v| u32::from(v)));
-            let mut staging =
-                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self
+                .staging_pool
+                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_u32(&encoded)?;
             self.copy_upload(&staging, &allocation, bytes)?;
+            staging.finish();
             add_counter(&self.stats.tensor_upload_bytes, bytes);
         }
         Ok(GpuMask {
@@ -1950,5 +1981,57 @@ mod tests {
             .output_count,
             66
         );
+    }
+}
+
+#[cfg(test)]
+mod staging_pool_lifetime_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires real Vulkan ICD"]
+    fn unfinished_and_pre_purge_lease_never_recycle() {
+        let gpu = VulkanBackend::open_with_staging_pool(
+            AdapterSelector::Index(0),
+            AdapterPolicy::AnyVulkan,
+            crate::MemoryBudget::UNLIMITED,
+            crate::StagingPoolConfig {
+                max_cached_bytes: 4096,
+                max_cached_allocations: 2,
+            },
+        )
+        .unwrap();
+        let mut lease = gpu
+            .staging_pool
+            .acquire(4, vk::BufferUsageFlags::TRANSFER_SRC)
+            .unwrap();
+        lease.write_f32(&[1.]).unwrap();
+        // No transfer submitted; dropping this early path must not recycle.
+        drop(lease);
+        let usage = gpu.staging_pool_usage();
+        assert_eq!(
+            (usage.cached_allocations, usage.unfinished_discarded),
+            (0, 1)
+        );
+        assert_eq!(gpu.memory_usage().staging.live_bytes, 0);
+        let mut lease = gpu
+            .staging_pool
+            .acquire(4, vk::BufferUsageFlags::TRANSFER_SRC)
+            .unwrap();
+        lease.write_f32(&[7.]).unwrap();
+        let dest = gpu.empty_or_output(1).unwrap();
+        // Actual transfer and successful fence, but an intervening purge
+        // invalidates this generation before the owner returns its lease.
+        gpu.copy_upload(&lease, &dest.allocation, 4).unwrap();
+        assert_eq!(gpu.staging_pool_usage().checked_out_allocations, 1);
+        assert_eq!(gpu.purge_staging_pool().removed_allocations, 0);
+        lease.finish();
+        let usage = gpu.staging_pool_usage();
+        assert_eq!(
+            (usage.cached_allocations, usage.checked_out_allocations),
+            (0, 0)
+        );
+        assert_eq!(usage.discarded, 2);
+        assert_eq!(gpu.memory_usage().staging.live_bytes, 0);
+        assert_eq!(gpu.download(&dest).unwrap(), [7.]);
     }
 }

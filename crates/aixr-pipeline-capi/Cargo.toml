@@ -1,0 +1,17 @@
+[package]
+name="aixr-pipeline-capi"
+version="0.1.0"
+edition="2021"
+license="MIT"
+
+[lib]
+crate-type=["rlib","cdylib"]
+[dependencies]
+aixr-pipeline-runtime={path="../aixr-pipeline-runtime"}
+aixr-graph={path="../aixr-graph"}
+serde={version="1",features=["derive"]}
+serde_json="1"
+
+[features]
+default=[]
+vulkan=["aixr-pipeline-runtime/vulkan"]

@@ -1,6 +1,8 @@
 //! Typed immutable integer and Boolean tensors. No implicit cross-dtype casts.
 mod cast;
 mod indexing;
+mod nd_index;
+pub use nd_index::{axis_gather_shape, axis_index_plan, nd_gather_shape, nd_index_plan, IndexPlan};
 mod math;
 mod nd;
 pub use nd::{concat_shape, matmul_shape, reduce_shape, stack_shape};

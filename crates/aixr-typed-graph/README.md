@@ -115,3 +115,6 @@ source.
 
 Additive n-D operations (integer matmul, batch/vector float matmul,
 multi-axis reductions, joins, slicing and Bool equality): see [ND.md](ND.md).
+
+Additive coordinate indexing (rank-one select, arbitrary-rank axis gather,
+batched gather_nd/scatter_nd): see [INDEXING.md](INDEXING.md).

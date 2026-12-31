@@ -273,6 +273,25 @@ pub enum Op {
         to: DType,
         mode: CastMode,
     },
+    IndexSelect {
+        axis: usize,
+    },
+    GatherAxis {
+        axis: usize,
+    },
+    GatherNd {
+        batch_dims: usize,
+    },
+    IntegerScatterNdAdd {
+        batch_dims: usize,
+        overflow: Overflow,
+    },
+    FloatScatterNdAdd {
+        batch_dims: usize,
+    },
+    ScatterNdSet {
+        batch_dims: usize,
+    },
     Gather {
         axis: usize,
     },

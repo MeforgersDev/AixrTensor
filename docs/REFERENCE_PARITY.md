@@ -194,3 +194,24 @@ software device execution and physical hardware gates remain distinct.
 | Native convolution/pooling/attention gradient lowering | [Graph autodiff references](../crates/aixr-graph-grad/REFERENCES.md); pinned PyTorch ConvolutionMM2d and attention source | 37 admitted native Tape ops; all advanced finite differences max 5.78e-11; 500 SGD steps from 1.1775 MSE to 3.532227188396e-15 for synthetic convolution and 400 bit-exact resumed steps; no general training or GPU gradient qualification. |
 | Native text C API | [Text C API](../crates/aixr-text-capi/README.md); pinned llama.cpp C context and state APIs, source-only | 14 native C exports, owned model bytes and KV sessions; 129-byte checkpoint and 259 bit-identical logits across sampled resume on the original repository-authored fixture. No external binary KV or model token parity claim. |
 | Native stable logsumexp and affine normalization | [Vulkan row kernels](../crates/aixr-vulkan/AFFINE_NORMALIZATION.md) | Actual software device finite/nonfinite/empty row math compared against core and independent F64; resident affine→LSE chain with no intermediate transfer. Four-dispatch affine graph matches independent CPU oracle. |
+
+## Runtime integration, indexing and memory reuse
+
+- [Exact N-D integer indexing](../crates/aixr-integer/INDEXING.md) and
+  [typed graph](../crates/aixr-typed-graph/INDEXING.md): pinned Candle and
+  ONNX source contracts inspected; 72 random native and 30 graph oracle
+  workloads, actual typed session CLI preserving 9007199254740993.
+- [Typed runtime ownership](../crates/aixr-runtime/README.md): pinned ORT
+  CPU/runtime source inspected; shared native Runtime admission, direct
+  typed CPU worker execution, exact I64/BOOL, cancellation and teardown.
+- [Native staging pool](../crates/aixr-vulkan/STAGING_POOL.md): pinned
+  ggml Vulkan synchronous staging source and Vulkan fence contract;
+  repeated real alloc/map/copy/dispatch/readback and purge under explicit
+  caps. Retained idle allocations remain charged to actual native ledger.
+- [General matmul](../crates/aixr-graph/CAPABILITIES.md): pinned Candle
+  matmul/broadcast source; native resident 11-shape test and independent
+  scalar graph oracle; software only.
+- [Native pipeline C ABI](../crates/aixr-pipeline-capi/README.md): pinned
+  ORT RunAsync source only, actual C CPU/GPU-software staged jobs and
+  independent unsplit graph math; bounded owned results and native
+  pthread cancellation/timeout, no hard GPU interruption.

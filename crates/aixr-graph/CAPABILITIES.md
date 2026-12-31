@@ -51,3 +51,28 @@ native shaders, rather than vendoring an upstream graph implementation.
 Independent scalar graph oracle compares all selected outputs of real
 software Vulkan graph fixtures; physical GPU and upstream external graph
 executor equivalence are not qualified by this suite.
+
+## Vector and batched broadcast matmul
+
+The strict F32 graph path promotes vectors to singleton matrices and removes
+those logical output axes without copying values. Equal batches (including
+rank-one vector dot) reuse native tiled kernels directly. For genuinely
+broadcast operands, metadata expansion computes checked integer offsets and
+native resident gather materializes the repeated matrices before tiled
+matmul. The original inputs are not downloaded; index validation flags and
+mapping bytes remain explicit in the trace. Matrix products fit the
+backend's u32 index contract even for an empty batch. Per-buffer dimension
+and element caps, cumulative temporary value/map elements and generated
+address work are checked at host preflight, prior to device creation.
+These estimates are logical admission bounds rather than measured RSS or
+device heap allocation.
+
+Pinned source-only comparison: [Candle tensor.rs](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/tensor.rs#L1499)
+(MIT/Apache-2.0; inspected `matmul` and `broadcast_matmul`).
+Candle checks rank, contraction, batch and zero-work cases, with a separate
+broadcast operation. AixrTensor uses its own compatible logical promotion
+and explicit resident integer maps, not Candle execution or copied code.
+The native software device fixture compares vector/vector, vector/matrix,
+matrix/vector, differently ranked and two-sided batches, empty batches and
+zero-size contractions against the independent F64 graph oracle. No
+physical GPU speedup or external-runtime numerical equivalence is inferred.

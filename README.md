@@ -89,6 +89,14 @@ Python, NumPy, PyTorch or another tensor execution framework.
   training checkpoint/resume.
 - Native six-dtype typed CPU graph and reusable typed job sessions, exact
   I64/BOOL results and typed tensor/graph C ABI.
+- Native six-dtype N-D coordinate gather/scatter with exact indices and explicit
+  deterministic integer overflow; typed CPU jobs share the existing Runtime
+  session and admission lifecycle.
+- Native reusable Vulkan host-visible staging allocations (opt-in), exact
+  fence-safe recycling/accounting and purge; general vector/batch matmul is
+  shape-checked and lowered through resident integer maps.
+- Native asynchronous heterogeneous pipeline C ABI with scoped monotonic
+  handles, bounded owned result copies and concurrent wait/cancel.
 - Native N-dimensional I32/I64/U8 matmul with explicit overflow policy, axis
   reductions, logical concatenation/stack, and exact typed graph/C API execution.
 - Native CPU graph Conv2D, pooling and masked attention reverse mode with

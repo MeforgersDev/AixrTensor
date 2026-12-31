@@ -12,6 +12,8 @@ use aixr_vulkan::{
     BinaryOp, Conv2dOptions, DeviceInfo, GpuBuffer, Pool2dOptions, PoolKind, RowReduction,
     SpatialWorkLimit, UnaryOp, VulkanBackend,
 };
+#[path = "vulkan_matmul.rs"]
+mod matmul;
 #[path = "vulkan_session.rs"]
 mod session;
 #[path = "vulkan_views.rs"]
@@ -81,6 +83,7 @@ enum Command {
         inner: usize,
         cols: usize,
     },
+    BroadcastMatmul,
     BatchedMatmul {
         batches: usize,
         rows: usize,
@@ -160,8 +163,9 @@ fn attention_extra_work(s: AttentionShape) -> Result<u64> {
 }
 
 /// Preflight all graph operations before touching a device or uploading data.
-/// Vulkan subset requires contiguous F32. Batched matmul and attention strictly
-/// require matching leading dimensions and attention mask layouts.
+/// Vulkan uses logical contiguous F32 resident buffers. Matmul lowers
+/// vector promotion and bounded batch broadcasting. Attention still requires
+/// matching leading dimensions and exact mask layouts.
 fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec<Command>> {
     if plan
         .values
@@ -176,6 +180,7 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
     // CPU view semantics are lowered to native materializing GPU operations.
     let mut result = Vec::with_capacity(plan.node_order.len());
     let mut estimated_work = plan.estimated_scalar_work;
+    let mut expanded_elements = plan.total_logical_elements;
     for &i in &plan.node_order {
         let node = &graph.nodes[i];
         let capability = crate::capability::operation_capability(node.op);
@@ -196,16 +201,24 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
         let command = match node.op {
             Operation::Matmul => {
                 let b = meta(1)?;
-                let rank = a.shape.len();
-                if rank < 2 || b.shape.len() != rank || a.shape[..rank - 2] != b.shape[..rank - 2] {
-                    return Err(unsupported(&node.id, "matmul supports rank >= 2 and exactly matching leading dimensions (no vectors or batch broadcasting)"));
+                let p = matmul::BatchPlan::new(a, b, output, limits)?;
+                let (batches, rows, inner, cols) = (p.batches, p.rows, p.inner, p.cols);
+                let extra = p.extra_elements()?;
+                expanded_elements = expanded_elements.checked_add(extra).ok_or_else(|| {
+                    E::Limit("Vulkan broadcast matmul cumulative temporary overflow".into())
+                })?;
+                if expanded_elements > limits.max_total_elements {
+                    return Err(E::Limit(
+                        "Vulkan broadcast matmul cumulative logical expansion exceeds budget"
+                            .into(),
+                    ));
                 }
-                let (rows, inner, cols) = (a.shape[rank - 2], a.shape[rank - 1], b.shape[rank - 1]);
-                if rank == 2 {
+                extra_work = p.extra_work()?;
+                if p.requires_remap() {
+                    Command::BroadcastMatmul
+                } else if p.batch_shape.is_empty() {
                     Command::Matmul { rows, inner, cols }
                 } else {
-                    let batches = dims_product(&a.shape[..rank - 2])?;
-                    check_shader_dimensions(&node.id, &[batches, rows, inner, cols])?;
                     Command::BatchedMatmul {
                         batches,
                         rows,
@@ -705,6 +718,7 @@ pub fn execute_vulkan_expected(
 }
 
 struct Prepared {
+    limits: Limits,
     validation: ValidatedGraph,
     commands: Vec<Command>,
     resolved: TensorSet,
@@ -714,6 +728,7 @@ fn prepare(graph: &Graph, external: &TensorSet, limits: &Limits) -> Result<Prepa
     let commands = commands(graph, &validation, limits)?;
     let resolved = resolve_inputs(graph, external, limits)?;
     Ok(Prepared {
+        limits: limits.clone(),
         validation,
         commands,
         resolved,
@@ -807,6 +822,7 @@ fn execute_prepared(
 ) -> Result<RunReport> {
     let before = StatsSnapshot::from(backend.stats());
     let Prepared {
+        limits,
         validation,
         commands,
         resolved,
@@ -984,6 +1000,20 @@ fn execute_prepared(
                         ));
                     }
                     Ok(out)
+                }
+                Command::BroadcastMatmul => {
+                    let p = matmul::BatchPlan::new(source(0)?, source(1)?, out_info, &limits)
+                        .map_err(|e| lower_err(&node.id, e))?;
+                    let [am, bm] = p.maps().map_err(|e| lower_err(&node.id, e))?;
+                    let a = match am {
+                        Some(map) => graph_remap(backend, args[0], &map, &mut index_upload_bytes)?,
+                        None => args[0].clone(),
+                    };
+                    let b = match bm {
+                        Some(map) => graph_remap(backend, args[1], &map, &mut index_upload_bytes)?,
+                        None => args[1].clone(),
+                    };
+                    backend.batched_matmul_buffers(&a, &b, p.batches, p.rows, p.inner, p.cols)
                 }
                 Command::Matmul { rows, inner, cols } => {
                     backend.matmul_buffers(args[0], args[1], rows, inner, cols)
@@ -1358,7 +1388,7 @@ mod batched_attention_tests {
         ));
     }
     #[test]
-    fn strict_gpu_rejects_native_cpu_batch_broadcast_and_vectors() {
+    fn strict_gpu_admits_matmul_batch_broadcast_and_vectors_but_rejects_attention_broadcast() {
         for (a, b) in [
             (vec![2, 2, 3], vec![1, 3, 2]),
             (vec![2, 3], vec![2, 3, 2]),
@@ -1375,7 +1405,12 @@ mod batched_attention_tests {
                 }],
                 outputs: vec!["O".into()],
             };
-            reject_before_device(&g);
+            let plan = validate(&g, &Limits::default()).unwrap();
+            let cmd = commands(&g, &plan, &Limits::default()).unwrap();
+            assert!(matches!(
+                cmd[0],
+                Command::BroadcastMatmul | Command::Matmul { .. }
+            ));
         }
         let g = attention_graph(
             vec![2, 2, 3],

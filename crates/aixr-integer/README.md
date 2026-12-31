@@ -84,3 +84,6 @@ dependencies cached (otherwise omit --offline).
 
 Native batch/vector integer matmul, multi-axis reductions and typed joins:
 see [ND.md](ND.md).
+
+Native coordinate index_select/gather_axis/gather_nd/scatter_nd:
+see [INDEXING.md](INDEXING.md).
