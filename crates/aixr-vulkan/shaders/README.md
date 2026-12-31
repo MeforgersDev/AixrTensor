@@ -1,6 +1,6 @@
 # Reproducible native Vulkan kernels
 
-The seven SPIR-V modules in spv/ are generated directly from the GLSL
+The nine SPIR-V modules in spv/ are generated directly from the GLSL
 compute sources in this directory. The runtime embeds these modules; Cargo
 does not require Python, GLSL tooling, an external tensor engine, or a driver
 just to compile the crate.
@@ -52,3 +52,32 @@ selected Vulkan device. Exceptional rows are assigned explicit bit patterns
 rather than depending on floating-point NaN arithmetic. F32 arithmetic
 accuracy for subnormal inputs/results and overflow cancellation remains
 driver-dependent; do not claim strict IEEE conformance for all devices.
+
+## Batched matmul and streaming attention (Wave 3)
+
+batched_matmul.comp reuses the 8×8 tile geometry for independent contiguous
+equal-batch matrices. Dispatch z selects the batch, and every offset includes
+the matrix extent. The original rank-two matmul shader remains unchanged.
+
+attention.comp uses one 64-lane workgroup for a query row, a flattened
+batch/head, and a 64-column output tile. Every group computes dot products
+from Q and K and accumulates the corresponding V values in an online,
+normalized softmax average. This repeats scores across value tiles when
+value_width exceeds 64, but never requires a dense score or probability
+allocation. Two 64-element shared arrays (float and u32) hold the dot
+reduction, for 512 bytes of shader workgroup scratch. Control decisions
+about key masks and score classifications are uniform within a workgroup.
+
+Attention uses six storage descriptors, bindings 0/1/2 Q/K/V, binding 3
+optional device-resident u32 allow-mask (unused descriptor aliases Q when
+unmasked), binding 4 output, binding 5 eight u32 parameter words:
+[batches, query_rows, key_rows, head_width, value_width, scale_bits, flags,
+reserved]. Flags: bit 0 causal, bit 1 explicit mask, bit 2 per-batch mask.
+The backend checks both per-stage and descriptor-set storage-buffer limits
+before the attention dispatch. Vulkan 1.1 alone does not guarantee six such
+descriptors; unsupported adapters fail explicitly.
+
+The raw-bit classification of exceptional score/value cases does not claim
+full IEEE conformance for arbitrary drivers. Dot products use native F32
+tree reduction with overflow classification. No physical GPU performance
+or hardware-specific precision path has been qualified by software Vulkan.

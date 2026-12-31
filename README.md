@@ -25,11 +25,23 @@ Python, NumPy, PyTorch or another tensor execution framework.
   data-only training checkpoints.
 - Verified functional graph optimization with conservative constant folding,
   common-subexpression elimination and liveness analysis.
+- Native blocked SIMD CPU matrix products, with explicit portable/AVX2/FMA
+  execution policies and reference-tested numerical behavior.
+- F16/BF16 compact storage, native decoding and FP32-accumulating products,
+  with local tolerance calibration rather than model-wide accuracy guarantees.
+- Bounded native CPU graph execution sessions, queue and actual host staging.
+- Static ONNX subset import into the validated native graph (not ONNX
+  Runtime), with explicitly unsupported model features rejected.
+- Native differentiable CPU attention, multi-head projections, embeddings,
+  transformer normalization, feed-forward blocks and synthetic training.
+- Executable graph optimization with fixture-specific original/optimized
+  output parity and independent mathematical reference comparison.
 - Measured-topology scheduling and budgeted arena/placement primitives;
   the cost-model tests are not physical multi-GPU performance evidence.
 - Native Vulkan compute backend targeting a tested F32 operator subset, with
   explicit staging, shader dispatch, stable row reductions/normalization,
-  and readback; driver support is checked.
+  batched matmul, streaming scaled-dot-product attention, and readback;
+  driver support is checked.
 - Deterministic input benchmarks, numerical checks and measured timing.
 
 The project is in early development. In particular, a physical Intel Arc or
@@ -62,6 +74,8 @@ Other examples:
 cargo run --release -p aixr-quant --example quant_audit
 cargo run -p aixr-memory --example host_pool
 cargo run --release -p aixr-nn --example train_xor -- ./xor.axnn
+cargo run --release -p aixr-transformer --example train_context
+cargo run -p aixr-opt-cli --bin aixr-optimize -- crates/aixr-graph/fixtures/matmul_bias_relu.axt.json --output optimized.axt.json
 ```
 
 The training example uses a tiny synthetic XOR data set, not a benchmark of

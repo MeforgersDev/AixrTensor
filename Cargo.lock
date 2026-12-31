@@ -23,6 +23,13 @@ name = "aixr-core"
 version = "0.1.0"
 
 [[package]]
+name = "aixr-cpu-opt"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
+
+[[package]]
 name = "aixr-formula"
 version = "0.1.0"
 dependencies = [
@@ -53,6 +60,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-onnx"
+version = "0.1.0"
+dependencies = [
+ "aixr-graph",
+ "serde_json",
+]
+
+[[package]]
 name = "aixr-opt"
 version = "0.1.0"
 dependencies = [
@@ -63,8 +78,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-opt-cli"
+version = "0.1.0"
+dependencies = [
+ "aixr-graph",
+ "aixr-opt",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aixr-plan"
 version = "0.1.0"
+
+[[package]]
+name = "aixr-precision"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "aixr-quant"
@@ -72,6 +106,24 @@ version = "0.1.0"
 dependencies = [
  "aixr-core",
  "aixr-memory",
+]
+
+[[package]]
+name = "aixr-runtime"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+ "aixr-graph",
+ "aixr-memory",
+]
+
+[[package]]
+name = "aixr-transformer"
+version = "0.1.0"
+dependencies = [
+ "aixr-autograd",
+ "aixr-core",
+ "aixr-nn",
 ]
 
 [[package]]

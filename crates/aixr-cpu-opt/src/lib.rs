@@ -1,0 +1,21 @@
+//! Optimized native CPU matrix products. A portable scalar path is always
+//! available. On x86/x86-64, AVX2 and optional FMA paths are selected only
+//! after runtime feature detection. Worker partitions own disjoint output
+//! rows and every dot product visits K in ascending order.
+//!
+//! Strict (non-FMA) paths preserve multiply-then-add rounding. Explicit
+//! AVX2+FMA is opt-in and can produce different floating-point rounding.
+
+mod caps;
+mod error;
+mod gemm;
+mod layout;
+mod scalar;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod simd;
+
+pub use caps::{CpuCapabilities, KernelPolicy, ResolvedKernel};
+pub use error::{CpuError, Result};
+pub use gemm::{
+    matmul, matmul_with_report, Activation, Epilogue, GemmConfig, GemmOutcome, GemmReport,
+};

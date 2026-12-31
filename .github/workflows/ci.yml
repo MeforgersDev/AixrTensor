@@ -58,6 +58,8 @@ jobs:
         run: cargo test --locked -p aixr-vulkan --test vulkan_execution -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan reduction and normalization
         run: cargo test --locked -p aixr-vulkan --test vulkan_rows -- --ignored --test-threads=1 --nocapture
+      - name: Actual software Vulkan batched matmul and attention
+        run: cargo test --locked -p aixr-vulkan --test vulkan_attention -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan graph execution
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"

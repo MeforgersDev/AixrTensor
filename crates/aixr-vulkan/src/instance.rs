@@ -39,6 +39,8 @@ pub struct DeviceInfo {
     pub driver_version: u32,
     pub compute_queue_family: Option<u32>,
     pub max_storage_buffer_range: u32,
+    pub max_per_stage_descriptor_storage_buffers: u32,
+    pub max_descriptor_set_storage_buffers: u32,
     pub max_compute_work_group_count: [u32; 3],
     pub max_compute_work_group_size: [u32; 3],
     pub max_compute_work_group_invocations: u32,
@@ -144,6 +146,12 @@ impl InstanceState {
             driver_version: properties.driver_version,
             compute_queue_family: compute,
             max_storage_buffer_range: properties.limits.max_storage_buffer_range,
+            max_per_stage_descriptor_storage_buffers: properties
+                .limits
+                .max_per_stage_descriptor_storage_buffers,
+            max_descriptor_set_storage_buffers: properties
+                .limits
+                .max_descriptor_set_storage_buffers,
             max_compute_work_group_count: properties.limits.max_compute_work_group_count,
             max_compute_work_group_size: properties.limits.max_compute_work_group_size,
             max_compute_work_group_invocations: properties

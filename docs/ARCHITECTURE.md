@@ -27,6 +27,17 @@ computed values, not plans or approximations presented as verified results.
   inputs/outputs and validating the transformed program.
 - **aixr-nn** binds typed native parameters, module training and checkpoint
   state to the reverse-mode tape.
+- **aixr-cpu-opt** contains explicit CPU blocked and SIMD matrix execution
+  policies, separate from the scalar reference path.
+- **aixr-precision** implements compact floating-point codecs and execution.
+- **aixr-runtime** manages bounded native CPU sessions, request queues and
+  actual host staging; computed intermediate-memory reservations are estimates.
+- **aixr-onnx** validates and lowers a static protobuf operator subset into
+  the native graph rather than delegating its execution.
+- **aixr-transformer** implements differentiable CPU attention and transformer
+  building blocks without a pretrained-model execution claim.
+- **aixr-opt-cli** executes and verifies both graph variants before creating
+  an optimized artifact.
 
 The first CPU implementation does not depend on another tensor framework.
 GPU and CPU backends use different native execution mechanisms. A software

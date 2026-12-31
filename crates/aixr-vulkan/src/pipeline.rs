@@ -11,6 +11,8 @@ pub(crate) enum Kernel {
     ReduceRows,
     SoftmaxRows,
     NormRows,
+    BatchedMatmul,
+    Attention,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -22,7 +24,37 @@ impl Kernel {
             Self::ReduceRows => include_bytes!("../shaders/spv/reduce_rows.comp.spv"),
             Self::SoftmaxRows => include_bytes!("../shaders/spv/softmax_rows.comp.spv"),
             Self::NormRows => include_bytes!("../shaders/spv/norm_rows.comp.spv"),
+            Self::BatchedMatmul => include_bytes!("../shaders/spv/batched_matmul.comp.spv"),
+            Self::Attention => include_bytes!("../shaders/spv/attention.comp.spv"),
         }
+    }
+    pub(crate) fn binding_count(self) -> u32 {
+        match self {
+            Self::Attention => 6,
+            _ => 4,
+        }
+    }
+    pub(crate) fn check_descriptor_limits(self, ctx: &Context) -> Result<()> {
+        let requested = self.binding_count();
+        for (name, maximum) in [
+            (
+                "maxPerStageDescriptorStorageBuffers",
+                ctx.info.max_per_stage_descriptor_storage_buffers,
+            ),
+            (
+                "maxDescriptorSetStorageBuffers",
+                ctx.info.max_descriptor_set_storage_buffers,
+            ),
+        ] {
+            if requested > maximum {
+                return Err(Error::Limit {
+                    name,
+                    requested: u64::from(requested),
+                    maximum: u64::from(maximum),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -50,12 +82,15 @@ pub(crate) struct Pipeline {
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
+    binding_count: u32,
 }
 impl Pipeline {
     pub(crate) fn new(ctx: Arc<Context>, kernel: Kernel) -> Result<Self> {
         ctx.check_health()?;
+        kernel.check_descriptor_limits(&ctx)?;
+        let binding_count = kernel.binding_count();
         let words = parse_spirv(kernel.code())?;
-        let bindings: Vec<_> = (0..4)
+        let bindings: Vec<_> = (0..binding_count)
             .map(|binding| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(binding)
@@ -78,6 +113,7 @@ impl Pipeline {
             pipeline: vk::Pipeline::null(),
             layout: vk::PipelineLayout::null(),
             set_layout,
+            binding_count,
         };
         let layouts = [set_layout];
         result.layout = unsafe {
@@ -137,12 +173,15 @@ impl Pipeline {
 
     pub(crate) fn descriptors<'a>(
         &'a self,
-        allocations: [&'a Allocation; 4],
+        allocations: &[&'a Allocation],
     ) -> Result<Descriptors<'a>> {
         self.ctx.check_health()?;
+        if allocations.len() != self.binding_count as usize {
+            return Err(Error::Internal("kernel descriptor count mismatch".into()));
+        }
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(4)];
+            .descriptor_count(self.binding_count)];
         let pool = unsafe {
             self.ctx.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -246,10 +285,14 @@ mod tests {
             Kernel::ReduceRows,
             Kernel::SoftmaxRows,
             Kernel::NormRows,
+            Kernel::BatchedMatmul,
+            Kernel::Attention,
         ] {
             assert!(parse_spirv(kernel.code()).unwrap().len() > 5);
         }
         assert!(parse_spirv(&[0; 20]).is_err());
         assert!(parse_spirv(&[0; 19]).is_err());
+        assert_eq!(Kernel::Attention.binding_count(), 6);
+        assert_eq!(Kernel::BatchedMatmul.binding_count(), 4);
     }
 }

@@ -1,0 +1,882 @@
+use crate::{
+    backend::{GraphBackend, NativeCpu},
+    data::PooledTensor,
+    types::*,
+};
+use aixr_graph::schema::{FloatType, TensorSet};
+use aixr_graph::{Graph, TensorData};
+use aixr_memory::{BufferPool, Request, Reservation};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
+fn runtime_id() -> Result<u64> {
+    loop {
+        let id = NEXT_RUNTIME.load(Ordering::Relaxed);
+        let next = id.checked_add(1).ok_or(Error::Overflow)?;
+        if NEXT_RUNTIME
+            .compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Ok(id);
+        }
+    }
+}
+struct SessionRecord {
+    open: bool,
+    inflight: usize,
+}
+struct EventRecord {
+    status: EventStatus,
+    cancel: Arc<AtomicBool>,
+    output_slots: usize,
+}
+struct OutputRecord {
+    owner: SessionId,
+    tensor: PooledTensor,
+}
+struct Job {
+    session: SessionId,
+    event: EventId,
+    graph: Graph,
+    inputs: BTreeMap<String, PooledTensor>,
+    outputs: BTreeMap<String, PooledTensor>,
+    // Real host pool admission charge, held until job is terminal. Temporary
+    // aixr-core allocations themselves are not physically backed by this reservation.
+    _admission: Reservation,
+    cancel: Arc<AtomicBool>,
+}
+struct JobResult {
+    outputs: BTreeMap<String, PooledTensor>,
+    wall_ns: u128,
+    nodes: Vec<CpuNodeTrace>,
+}
+impl Job {
+    fn run(
+        mut self,
+        limits: &aixr_graph::Limits,
+        backend: &dyn GraphBackend,
+    ) -> Result<Option<JobResult>> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let mut input = TensorSet::new();
+        for (name, t) in &self.inputs {
+            input.insert(name.clone(), t.to_tensor_data()?);
+        }
+        // Cancellation is cooperative at graph boundaries. W1 graph executor
+        // does not yet offer safe per-kernel interruption.
+        if self.cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let report = backend.dispatch(&self.graph, &input, limits)?;
+        if self.cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if report.device != "cpu" || report.fallback_used || report.vulkan.is_some() {
+            return Err(Error::Internal("CPU dispatch returned another backend"));
+        }
+        if report.outputs.len() != self.outputs.len() {
+            return Err(Error::Internal("graph output count mismatch"));
+        }
+        for (name, data) in &report.outputs {
+            self.outputs
+                .get_mut(name)
+                .ok_or(Error::Internal("unknown graph output"))?
+                .encode(data)?;
+        }
+        let nodes = report
+            .trace
+            .into_iter()
+            .map(|n| CpuNodeTrace {
+                id: n.id,
+                operation: n.operation,
+                timing_scope: n.timing_scope,
+                actual_host_wall_ns: n.elapsed_ns,
+            })
+            .collect();
+        Ok(Some(JobResult {
+            outputs: std::mem::take(&mut self.outputs),
+            wall_ns: report.elapsed_ns,
+            nodes,
+        }))
+    }
+}
+#[derive(Default)]
+struct State {
+    shutdown: bool,
+    paused: bool,
+    next_session: u64,
+    next_event: u64,
+    next_output: u64,
+    sessions: BTreeMap<SessionId, SessionRecord>,
+    events: BTreeMap<EventId, EventRecord>,
+    outputs: BTreeMap<OutputId, OutputRecord>,
+    queue: VecDeque<Job>,
+    inflight: usize,
+    running: usize,
+    reserved_output_handles: usize,
+    completed: u64,
+    failed: u64,
+    cancelled: u64,
+    rejected: u64,
+}
+struct Shared {
+    id: u64,
+    config: RuntimeConfig,
+    pool: BufferPool,
+    backend: Arc<dyn GraphBackend>,
+    start: Instant,
+    state: Mutex<State>,
+    wake: Condvar,
+}
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn now(&self) -> u128 {
+        self.start.elapsed().as_nanos()
+    }
+    fn cpu(&self) -> DeviceId {
+        DeviceId {
+            runtime: self.id,
+            ordinal: 0,
+        }
+    }
+    fn session(&self, s: &State, id: SessionId) -> Result<()> {
+        if id.runtime != self.id {
+            return Err(Error::ForeignHandle);
+        }
+        if s.sessions.get(&id).is_none_or(|r| !r.open) {
+            return Err(Error::StaleSession);
+        }
+        Ok(())
+    }
+    fn check_event(&self, s: &State, session: SessionId, event: EventId) -> Result<()> {
+        self.session(s, session)?;
+        if event.runtime != self.id || event.session != session.seq {
+            return Err(Error::ForeignHandle);
+        }
+        if !s.events.contains_key(&event) {
+            return Err(Error::StaleEvent);
+        }
+        Ok(())
+    }
+    fn check_output(&self, s: &State, session: SessionId, output: OutputId) -> Result<()> {
+        self.session(s, session)?;
+        if output.runtime != self.id || output.session != session.seq {
+            return Err(Error::ForeignHandle);
+        }
+        if s.outputs.get(&output).is_none_or(|o| o.owner != session) {
+            return Err(Error::StaleOutput);
+        }
+        Ok(())
+    }
+}
+/// Native CPU worker queue. Drop requests cancellation of queued/running work
+/// and joins workers; a running non-interruptible kernel may finish first.
+pub struct Runtime {
+    shared: Arc<Shared>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+impl Runtime {
+    pub fn new(config: RuntimeConfig) -> Result<Self> {
+        Self::new_with_backend(config, Arc::new(NativeCpu))
+    }
+    fn new_with_backend(config: RuntimeConfig, backend: Arc<dyn GraphBackend>) -> Result<Self> {
+        config.validate()?;
+        let pool = BufferPool::new(config.host_pool.clone())?;
+        let id = runtime_id()?;
+        let shared = Arc::new(Shared {
+            id,
+            config,
+            pool,
+            backend,
+            start: Instant::now(),
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+        });
+        let mut workers = Vec::new();
+        for ordinal in 0..shared.config.workers {
+            let worker_shared = shared.clone();
+            match thread::Builder::new()
+                .name(format!("aixr-cpu-{ordinal}"))
+                .spawn(move || worker(worker_shared, ordinal))
+            {
+                Ok(thread) => workers.push(thread),
+                Err(e) => {
+                    shared.lock().shutdown = true;
+                    shared.wake.notify_all();
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                    return Err(Error::WorkerSpawn(e.to_string()));
+                }
+            }
+        }
+        Ok(Self {
+            shared,
+            workers: Mutex::new(workers),
+        })
+    }
+    pub fn id(&self) -> u64 {
+        self.shared.id
+    }
+    pub fn cpu_device(&self) -> DeviceId {
+        self.shared.cpu()
+    }
+    pub fn devices(&self) -> Vec<DeviceInfo> {
+        vec![DeviceInfo {
+            id: self.cpu_device(),
+            kind: DeviceKind::NativeCpu,
+            backend: "aixr-core native CPU",
+            workers: self.shared.config.workers,
+            host_pool_budget_bytes: self.shared.config.host_pool.budget_bytes,
+            supported_dtypes: [FloatType::F32, FloatType::F64],
+        }]
+    }
+    pub fn find_device(&self, name: &str) -> Result<DeviceId> {
+        if name == "cpu" {
+            Ok(self.cpu_device())
+        } else {
+            Err(Error::UnsupportedDevice(name.into()))
+        }
+    }
+    pub fn open_session(&self) -> Result<SessionId> {
+        let mut s = self.shared.lock();
+        if s.shutdown {
+            return Err(Error::Shutdown);
+        }
+        if s.sessions.len() >= self.shared.config.max_sessions {
+            return Err(Error::Busy {
+                resource: "session",
+                limit: self.shared.config.max_sessions,
+            });
+        }
+        let id = SessionId {
+            runtime: self.id(),
+            seq: s.next_session,
+        };
+        s.next_session = s.next_session.checked_add(1).ok_or(Error::Overflow)?;
+        s.sessions.insert(
+            id,
+            SessionRecord {
+                open: true,
+                inflight: 0,
+            },
+        );
+        Ok(id)
+    }
+    /// Submission performs strict graph validation and stages actual input/output bytes
+    /// before publishing a queue record. On any failure RAII releases all reservations,
+    /// leaving resource-table counts unchanged.
+    pub fn submit_graph(
+        &self,
+        session: SessionId,
+        device: DeviceId,
+        mut graph: Graph,
+        external: TensorSet,
+    ) -> Result<EventId> {
+        let submitted = self.shared.now();
+        let mut s = self.shared.lock();
+        let result = (|| {
+            if s.shutdown {
+                return Err(Error::Shutdown);
+            }
+            self.shared.session(&s, session)?;
+            if device.runtime != self.id() {
+                return Err(Error::ForeignHandle);
+            }
+            if device != self.cpu_device() {
+                return Err(Error::UnsupportedDevice(format!(
+                    "ordinal {}",
+                    device.ordinal
+                )));
+            }
+            let c = &self.shared.config;
+            if s.inflight >= c.max_inflight {
+                return Err(Error::Busy {
+                    resource: "global inflight",
+                    limit: c.max_inflight,
+                });
+            }
+            if s.sessions[&session].inflight >= c.max_session_inflight {
+                return Err(Error::Busy {
+                    resource: "session inflight",
+                    limit: c.max_session_inflight,
+                });
+            }
+            if s.events.len() >= c.max_events {
+                return Err(Error::Busy {
+                    resource: "event record",
+                    limit: c.max_events,
+                });
+            }
+            let output_slots = graph.outputs.len();
+            let all_outputs = s
+                .outputs
+                .len()
+                .checked_add(s.reserved_output_handles)
+                .and_then(|n| n.checked_add(output_slots))
+                .ok_or(Error::Overflow)?;
+            if all_outputs > c.max_output_handles {
+                return Err(Error::Busy {
+                    resource: "output handle",
+                    limit: c.max_output_handles,
+                });
+            }
+            let validation = aixr_graph::validate(&graph, &c.graph_limits)
+                .map_err(|e| Error::GraphValidation(e.to_string()))?;
+            let graph_bytes = validation.values.values().try_fold(0usize, |sum, value| {
+                sum.checked_add(
+                    value
+                        .elements
+                        .checked_mul(value.dtype.byte_size())
+                        .ok_or(Error::Overflow)?,
+                )
+                .ok_or(Error::Overflow)
+            })?;
+            if graph_bytes > c.max_graph_logical_bytes {
+                return Err(Error::Busy {
+                    resource: "graph logical byte estimate",
+                    limit: c.max_graph_logical_bytes,
+                });
+            }
+            // Reserve the graph's cumulative logical tensor bytes before staging.
+            let admission = self.shared.pool.reserve(Request::new(graph_bytes, 1))?;
+            let admission_charge = admission.charge_bytes();
+            let resolved = aixr_graph::execute::resolve_inputs(&graph, &external, &c.graph_limits)
+                .map_err(|e| Error::GraphValidation(e.to_string()))?;
+            let mut inputs = BTreeMap::new();
+            let mut input_capacity = 0usize;
+            for (name, data) in resolved {
+                let mut pooled =
+                    PooledTensor::allocate(&self.shared.pool, data.shape.clone(), data.dtype)?;
+                pooled.encode(&data)?;
+                input_capacity = input_capacity
+                    .checked_add(pooled.capacity_bytes())
+                    .ok_or(Error::Overflow)?;
+                inputs.insert(name, pooled);
+            }
+            // Inline values now exist in owned staged bytes; queued graph stores declarations only.
+            for i in &mut graph.inputs {
+                i.data = None;
+            }
+            let mut outputs = BTreeMap::new();
+            let mut output_capacity = 0usize;
+            for name in &graph.outputs {
+                let value = &validation.values[name];
+                let pooled =
+                    PooledTensor::allocate(&self.shared.pool, value.shape.clone(), value.dtype)?;
+                output_capacity = output_capacity
+                    .checked_add(pooled.capacity_bytes())
+                    .ok_or(Error::Overflow)?;
+                outputs.insert(name.clone(), pooled);
+            }
+            let event = EventId {
+                runtime: self.id(),
+                session: session.seq,
+                seq: s.next_event,
+            };
+            s.next_event = s.next_event.checked_add(1).ok_or(Error::Overflow)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let trace = EventTrace {
+                submitted_ns: submitted,
+                admitted_ns: self.shared.now(),
+                started_ns: None,
+                finished_ns: None,
+                worker: None,
+                graph_wall_ns: None,
+                input_capacity_bytes: input_capacity,
+                output_capacity_bytes: output_capacity,
+                admission_charge_bytes: admission_charge,
+                logical_graph_bytes: graph_bytes,
+                nodes: Vec::new(),
+            };
+            s.events.insert(
+                event,
+                EventRecord {
+                    status: EventStatus {
+                        event,
+                        device,
+                        phase: JobPhase::Queued,
+                        cancel_requested: false,
+                        trace,
+                    },
+                    cancel: cancel.clone(),
+                    output_slots,
+                },
+            );
+            s.sessions.get_mut(&session).unwrap().inflight += 1;
+            s.inflight += 1;
+            s.reserved_output_handles += output_slots;
+            s.queue.push_back(Job {
+                session,
+                event,
+                graph,
+                inputs,
+                outputs,
+                _admission: admission,
+                cancel,
+            });
+            Ok(event)
+        })();
+        if result.is_err() {
+            s.rejected = s.rejected.saturating_add(1);
+        }
+        drop(s);
+        self.shared.wake.notify_all();
+        result
+    }
+    pub fn poll(&self, session: SessionId, event: EventId) -> Result<EventStatus> {
+        let s = self.shared.lock();
+        self.shared.check_event(&s, session, event)?;
+        Ok(s.events[&event].status.clone())
+    }
+    /// Wait for terminal state, with a monotonic relative timeout.
+    pub fn wait(
+        &self,
+        session: SessionId,
+        event: EventId,
+        timeout: Duration,
+    ) -> Result<EventStatus> {
+        let start = Instant::now();
+        let mut s = self.shared.lock();
+        loop {
+            self.shared.check_event(&s, session, event)?;
+            let status = &s.events[&event].status;
+            if status.phase.is_terminal() {
+                return Ok(status.clone());
+            }
+            let remaining = timeout.checked_sub(start.elapsed()).ok_or(Error::Timeout)?;
+            let (guard, timed) = self
+                .shared
+                .wake
+                .wait_timeout(s, remaining.min(Duration::from_secs(60)))
+                .unwrap_or_else(|e| e.into_inner());
+            s = guard;
+            if timed.timed_out() && start.elapsed() >= timeout {
+                self.shared.check_event(&s, session, event)?;
+                if !s.events[&event].status.phase.is_terminal() {
+                    return Err(Error::Timeout);
+                }
+            }
+        }
+    }
+    pub fn cancel(&self, session: SessionId, event: EventId) -> Result<CancelResult> {
+        let mut s = self.shared.lock();
+        self.shared.check_event(&s, session, event)?;
+        match s.events[&event].status.phase {
+            JobPhase::Queued => {
+                let pos = s
+                    .queue
+                    .iter()
+                    .position(|j| j.event == event)
+                    .ok_or(Error::Internal("queued event absent"))?;
+                let job = s.queue.remove(pos).unwrap();
+                // Drop the actual input/output buffers and admission charge before publishing terminal state.
+                drop(job);
+                terminal_cancel(&self.shared, &mut s, session, event);
+                drop(s);
+                self.shared.wake.notify_all();
+                Ok(CancelResult::CancelledQueued)
+            }
+            JobPhase::Running => {
+                let r = s.events.get_mut(&event).unwrap();
+                r.cancel.store(true, Ordering::Release);
+                r.status.cancel_requested = true;
+                Ok(CancelResult::RequestedRunning)
+            }
+            _ => Ok(CancelResult::AlreadyTerminal),
+        }
+    }
+    pub fn forget_event(&self, session: SessionId, event: EventId) -> Result<()> {
+        let mut s = self.shared.lock();
+        self.shared.check_event(&s, session, event)?;
+        if !s.events[&event].status.phase.is_terminal() {
+            return Err(Error::EventNotTerminal);
+        }
+        s.events.remove(&event);
+        Ok(())
+    }
+    pub fn borrow_output(&self, session: SessionId, id: OutputId) -> Result<PooledTensor> {
+        let s = self.shared.lock();
+        self.shared.check_output(&s, session, id)?;
+        Ok(s.outputs[&id].tensor.clone())
+    }
+    pub fn read_output(&self, session: SessionId, id: OutputId) -> Result<TensorData> {
+        self.borrow_output(session, id)?.to_tensor_data()
+    }
+    pub fn release_output(&self, session: SessionId, id: OutputId) -> Result<()> {
+        let mut s = self.shared.lock();
+        self.shared.check_output(&s, session, id)?;
+        s.outputs.remove(&id);
+        Ok(())
+    }
+    /// Immediately invalidates session-owned handles, removes queued work and
+    /// marks running work cancelled. A running native graph may finish first.
+    pub fn close_session(&self, session: SessionId) -> Result<()> {
+        let mut s = self.shared.lock();
+        self.shared.session(&s, session)?;
+        close_locked(&self.shared, &mut s, session);
+        drop(s);
+        self.shared.wake.notify_all();
+        Ok(())
+    }
+    pub fn pause_dispatch(&self) -> Result<()> {
+        let mut s = self.shared.lock();
+        if s.shutdown {
+            return Err(Error::Shutdown);
+        }
+        s.paused = true;
+        Ok(())
+    }
+    pub fn resume_dispatch(&self) -> Result<()> {
+        let mut s = self.shared.lock();
+        if s.shutdown {
+            return Err(Error::Shutdown);
+        }
+        s.paused = false;
+        drop(s);
+        self.shared.wake.notify_all();
+        Ok(())
+    }
+    pub fn stats(&self) -> RuntimeStats {
+        let s = self.shared.lock();
+        RuntimeStats {
+            dispatch_paused: s.paused,
+            sessions: s.sessions.values().filter(|r| r.open).count(),
+            closing_sessions: s.sessions.values().filter(|r| !r.open).count(),
+            queued: s.queue.len(),
+            running: s.running,
+            inflight: s.inflight,
+            event_records: s.events.len(),
+            outputs: s.outputs.len(),
+            reserved_output_handles: s.reserved_output_handles,
+            completed_jobs: s.completed,
+            failed_jobs: s.failed,
+            cancelled_jobs: s.cancelled,
+            rejected_submissions: s.rejected,
+            host_pool: self.shared.pool.stats(),
+        }
+    }
+    pub fn purge_idle_host_cache(&self) -> usize {
+        self.shared.pool.purge()
+    }
+    pub fn validate_accounting(&self) -> Result<()> {
+        let s = self.shared.lock();
+        let inflight = s
+            .events
+            .values()
+            .filter(|r| !r.status.phase.is_terminal())
+            .count();
+        let running = s
+            .events
+            .values()
+            .filter(|r| r.status.phase == JobPhase::Running)
+            .count();
+        let reserved = s
+            .events
+            .values()
+            .filter(|r| !r.status.phase.is_terminal())
+            .map(|r| r.output_slots)
+            .sum::<usize>();
+        if inflight != s.inflight
+            || running != s.running
+            || s.queue.len() + running != inflight
+            || reserved != s.reserved_output_handles
+            || s.outputs.len() + reserved > self.shared.config.max_output_handles
+            || s.events.len() > self.shared.config.max_events
+            || s.sessions.len() > self.shared.config.max_sessions
+            || inflight > self.shared.config.max_inflight
+        {
+            return Err(Error::Internal("resource table count mismatch"));
+        }
+        for (id, session) in &s.sessions {
+            if s.events
+                .iter()
+                .filter(|(e, r)| e.session == id.seq && !r.status.phase.is_terminal())
+                .count()
+                != session.inflight
+            {
+                return Err(Error::Internal("session inflight count mismatch"));
+            }
+        }
+        for job in &s.queue {
+            if s.events
+                .get(&job.event)
+                .is_none_or(|r| r.status.phase != JobPhase::Queued)
+            {
+                return Err(Error::Internal("queue event mismatch"));
+            }
+        }
+        self.shared.pool.validate_accounting()?;
+        Ok(())
+    }
+    /// Stops admission, cancels all sessions and joins worker threads.
+    pub fn shutdown(&self) {
+        let mut s = self.shared.lock();
+        s.shutdown = true;
+        let sessions: Vec<_> = s
+            .sessions
+            .iter()
+            .filter_map(|(id, r)| r.open.then_some(*id))
+            .collect();
+        for session in sessions {
+            close_locked(&self.shared, &mut s, session);
+        }
+        drop(s);
+        self.shared.wake.notify_all();
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        for h in workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn release_slots(s: &mut State, session: SessionId, event: EventId) {
+    let output_slots = s.events[&event].output_slots;
+    s.reserved_output_handles -= output_slots;
+    s.inflight -= 1;
+    s.sessions
+        .get_mut(&session)
+        .expect("live job session")
+        .inflight -= 1;
+}
+fn terminal_cancel(shared: &Shared, s: &mut State, session: SessionId, event: EventId) {
+    release_slots(s, session, event);
+    let r = s.events.get_mut(&event).unwrap();
+    r.cancel.store(true, Ordering::Release);
+    r.status.cancel_requested = true;
+    r.status.phase = JobPhase::Cancelled;
+    r.status.trace.finished_ns = Some(shared.now());
+    s.cancelled = s.cancelled.saturating_add(1);
+}
+fn close_locked(shared: &Shared, s: &mut State, session: SessionId) {
+    s.sessions.get_mut(&session).unwrap().open = false;
+    let mut i = 0;
+    while i < s.queue.len() {
+        if s.queue[i].session == session {
+            let job = s.queue.remove(i).unwrap();
+            let event = job.event;
+            drop(job);
+            terminal_cancel(shared, s, session, event);
+        } else {
+            i += 1;
+        }
+    }
+    for (id, r) in &mut s.events {
+        if id.session == session.seq && r.status.phase == JobPhase::Running {
+            r.cancel.store(true, Ordering::Release);
+            r.status.cancel_requested = true;
+        }
+    }
+    s.events
+        .retain(|id, r| id.session != session.seq || !r.status.phase.is_terminal());
+    s.outputs.retain(|_, o| o.owner != session);
+    if s.sessions[&session].inflight == 0 {
+        s.sessions.remove(&session);
+    }
+}
+fn worker(shared: Arc<Shared>, ordinal: usize) {
+    loop {
+        let job = {
+            let mut s = shared.lock();
+            while (s.queue.is_empty() || s.paused) && !s.shutdown {
+                s = shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            if s.queue.is_empty() && s.shutdown {
+                return;
+            }
+            let job = s.queue.pop_front().expect("nonempty queue");
+            let r = s.events.get_mut(&job.event).expect("queued event");
+            r.status.phase = JobPhase::Running;
+            r.status.trace.started_ns = Some(shared.now());
+            r.status.trace.worker = Some(ordinal);
+            s.running += 1;
+            shared.wake.notify_all();
+            job
+        };
+        let session = job.session;
+        let event = job.event;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            job.run(&shared.config.graph_limits, shared.backend.as_ref())
+        }))
+        .unwrap_or(Err(Error::WorkerPanicked));
+        let mut s = shared.lock();
+        s.running -= 1;
+        // The job owned its staging inputs and admission reservation; these
+        // dropped before the completion state is published.
+        let closing = !s.sessions[&session].open;
+        let cancelled = s.events[&event].cancel.load(Ordering::Acquire) || closing || s.shutdown;
+        release_slots(&mut s, session, event);
+        let mut wall = None;
+        let mut nodes = Vec::new();
+        let phase = if cancelled {
+            drop(result);
+            s.cancelled = s.cancelled.saturating_add(1);
+            JobPhase::Cancelled
+        } else {
+            match result {
+                Ok(Some(result)) => {
+                    wall = Some(result.wall_ns);
+                    nodes = result.nodes;
+                    let count = u64::try_from(result.outputs.len()).ok();
+                    if count.and_then(|n| s.next_output.checked_add(n)).is_none() {
+                        s.failed = s.failed.saturating_add(1);
+                        JobPhase::Failed(Error::Overflow)
+                    } else {
+                        let mut handles = Vec::new();
+                        for (name, tensor) in result.outputs {
+                            let id = OutputId {
+                                runtime: shared.id,
+                                session: session.seq,
+                                seq: s.next_output,
+                            };
+                            s.next_output += 1;
+                            handles.push(OutputInfo {
+                                id,
+                                name,
+                                shape: tensor.shape().to_vec(),
+                                dtype: tensor.dtype(),
+                                logical_bytes: tensor.logical_bytes(),
+                            });
+                            s.outputs.insert(
+                                id,
+                                OutputRecord {
+                                    owner: session,
+                                    tensor,
+                                },
+                            );
+                        }
+                        s.completed = s.completed.saturating_add(1);
+                        JobPhase::Succeeded(handles)
+                    }
+                }
+                Ok(None) => {
+                    s.cancelled = s.cancelled.saturating_add(1);
+                    JobPhase::Cancelled
+                }
+                Err(e) => {
+                    s.failed = s.failed.saturating_add(1);
+                    JobPhase::Failed(e)
+                }
+            }
+        };
+        if closing {
+            s.events.remove(&event);
+            if s.sessions[&session].inflight == 0 {
+                s.sessions.remove(&session);
+            }
+        } else {
+            let r = s.events.get_mut(&event).unwrap();
+            r.status.phase = phase;
+            r.status.trace.finished_ns = Some(shared.now());
+            r.status.trace.graph_wall_ns = wall;
+            r.status.trace.nodes = nodes;
+        }
+        drop(s);
+        shared.wake.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use aixr_graph::schema::{Attributes, Input, Node, Operation, Scalar};
+    use std::sync::atomic::AtomicUsize;
+    struct FaultOnce {
+        calls: AtomicUsize,
+        panic: bool,
+    }
+    impl GraphBackend for FaultOnce {
+        fn dispatch(
+            &self,
+            g: &Graph,
+            x: &TensorSet,
+            l: &aixr_graph::Limits,
+        ) -> Result<aixr_graph::RunReport> {
+            // Explicit unit-test failure injection. Successful second call uses
+            // actual native CPU execution, not a simulated backend result.
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                if self.panic {
+                    panic!("injected worker-dispatch panic");
+                }
+                return Err(Error::GraphExecution("injected backend failure".into()));
+            }
+            NativeCpu.dispatch(g, x, l)
+        }
+    }
+    fn scalar_graph() -> Graph {
+        Graph {
+            version: 1,
+            inputs: vec![Input {
+                id: "x".into(),
+                shape: vec![],
+                dtype: FloatType::F32,
+                data: Some(vec![Scalar::Number(7.)]),
+            }],
+            nodes: vec![Node {
+                id: "neg".into(),
+                op: Operation::Neg,
+                inputs: vec!["x".into()],
+                attrs: Attributes::default(),
+            }],
+            outputs: vec!["neg".into()],
+        }
+    }
+    fn fault_test(panic: bool, expected: Error) {
+        let r = Runtime::new_with_backend(
+            RuntimeConfig::bounded(4096, 1),
+            Arc::new(FaultOnce {
+                calls: AtomicUsize::new(0),
+                panic,
+            }),
+        )
+        .unwrap();
+        let s = r.open_session().unwrap();
+        let a = r
+            .submit_graph(s, r.cpu_device(), scalar_graph(), TensorSet::new())
+            .unwrap();
+        assert_eq!(
+            r.wait(s, a, Duration::from_secs(10)).unwrap().phase,
+            JobPhase::Failed(expected)
+        );
+        assert_eq!(r.stats().failed_jobs, 1);
+        assert_eq!(r.stats().inflight, 0);
+        assert_eq!(r.stats().reserved_output_handles, 0);
+        assert_eq!(r.stats().host_pool.reservations, 0);
+        assert_eq!(r.stats().host_pool.live_capacity_bytes, 0);
+        r.purge_idle_host_cache();
+        assert_eq!(r.stats().host_pool.charged_bytes(), 0);
+        let b = r
+            .submit_graph(s, r.cpu_device(), scalar_graph(), TensorSet::new())
+            .unwrap();
+        let phase = r.wait(s, b, Duration::from_secs(10)).unwrap().phase;
+        let JobPhase::Succeeded(out) = phase else {
+            panic!("worker did not recover")
+        };
+        assert_eq!(r.read_output(s, out[0].id).unwrap().data[0].value(), -7.);
+        assert_eq!(r.stats().completed_jobs, 1);
+        r.validate_accounting().unwrap();
+    }
+    #[test]
+    fn backend_error_releases_every_charge_and_worker_recovers() {
+        fault_test(
+            false,
+            Error::GraphExecution("injected backend failure".into()),
+        );
+    }
+    #[test]
+    fn worker_panic_releases_every_charge_and_worker_recovers() {
+        fault_test(true, Error::WorkerPanicked);
+    }
+}

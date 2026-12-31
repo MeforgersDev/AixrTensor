@@ -1,7 +1,7 @@
 use crate::{
     context::Context,
     instance::{AdapterPolicy, DeviceInfo},
-    memory::{self, Allocation, GpuBuffer},
+    memory::{self, Allocation, GpuBuffer, GpuMask},
     pipeline::{Kernel, Pipeline},
     Error, Result,
 };
@@ -44,6 +44,44 @@ pub enum RowReduction {
     Mean = 1,
     Max = 2,
     Min = 3,
+}
+
+/// Explicit contiguous Q[batches,query_rows,head_width],
+/// K[batches,key_rows,head_width], V[batches,key_rows,value_width] shape.
+/// Leading batch and head dimensions may be flattened if they are identical
+/// across the inputs. Implicit batch broadcast and arbitrary strides are not
+/// supported by this raw-buffer executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionShape {
+    pub batches: usize,
+    pub query_rows: usize,
+    pub key_rows: usize,
+    pub head_width: usize,
+    pub value_width: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionMaskLayout {
+    /// One shared contiguous [query_rows,key_rows] mask.
+    Shared,
+    /// Contiguous [batches,query_rows,key_rows] mask.
+    PerBatch,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AttentionMask<'a> {
+    pub buffer: &'a GpuMask,
+    pub layout: AttentionMaskLayout,
+}
+
+/// Top-left causal mask (key index <= query index), optional explicit allow
+/// mask, and nonnegative finite F32 score scale. None uses 1/sqrt(head_width).
+/// A positive scale must be normal F32, not subnormal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AttentionOptions<'a> {
+    pub causal: bool,
+    pub mask: Option<AttentionMask<'a>>,
+    pub scale: Option<f32>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -217,12 +255,15 @@ impl VulkanBackend {
         self.stats.completed(duration);
         Ok(())
     }
-    fn upload_params(&self, params: [u32; 4]) -> Result<Allocation> {
-        let bytes = 16;
+    fn upload_params(&self, params: &[u32]) -> Result<Allocation> {
+        if params.is_empty() {
+            return Err(Error::Internal("empty kernel parameters".into()));
+        }
+        let bytes = memory::f32_buffer_bytes(params.len(), self.info().max_storage_buffer_range)?;
         let dest = Allocation::device_storage(self.ctx.clone(), bytes)?;
         let mut staging =
             Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        staging.write_u32(&params)?;
+        staging.write_u32(params)?;
         self.copy_upload(&staging, &dest, bytes)?;
         add_counter(&self.stats.parameter_upload_bytes, bytes);
         Ok(dest)
@@ -250,19 +291,43 @@ impl VulkanBackend {
     ) -> Result<()> {
         self.check(a)?;
         self.check(b)?;
+        self.dispatch_allocations(
+            kernel,
+            &[&a.allocation, &b.allocation],
+            output,
+            &params,
+            groups,
+        )
+    }
+    fn dispatch_allocations(
+        &self,
+        kernel: Kernel,
+        inputs: &[&Allocation],
+        output: &GpuBuffer,
+        params: &[u32],
+        groups: [u32; 3],
+    ) -> Result<()> {
+        for input in inputs {
+            if !Arc::ptr_eq(&input.ctx, &self.ctx) {
+                return Err(Error::ForeignBuffer);
+            }
+        }
         self.check(output)?;
         if output.is_empty() {
             return Ok(());
         }
+        kernel.check_descriptor_limits(&self.ctx)?;
+        if inputs.len() + 2 != kernel.binding_count() as usize {
+            return Err(Error::Internal("kernel input count mismatch".into()));
+        }
         check_dispatch(groups, self.info().max_compute_work_group_count)?;
         let params_allocation = self.upload_params(params)?;
         let pipeline = self.pipeline(kernel)?;
-        let descriptors = pipeline.descriptors([
-            &a.allocation,
-            &b.allocation,
-            &output.allocation,
-            &params_allocation,
-        ])?;
+        let mut allocations = Vec::with_capacity(inputs.len() + 2);
+        allocations.extend_from_slice(inputs);
+        allocations.push(&output.allocation);
+        allocations.push(&params_allocation);
+        let descriptors = pipeline.descriptors(&allocations)?;
         let duration = self.ctx.submit(|command| unsafe {
             self.ctx.device.cmd_bind_pipeline(
                 command,
@@ -365,6 +430,156 @@ impl VulkanBackend {
             groups,
         )?;
         Ok(out)
+    }
+
+    /// Native tiled batched matrix multiply with independent contiguous
+    /// matrices A[batches,rows,inner] and B[batches,inner,cols]. Leading
+    /// batches must match exactly; flatten equal contiguous leading dims at
+    /// the caller. Result is [batches,rows,cols]. No CPU fallback or per-batch
+    /// readback/host reconstruction is performed.
+    pub fn batched_matmul_buffers(
+        &self,
+        a: &GpuBuffer,
+        b: &GpuBuffer,
+        batches: usize,
+        rows: usize,
+        inner: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.check(a)?;
+        self.check(b)?;
+        let shape = BatchedMatmulShape::new(a.len(), b.len(), batches, rows, inner, cols)?;
+        let groups = [
+            groups_for(shape.cols, 8),
+            groups_for(shape.rows, 8),
+            shape.batches,
+        ];
+        if shape.output_count != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(shape.output_count)?;
+        self.dispatch(
+            Kernel::BatchedMatmul,
+            a,
+            b,
+            &out,
+            [shape.rows, shape.inner, shape.cols, shape.batches],
+            groups,
+        )?;
+        Ok(out)
+    }
+
+    /// Upload a dense boolean allow-mask as device-resident u32 words.
+    /// Only an explicitly requested mask is uploaded; pure causal attention
+    /// does not allocate or materialize a query × key mask or score matrix.
+    pub fn upload_attention_mask(&self, values: &[bool]) -> Result<GpuMask> {
+        let bytes = memory::f32_buffer_bytes(values.len(), self.info().max_storage_buffer_range)?;
+        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        if !values.is_empty() {
+            let mut encoded = Vec::new();
+            encoded
+                .try_reserve_exact(values.len())
+                .map_err(|e| Error::Internal(format!("host mask allocation: {e}")))?;
+            encoded.extend(values.iter().map(|&v| u32::from(v)));
+            let mut staging =
+                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            staging.write_u32(&encoded)?;
+            self.copy_upload(&staging, &allocation, bytes)?;
+            add_counter(&self.stats.tensor_upload_bytes, bytes);
+        }
+        Ok(GpuMask {
+            allocation,
+            elements: values.len(),
+        })
+    }
+
+    /// Native streaming scaled dot-product attention for equal contiguous
+    /// batch/head dimensions. Each workgroup owns a query and at most 64
+    /// output columns. Online normalized weighted averaging avoids a dense
+    /// attention-score allocation; score work is repeated for value tiles.
+    /// Explicit masks permit only requested keys; masked K/V values are never
+    /// read. All-masked rows and empty key sequences yield +0; NaN scores
+    /// contaminate the row, all allowed -Inf scores yield NaN, and +Inf scores
+    /// share equal weight. F32 rounding is not a cross-device bitwise promise.
+    pub fn scaled_dot_product_attention_buffers(
+        &self,
+        query: &GpuBuffer,
+        key: &GpuBuffer,
+        value: &GpuBuffer,
+        shape: AttentionShape,
+        options: AttentionOptions<'_>,
+    ) -> Result<GpuBuffer> {
+        self.check(query)?;
+        self.check(key)?;
+        self.check(value)?;
+        let dimensions = AttentionDimensions::new(shape, query.len(), key.len(), value.len())?;
+        let scale = options
+            .scale
+            .unwrap_or_else(|| (1.0 / (f64::from(dimensions.depth)).sqrt()) as f32);
+        if !scale.is_finite() || scale < 0.0 || (scale != 0.0 && !scale.is_normal()) {
+            return Err(Error::InvalidShape(
+                "attention scale must be zero or positive normal F32".into(),
+            ));
+        }
+        let mut flags = u32::from(options.causal);
+        let mask_alloc = if let Some(mask) = options.mask {
+            if !Arc::ptr_eq(&mask.buffer.allocation.ctx, &self.ctx) {
+                return Err(Error::ForeignBuffer);
+            }
+            let expected = match mask.layout {
+                AttentionMaskLayout::Shared => checked_count(dimensions.q_len, dimensions.k_len)?,
+                AttentionMaskLayout::PerBatch => {
+                    checked_count3(dimensions.batches, dimensions.q_len, dimensions.k_len)?
+                }
+            };
+            if mask.buffer.len() != expected {
+                return Err(Error::InvalidShape(format!(
+                    "attention mask len {}, expected {expected}",
+                    mask.buffer.len()
+                )));
+            }
+            flags |= 2;
+            if mask.layout == AttentionMaskLayout::PerBatch {
+                flags |= 4;
+            }
+            &mask.buffer.allocation
+        } else {
+            // Binding 3 receives a valid read-only descriptor. In the unmasked
+            // branch shader code does not access it, so no dummy mask allocation.
+            &query.allocation
+        };
+        let groups = [
+            dimensions.q_len,
+            dimensions.batches,
+            groups_for(dimensions.value_width, 64),
+        ];
+        if dimensions.output_count != 0 {
+            Kernel::Attention.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let output = self.empty_or_output(dimensions.output_count)?;
+        self.dispatch_allocations(
+            Kernel::Attention,
+            &[
+                &query.allocation,
+                &key.allocation,
+                &value.allocation,
+                mask_alloc,
+            ],
+            &output,
+            &[
+                dimensions.batches,
+                dimensions.q_len,
+                dimensions.k_len,
+                dimensions.depth,
+                dimensions.value_width,
+                scale.to_bits(),
+                flags,
+                0,
+            ],
+            groups,
+        )?;
+        Ok(output)
     }
 
     /// Broadcast a rank-1 bias of length cols across the row-major matrix, then
@@ -605,6 +820,85 @@ fn checked_count(a: u32, b: u32) -> Result<usize> {
     let count = a.checked_mul(b).ok_or(Error::Overflow)?;
     usize::try_from(count).map_err(|_| Error::Overflow)
 }
+fn checked_count3(a: u32, b: u32, c: u32) -> Result<usize> {
+    // Check the matrix extent even for a zero batch. This makes the stride
+    // and matrix sizes explicit and prevents overflow in device indexing.
+    let matrix = b.checked_mul(c).ok_or(Error::Overflow)?;
+    checked_count(a, matrix)
+}
+
+struct BatchedMatmulShape {
+    batches: u32,
+    rows: u32,
+    inner: u32,
+    cols: u32,
+    output_count: usize,
+}
+impl BatchedMatmulShape {
+    fn new(
+        a_len: usize,
+        b_len: usize,
+        batches: usize,
+        rows: usize,
+        inner: usize,
+        cols: usize,
+    ) -> Result<Self> {
+        let batches = u32::try_from(batches).map_err(|_| Error::Overflow)?;
+        let rows = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        let inner = u32::try_from(inner).map_err(|_| Error::Overflow)?;
+        let cols = u32::try_from(cols).map_err(|_| Error::Overflow)?;
+        let expected_a = checked_count3(batches, rows, inner)?;
+        let expected_b = checked_count3(batches, inner, cols)?;
+        if a_len != expected_a || b_len != expected_b {
+            return Err(Error::InvalidShape(format!("batched matmul A={a_len} (expected {expected_a}), B={b_len} (expected {expected_b})")));
+        }
+        let output_count = checked_count3(batches, rows, cols)?;
+        Ok(Self {
+            batches,
+            rows,
+            inner,
+            cols,
+            output_count,
+        })
+    }
+}
+struct AttentionDimensions {
+    batches: u32,
+    q_len: u32,
+    k_len: u32,
+    depth: u32,
+    value_width: u32,
+    output_count: usize,
+}
+impl AttentionDimensions {
+    fn new(shape: AttentionShape, q_len: usize, k_len: usize, v_len: usize) -> Result<Self> {
+        let batches = u32::try_from(shape.batches).map_err(|_| Error::Overflow)?;
+        let query_rows = u32::try_from(shape.query_rows).map_err(|_| Error::Overflow)?;
+        let key_rows = u32::try_from(shape.key_rows).map_err(|_| Error::Overflow)?;
+        let depth = u32::try_from(shape.head_width).map_err(|_| Error::Overflow)?;
+        let value_width = u32::try_from(shape.value_width).map_err(|_| Error::Overflow)?;
+        if depth == 0 {
+            return Err(Error::InvalidShape(
+                "attention head_width must be positive".into(),
+            ));
+        }
+        let expected_q = checked_count3(batches, query_rows, depth)?;
+        let expected_k = checked_count3(batches, key_rows, depth)?;
+        let expected_v = checked_count3(batches, key_rows, value_width)?;
+        if q_len != expected_q || k_len != expected_k || v_len != expected_v {
+            return Err(Error::InvalidShape(format!("attention Q={q_len} (expected {expected_q}), K={k_len} (expected {expected_k}), V={v_len} (expected {expected_v})")));
+        }
+        let output_count = checked_count3(batches, query_rows, value_width)?;
+        Ok(Self {
+            batches,
+            q_len: query_rows,
+            k_len: key_rows,
+            depth,
+            value_width,
+            output_count,
+        })
+    }
+}
 struct RowShape {
     rows: u32,
     cols: u32,
@@ -729,5 +1023,59 @@ mod tests {
             MatmulShape::new(0, 0, u32::MAX as usize, 2, 0),
             Err(Error::Overflow)
         ));
+    }
+
+    #[test]
+    fn batched_and_attention_extent_validation() {
+        let mm = BatchedMatmulShape::new(12, 12, 2, 2, 3, 2).unwrap();
+        assert_eq!(mm.output_count, 8);
+        assert!(matches!(
+            BatchedMatmulShape::new(6, 12, 2, 2, 3, 2),
+            Err(Error::InvalidShape(_))
+        ));
+        assert!(matches!(
+            checked_count3(0, u32::MAX, 2),
+            Err(Error::Overflow)
+        ));
+        assert!(matches!(
+            checked_count3(u32::MAX, 2, 2),
+            Err(Error::Overflow)
+        ));
+        let shape = AttentionShape {
+            batches: 2,
+            query_rows: 3,
+            key_rows: 5,
+            head_width: 7,
+            value_width: 11,
+        };
+        let dims = AttentionDimensions::new(shape, 42, 70, 110).unwrap();
+        assert_eq!(dims.output_count, 66);
+        assert!(matches!(
+            AttentionDimensions::new(shape, 42, 69, 110),
+            Err(Error::InvalidShape(_))
+        ));
+        let no_head = AttentionShape {
+            head_width: 0,
+            batches: 0,
+            ..shape
+        };
+        assert!(matches!(
+            AttentionDimensions::new(no_head, 0, 0, 0),
+            Err(Error::InvalidShape(_))
+        ));
+        assert_eq!(
+            AttentionDimensions::new(
+                AttentionShape {
+                    key_rows: 0,
+                    ..shape
+                },
+                42,
+                0,
+                0
+            )
+            .unwrap()
+            .output_count,
+            66
+        );
     }
 }

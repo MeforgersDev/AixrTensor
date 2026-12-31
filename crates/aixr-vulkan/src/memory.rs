@@ -301,6 +301,38 @@ impl std::fmt::Debug for GpuBuffer {
             .finish_non_exhaustive()
     }
 }
+
+/// Immutable device-resident attention allow-mask. Each logical boolean is
+/// encoded as one u32 word (0 or 1). The type cannot be confused with an F32
+/// tensor. An explicitly supplied dense mask occupies its own storage; causal
+/// attention without a mask does not allocate a query×key tensor.
+#[derive(Clone)]
+pub struct GpuMask {
+    pub(crate) allocation: Arc<Allocation>,
+    pub(crate) elements: usize,
+}
+impl GpuMask {
+    pub fn len(&self) -> usize {
+        self.elements
+    }
+    pub fn is_empty(&self) -> bool {
+        self.elements == 0
+    }
+    pub fn logical_bytes(&self) -> u64 {
+        self.elements as u64 * 4
+    }
+    pub fn allocation_bytes(&self) -> u64 {
+        self.allocation.allocation_bytes
+    }
+}
+impl std::fmt::Debug for GpuMask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuMask")
+            .field("elements", &self.elements)
+            .field("device", &self.allocation.ctx.info.name)
+            .finish_non_exhaustive()
+    }
+}
 pub(crate) fn f32_buffer_bytes(elements: usize, maximum: u32) -> Result<u64> {
     if elements > u32::MAX as usize {
         return Err(Error::Overflow);

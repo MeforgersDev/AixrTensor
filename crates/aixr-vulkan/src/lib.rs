@@ -12,7 +12,10 @@ mod instance;
 mod memory;
 mod pipeline;
 
-pub use backend::{BinaryOp, ExecutionStats, RowReduction, UnaryOp, VulkanBackend};
+pub use backend::{
+    AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp, ExecutionStats,
+    RowReduction, UnaryOp, VulkanBackend,
+};
 pub use error::{Error, Result};
 pub use instance::{enumerate_devices, AdapterKind, AdapterPolicy, DeviceInfo, MemoryHeap};
-pub use memory::GpuBuffer;
+pub use memory::{GpuBuffer, GpuMask};

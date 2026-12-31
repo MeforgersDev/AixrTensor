@@ -1,0 +1,16 @@
+[package]
+name = "aixr-opt-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+
+[dependencies]
+aixr-graph = { path = "../aixr-graph" }
+aixr-opt = { path = "../aixr-opt" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "aixr-optimize"
+path = "src/main.rs"

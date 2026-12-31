@@ -1,0 +1,15 @@
+[package]
+name = "aixr-precision"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MeforgersDev/AixrTensor"
+description = "Native compact floating-point codecs, execution and calibrated precision selection"
+
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

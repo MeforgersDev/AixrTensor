@@ -1,0 +1,34 @@
+#version 450
+// Contiguous A[batch,m,k] × B[batch,k,n]. Equal leading batch
+// counts, independent matrices. No implicit broadcast or strided access.
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer X { float values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Y { float values[]; } y;
+layout(set=0,binding=2,std430) writeonly buffer Z { float values[]; } z;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
+shared float tile_a[8][8];
+shared float tile_b[8][8];
+void main() {
+    uint m=params.values[0], k=params.values[1], n=params.values[2], batches=params.values[3];
+    uint batch=gl_WorkGroupID.z;
+    if (batch>=batches) return;
+    uint row=gl_GlobalInvocationID.y, col=gl_GlobalInvocationID.x;
+    uint lx=gl_LocalInvocationID.x, ly=gl_LocalInvocationID.y;
+    // Host validates all three batch products before dispatch.
+    uint a_base=batch*m*k, b_base=batch*k*n, output_base=batch*m*n;
+    precise float acc=0.0;
+    uint tiles=k/8u+uint(k%8u!=0u);
+    for(uint t=0u;t<tiles;++t) {
+        uint ka=t*8u+lx, kb=t*8u+ly;
+        tile_a[ly][lx]=0.0;
+        tile_b[ly][lx]=0.0;
+        if(row<m && ka<k) tile_a[ly][lx]=x.values[a_base+row*k+ka];
+        if(kb<k && col<n) tile_b[ly][lx]=y.values[b_base+kb*n+col];
+        barrier();
+        for(uint j=0u;j<8u;++j) {
+            if(t*8u+j<k) acc+=tile_a[ly][j]*tile_b[j][lx];
+        }
+        barrier();
+    }
+    if(row<m && col<n) z.values[output_base+row*n+col]=acc;
+}

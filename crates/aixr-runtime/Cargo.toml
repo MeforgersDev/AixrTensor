@@ -1,0 +1,12 @@
+[package]
+name = "aixr-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MeforgersDev/AixrTensor"
+description = "Native CPU graph queue, resource sessions and bounded host staging"
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+aixr-graph = { path = "../aixr-graph" }
+aixr-memory = { path = "../aixr-memory" }
