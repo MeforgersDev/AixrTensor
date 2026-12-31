@@ -115,7 +115,9 @@ pub(crate) fn node_work(op: &Op, args: &[&ValueInfo], out: &ValueInfo) -> Result
             };
             charge(&mut w, passes, out.elements)?;
         }
-        FloatUnary { .. } | IntegerUnary { .. } | Not | Cast { .. } => {
+        Select => charge(&mut w, 4, out.elements)?,
+        FloatPowI { .. } => charge(&mut w, 24, out.elements)?,
+        FloatUnary { .. } | FloatAssertFinite | IntegerUnary { .. } | Not | Cast { .. } => {
             charge(&mut w, 1, out.elements)?;
         }
         Slice { .. } | Reshape { .. } | Permute { .. } | Broadcast { .. } => {

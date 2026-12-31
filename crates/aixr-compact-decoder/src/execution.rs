@@ -1,4 +1,6 @@
 use crate::{add, finite, mul, zeros, Error, Model, Result};
+#[path = "snapshot.rs"]
+mod snapshot;
 struct Cache {
     keys: Vec<f32>,
     values: Vec<f32>,
@@ -118,9 +120,24 @@ impl<'model, 'data> Session<'model, 'data> {
             let n = norm(&x, &layer.attention_norm, c.epsilon as f32)?;
             let mut q = model.project(&layer.query, &n)?;
             let mut k = model.project(&layer.key, &n)?;
-            let v = model.project(&layer.value, &n)?;
-            rotate(&mut q, c.head_dim()?, &model.frequencies, self.position)?;
-            rotate(&mut k, c.head_dim()?, &model.frequencies, self.position)?;
+            let mut v = model.project(&layer.value, &n)?;
+            bias(&mut q, layer.query_bias.as_deref())?;
+            bias(&mut k, layer.key_bias.as_deref())?;
+            bias(&mut v, layer.value_bias.as_deref())?;
+            rotate(
+                &mut q,
+                c.head_dim()?,
+                &model.frequencies,
+                self.position,
+                model.split_half_rope,
+            )?;
+            rotate(
+                &mut k,
+                c.head_dim()?,
+                &model.frequencies,
+                self.position,
+                model.split_half_rope,
+            )?;
             cache.keys.extend(k);
             cache.values.extend(v);
             let a = attention(c, &q, &cache.keys, &cache.values)?;
@@ -148,10 +165,23 @@ impl<'model, 'data> Session<'model, 'data> {
             finite(&x)?;
         }
         let n = norm(&x, &model.final_norm, c.epsilon as f32)?;
-        let logits = model.project(&model.output, &n)?;
+        let mut logits = model.project(&model.output, &n)?;
+        bias(&mut logits, model.output_bias.as_deref())?;
         self.position += 1;
         Ok(logits)
     }
+}
+fn bias(values: &mut [f32], bias: Option<&[f32]>) -> Result<()> {
+    if let Some(bias) = bias {
+        if values.len() != bias.len() {
+            return Err(Error::Metadata("bias shape"));
+        }
+        for (x, b) in values.iter_mut().zip(bias) {
+            *x += b;
+        }
+        finite(values)?;
+    }
+    Ok(())
 }
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).fold(0., |s, (&x, &y)| s + x * y)
@@ -169,8 +199,24 @@ fn norm(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>> {
     finite(&out)?;
     Ok(out)
 }
-fn rotate(x: &mut [f32], head: usize, freq: &[f32], position: usize) -> Result<()> {
+fn rotate(
+    x: &mut [f32],
+    head: usize,
+    freq: &[f32],
+    position: usize,
+    split_half: bool,
+) -> Result<()> {
     for h in x.chunks_exact_mut(head) {
+        if split_half {
+            let (first, second) = h.split_at_mut(head / 2);
+            for ((a, b), &f) in first.iter_mut().zip(second).zip(freq) {
+                let (s, c) = (position as f32 * f).sin_cos();
+                let (x, y) = (*a, *b);
+                *a = x * c - y * s;
+                *b = x * s + y * c;
+            }
+            continue;
+        }
         for (pair, &f) in h.as_chunks_mut::<2>().0.iter_mut().zip(freq) {
             let (s, c) = (position as f32 * f).sin_cos();
             let (a, b) = (pair[0], pair[1]);

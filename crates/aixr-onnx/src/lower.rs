@@ -377,7 +377,135 @@ fn convert(
         Spec { shape, dtype },
     ))
 }
+// Native variadic ONNX elementwise ops are ordered left folds. Synthetic
+// identifiers reserve the complete source namespace (also future nodes), so
+// lowering cannot resolve a forward reference or shadow user declarations.
+fn fresh_id(reserved: &mut BTreeSet<String>, serial: &mut usize) -> Result<String> {
+    loop {
+        let id = format!("_onnx_lowered_{}", *serial);
+        *serial = serial
+            .checked_add(1)
+            .ok_or_else(|| invalid("synthetic id overflow"))?;
+        if reserved.insert(id.clone()) {
+            return Ok(id);
+        }
+    }
+}
+fn operator(op: &str, inputs: Vec<String>, output: String) -> Operator {
+    Operator {
+        op: op.into(),
+        inputs,
+        output,
+        attrs: BTreeMap::new(),
+    }
+}
+fn expand_variadic(
+    node: Operator,
+    reserved: &mut BTreeSet<String>,
+    serial: &mut usize,
+) -> Result<Vec<Operator>> {
+    if node.inputs.is_empty() || !node.attrs.is_empty() {
+        return Err(invalid(
+            "variadic extrema require nonempty inputs and no attributes",
+        ));
+    }
+    if node.inputs.len() == 1 {
+        return Ok(vec![operator("Identity", node.inputs, node.output)]);
+    }
+    let mut result = Vec::with_capacity(node.inputs.len() - 1);
+    let mut inputs = node.inputs.into_iter().peekable();
+    let mut left = inputs.next().unwrap();
+    while let Some(right) = inputs.next() {
+        let output = if inputs.peek().is_some() {
+            fresh_id(reserved, serial)?
+        } else {
+            node.output.clone()
+        };
+        result.push(operator(&node.op, vec![left, right], output.clone()));
+        left = output;
+    }
+    Ok(result)
+}
+fn expand_dynamic_clip(
+    node: Operator,
+    specs: &mut BTreeMap<String, Spec>,
+    float_scalars: &mut BTreeMap<String, (FloatType, f64)>,
+    reserved: &mut BTreeSet<String>,
+    serial: &mut usize,
+    graph: &mut Graph,
+    limits: &Limits,
+) -> Result<Vec<Operator>> {
+    if !(1..=3).contains(&node.inputs.len()) || !node.attrs.is_empty() {
+        return Err(invalid("incorrect Clip arity or attributes"));
+    }
+    let input = &node.inputs[0];
+    let dtype = specs
+        .get(input)
+        .ok_or_else(|| invalid("unknown Clip input"))?
+        .dtype;
+    let max = match dtype {
+        FloatType::F32 => f64::from(f32::MAX),
+        FloatType::F64 => f64::MAX,
+    };
+    let mut bounds = Vec::with_capacity(2);
+    for (index, default) in [(1, -max), (2, max)] {
+        if let Some(id) = node.inputs.get(index).filter(|s| !s.is_empty()) {
+            let spec = specs.get(id).ok_or_else(|| invalid("unknown Clip bound"))?;
+            if !spec.shape.is_empty() || spec.dtype != dtype {
+                return Err(invalid("Clip requires same-type scalar bounds"));
+            }
+            if float_scalars.get(id).is_some_and(|(_, v)| v.is_nan()) {
+                return Err(invalid("NaN Clip initializer unsupported"));
+            }
+            bounds.push(id.clone());
+        } else {
+            if graph.inputs.len() >= limits.max_inputs {
+                return Err(invalid("synthetic Clip default exceeds input budget"));
+            }
+            let id = fresh_id(reserved, serial)?;
+            let spec = Spec {
+                shape: vec![],
+                dtype,
+            };
+            specs.insert(id.clone(), spec);
+            float_scalars.insert(id.clone(), (dtype, default));
+            graph.inputs.push(Input {
+                id: id.clone(),
+                shape: vec![],
+                dtype,
+                data: Some(vec![Scalar::from_value(default)]),
+            });
+            bounds.push(id);
+        }
+    }
+    let middle = fresh_id(reserved, serial)?;
+    // ONNX Clip is min(max(input, lower), upper). This also defines
+    // reversed finite bounds; no data-dependent control flow is needed.
+    Ok(vec![
+        operator(
+            "Max",
+            vec![input.clone(), bounds[0].clone()],
+            middle.clone(),
+        ),
+        operator("Min", vec![middle, bounds[1].clone()], node.output),
+    ])
+}
 pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
+    let mut reserved: BTreeSet<String> = model
+        .inputs
+        .iter()
+        .chain(&model.outputs)
+        .chain(&model.intermediates)
+        .map(|x| x.name.clone())
+        .chain(model.initializers.iter().map(|x| x.name.clone()))
+        .chain(
+            model
+                .nodes
+                .iter()
+                .flat_map(|n| std::iter::once(n.output.clone()).chain(n.inputs.iter().cloned())),
+        )
+        .collect();
+    let mut serial = 0;
     let mut graph = Graph {
         version: 1,
         inputs: Vec::new(),
@@ -440,22 +568,71 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
         if !ids.insert(node.output.clone()) {
             return Err(invalid("duplicate ONNX value definition"));
         }
-        let (node, spec) = convert(
-            node,
-            &specs,
-            &constants,
-            &float_scalars,
-            &mut used_constants,
-            limits,
-        )?;
-        total = total
-            .checked_add(shape_elements(&spec.shape, limits)?)
-            .ok_or_else(|| invalid("logical element count overflow"))?;
-        if total > limits.max_total_elements {
-            return Err(invalid("logical element budget exceeded"));
+        let dynamic_clip = node.op == "Clip"
+            && (node
+                .inputs
+                .iter()
+                .skip(1)
+                .any(|id| !id.is_empty() && !float_scalars.contains_key(id))
+                || node
+                    .inputs
+                    .get(1)
+                    .and_then(|id| float_scalars.get(id))
+                    .zip(node.inputs.get(2).and_then(|id| float_scalars.get(id)))
+                    .is_some_and(|((_, lo), (_, hi))| lo > hi));
+        let old_inputs = graph.inputs.len();
+        let expanded = if dynamic_clip {
+            expand_dynamic_clip(
+                node,
+                &mut specs,
+                &mut float_scalars,
+                &mut reserved,
+                &mut serial,
+                &mut graph,
+                limits,
+            )?
+        } else if matches!(node.op.as_str(), "Max" | "Min") {
+            expand_variadic(node, &mut reserved, &mut serial)?
+        } else {
+            vec![node]
+        };
+        if graph
+            .inputs
+            .len()
+            .checked_add(constants.len())
+            .is_none_or(|n| n > limits.max_inputs)
+        {
+            return Err(invalid("expanded combined inputs exceed limit"));
         }
-        specs.insert(node.id.clone(), spec);
-        graph.nodes.push(node);
+        total = total
+            .checked_add(graph.inputs.len() - old_inputs)
+            .ok_or_else(|| invalid("logical element count overflow"))?;
+        if graph
+            .nodes
+            .len()
+            .checked_add(expanded.len())
+            .is_none_or(|n| n > limits.max_nodes)
+        {
+            return Err(invalid("expanded ONNX nodes exceed limit"));
+        }
+        for op in expanded {
+            let (native, spec) = convert(
+                op,
+                &specs,
+                &constants,
+                &float_scalars,
+                &mut used_constants,
+                limits,
+            )?;
+            total = total
+                .checked_add(shape_elements(&spec.shape, limits)?)
+                .ok_or_else(|| invalid("logical element count overflow"))?;
+            if total > limits.max_total_elements {
+                return Err(invalid("logical element budget exceeded"));
+            }
+            specs.insert(native.id.clone(), spec);
+            graph.nodes.push(native);
+        }
     }
     if used_constants.len() != constants.len() {
         return Err(invalid("unused or unsupported INT64 initializer"));

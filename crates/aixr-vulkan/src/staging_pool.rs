@@ -42,6 +42,8 @@ pub struct StagingPoolUsage {
     pub peak_checked_out_allocations: u64,
     pub hits: u64,
     pub misses: u64,
+    /// Created native VkBuffers. In mapped shared-block mode, consult the
+    /// separate suballocation snapshot for physical VkDeviceMemory counts.
     pub new_allocations: u64,
     pub failed_allocations: u64,
     pub recycled: u64,
@@ -50,6 +52,9 @@ pub struct StagingPoolUsage {
     pub unfinished_discarded: u64,
     pub purged_bytes: u64,
     pub purged_allocations: u64,
+    pub pressure_retries: u64,
+    pub pressure_evicted_bytes: u64,
+    pub pressure_evicted_allocations: u64,
 }
 impl StagingPoolUsage {
     fn new(config: StagingPoolConfig) -> Self {
@@ -72,6 +77,9 @@ impl StagingPoolUsage {
             unfinished_discarded: 0,
             purged_bytes: 0,
             purged_allocations: 0,
+            pressure_retries: 0,
+            pressure_evicted_bytes: 0,
+            pressure_evicted_allocations: 0,
         }
     }
     fn checkout(&mut self, bytes: u64) {
@@ -110,11 +118,13 @@ pub(crate) struct StagingPool {
     // a cycle through cached allocations that themselves retain Context.
     ctx: Arc<Context>,
     state: Mutex<State>,
+    mapped: Option<Arc<crate::suballocation::Suballocator>>,
 }
 impl StagingPool {
     pub(crate) fn new(ctx: Arc<Context>, config: StagingPoolConfig) -> Arc<Self> {
         Arc::new(Self {
             ctx,
+            mapped: None,
             state: Mutex::new(State {
                 entries: Vec::new(),
                 usage: StagingPoolUsage::new(config),
@@ -122,6 +132,56 @@ impl StagingPool {
                 recycling_disabled: false,
             }),
         })
+    }
+    pub(crate) fn new_mapped(
+        ctx: Arc<Context>,
+        config: crate::SuballocationConfig,
+    ) -> Result<Arc<Self>> {
+        // Whole-buffer caching and shared ranges are deliberately exclusive.
+        let mapped = crate::suballocation::Suballocator::new_mapped(ctx.clone(), config)?;
+        Ok(Arc::new(Self {
+            ctx,
+            state: Mutex::new(State {
+                entries: Vec::new(),
+                usage: StagingPoolUsage::new(StagingPoolConfig::DISABLED),
+                generation: 0,
+                recycling_disabled: false,
+            }),
+            mapped: Some(mapped),
+        }))
+    }
+    pub(crate) fn mapped_usage(&self) -> Option<crate::SuballocationUsage> {
+        self.mapped.as_ref().map(|pool| pool.snapshot())
+    }
+    pub(crate) fn purge_mapped(&self) -> Option<crate::SuballocationPurge> {
+        self.mapped.as_ref().map(|pool| pool.purge())
+    }
+    /// Reclaim only unused backing, leaving current leases and their
+    /// generations unchanged. Called by the opt-in pressure coordinator.
+    pub(crate) fn evict_idle_for_pressure(&self) -> bool {
+        if let Some(pool) = &self.mapped {
+            return pool.evict_idle_for_pressure();
+        }
+        let entries = {
+            let mut s = self.lock();
+            if s.entries.is_empty() {
+                return false;
+            }
+            s.usage.pressure_retries = s.usage.pressure_retries.saturating_add(1);
+            s.usage.pressure_evicted_bytes = s
+                .usage
+                .pressure_evicted_bytes
+                .saturating_add(s.usage.cached_bytes);
+            s.usage.pressure_evicted_allocations = s
+                .usage
+                .pressure_evicted_allocations
+                .saturating_add(s.usage.cached_allocations);
+            s.usage.cached_bytes = 0;
+            s.usage.cached_allocations = 0;
+            std::mem::take(&mut s.entries)
+        };
+        drop(entries);
+        true
     }
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state
@@ -205,7 +265,13 @@ impl StagingPool {
         };
         // Allocation+ledger reservation (including a possible rejection)
         // happens outside the pool lock, preventing nested lock inversion.
-        match Allocation::staging(self.ctx.clone(), bytes, usage) {
+        let allocation = match &self.mapped {
+            Some(allocator) => {
+                Allocation::mapped_staging(self.ctx.clone(), bytes, usage, allocator)
+            }
+            None => Allocation::staging(self.ctx.clone(), bytes, usage),
+        };
+        match allocation {
             Ok(allocation) => {
                 let mut s = self.lock();
                 s.usage.new_allocations = s.usage.new_allocations.saturating_add(1);
@@ -270,8 +336,9 @@ impl StagingPool {
 }
 
 /// Unique checkout of one staging allocation. Call finish only after a
-/// successful synchronous fence and any mapping/flush/invalidate/unmap
-/// required by that transfer. Any earlier-return path discards the buffer.
+/// successful native fence observation and any mapping/flush/invalidate/unmap
+/// required by that transfer. Any earlier-return path discards the buffer;
+/// shared mapped ranges return only after native completion is established.
 pub(crate) struct StagingLease {
     pool: Arc<StagingPool>,
     allocation: Option<Allocation>,

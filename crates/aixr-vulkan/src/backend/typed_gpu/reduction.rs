@@ -148,6 +148,16 @@ impl ReductionPlan {
             dtype as u32,
             shape.len() as u32,
         ];
+        if dtype == TypedDType::I64 {
+            params = vec![
+                count,
+                26,
+                terms_per_lane,
+                op as u32,
+                policy as u32,
+                shape.len() as u32,
+            ];
+        }
         for axis in (0..shape.len()).rev() {
             params.extend([
                 shape[axis] as u32,
@@ -157,7 +167,11 @@ impl ReductionPlan {
         }
         Ok(Self {
             word: WordPlan {
-                kernel: Kernel::TypedReduce,
+                kernel: if dtype == TypedDType::I64 {
+                    Kernel::TypedI64
+                } else {
+                    Kernel::TypedReduce
+                },
                 shape: out_shape,
                 elements: output_count,
                 params,
@@ -168,12 +182,17 @@ impl ReductionPlan {
             identity_alias,
         })
     }
-    fn device_check(&self, gpu: &VulkanBackend, input_shape: &[usize]) -> Result<()> {
-        gpu.validate_typed_shape(input_shape)?;
-        gpu.validate_typed_shape(&self.word.shape)?;
+    fn device_check(
+        &self,
+        gpu: &VulkanBackend,
+        input_shape: &[usize],
+        dtype: TypedDType,
+    ) -> Result<()> {
+        gpu.validate_typed_shape_dtype(input_shape, dtype)?;
+        gpu.validate_typed_shape_dtype(&self.word.shape, dtype)?;
         if !self.identity_alias && self.word.elements != 0 {
             memory::f32_buffer_bytes(self.word.params.len(), gpu.info().max_storage_buffer_range)?;
-            Kernel::TypedReduce.check_descriptor_limits(&gpu.ctx)?;
+            self.word.kernel.check_descriptor_limits(&gpu.ctx)?;
         }
         Ok(())
     }
@@ -201,7 +220,7 @@ impl VulkanBackend {
             TypedOverflow::Checked,
             limits,
         )?;
-        plan.device_check(self, shape)?;
+        plan.device_check(self, shape, dtype)?;
         Ok((plan.word.shape, plan.total_terms))
     }
 
@@ -230,7 +249,7 @@ impl VulkanBackend {
             policy,
             limits,
         )?;
-        plan.device_check(self, input.shape())?;
+        plan.device_check(self, input.shape(), input.dtype)?;
         if plan.identity_alias {
             return Ok(input.clone());
         }

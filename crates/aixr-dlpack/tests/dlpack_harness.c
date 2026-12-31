@@ -206,9 +206,76 @@ static void typed_roundtrip(void) {
     assert(!p&&calls==7);
     puts("Native exact I32/I64/U8/BOOL8 copies, extrema, canonical bool, copy flag and deleter passed");
 }
+static void borrowed_negotiation(void) {
+    int calls=0;
+    DLManagedTensorVersioned *p=versioned(&calls,1);
+    void *original=p->dl_tensor.data;
+    int64_t *old_shape=p->dl_tensor.shape,*old_strides=p->dl_tensor.strides;
+    aixr_dlpack_tensor_t h={0};
+    OK(aixr_dlpack_import_versioned(&p,24,AIXR_DL_REQUIRE_NO_COPY,&h));
+    assert(!p&&calls==0&&h.token!=0);
+    uint8_t b=0;OK(aixr_dlpack_tensor_is_borrowed(h,&b));assert(b==1);
+    expect(h,(float[]){3,2,1,6,5,4},6);
+    DLManagedTensorVersioned *owned=NULL,*a=NULL,*a2=NULL;
+    OK(aixr_dlpack_export_versioned(h,AIXR_DL_COPY,&owned));
+    assert(owned->flags==DLPACK_FLAG_BITMASK_IS_COPIED&&owned->dl_tensor.data!=original);
+    ((float *)owned->dl_tensor.data)[0]=99;
+    expect(h,(float[]){3,2,1,6,5,4},6);
+    OK(aixr_dlpack_release_versioned(&owned));
+    OK(aixr_dlpack_export_versioned(h,AIXR_DL_REQUIRE_NO_COPY,&a));
+    OK(aixr_dlpack_export_versioned(h,AIXR_DL_PREFER_NO_COPY,&a2));
+    assert(a->flags==DLPACK_FLAG_BITMASK_READ_ONLY&&a2->flags==DLPACK_FLAG_BITMASK_READ_ONLY);
+    assert(a->dl_tensor.data==original&&a2->dl_tensor.data==original&&a->dl_tensor.byte_offset==8);
+    assert(a->dl_tensor.shape!=old_shape&&a->dl_tensor.strides!=old_strides);
+    assert(a->dl_tensor.shape[0]==2&&a->dl_tensor.shape[1]==3);
+    assert(a->dl_tensor.strides[0]==3&&a->dl_tensor.strides[1]==-1);
+    /* Actual independent foreign reader walks the retained signed-stride view. */
+    const float expected[]={3,2,1,6,5,4};
+    for(int i=0;i<2;i++)for(int j=0;j<3;j++) {
+        const unsigned char *base=a->dl_tensor.data;
+        int64_t offset=(int64_t)a->dl_tensor.byte_offset+4*(i*a->dl_tensor.strides[0]+j*a->dl_tensor.strides[1]);
+        float v=0;memcpy(&v,base+offset,4);assert(v==expected[3*i+j]);
+    }
+    OK(aixr_dlpack_tensor_release(h));assert(calls==0);
+    assert(aixr_dlpack_tensor_is_borrowed(h,&b)==AIXR_DL_HANDLE);
+    OK(aixr_dlpack_release_versioned(&a));assert(calls==0);
+    OK(aixr_dlpack_import_versioned(&a2,24,AIXR_DL_REQUIRE_NO_COPY,&h));
+    assert(!a2&&calls==0);expect(h,expected,6);
+    OK(aixr_dlpack_tensor_release(h));assert(calls==1);
+    /* Writable tokens are copied in preferred mode and rejected in required mode. */
+    p=versioned(&calls,0);p->flags=0;
+    OK(aixr_dlpack_import_versioned(&p,24,AIXR_DL_PREFER_NO_COPY,&h));
+    assert(!p&&calls==2);OK(aixr_dlpack_tensor_is_borrowed(h,&b));assert(!b);
+    assert(aixr_dlpack_export_versioned(h,AIXR_DL_REQUIRE_NO_COPY,&a)==AIXR_DL_COPY_REQUIRED&&!a);
+    OK(aixr_dlpack_export_versioned(h,AIXR_DL_PREFER_NO_COPY,&a));assert(a->flags==DLPACK_FLAG_BITMASK_IS_COPIED);
+    OK(aixr_dlpack_release_versioned(&a));OK(aixr_dlpack_tensor_release(h));
+    p=versioned(&calls,0);p->flags=0;h.token=123;
+    assert(aixr_dlpack_import_versioned(&p,24,AIXR_DL_REQUIRE_NO_COPY,&h)==AIXR_DL_COPY_REQUIRED);
+    assert(!p&&calls==3&&h.token==123);
+    p=versioned(&calls,0);p->flags=DLPACK_FLAG_BITMASK_READ_ONLY|DLPACK_FLAG_BITMASK_IS_COPIED;
+    assert(aixr_dlpack_import_versioned(&p,24,AIXR_DL_REQUIRE_NO_COPY,&h)==AIXR_DL_COPY_REQUIRED);
+    assert(!p&&calls==4&&h.token==123);
+    p=versioned(&calls,1);p->dl_tensor.byte_offset=0;
+    assert(aixr_dlpack_import_versioned(&p,24,AIXR_DL_REQUIRE_NO_COPY,&h)==AIXR_DL_BOUNDS);
+    assert(!p&&calls==5&&h.token==123);
+    p=versioned(&calls,0);
+    assert(aixr_dlpack_import_versioned(&p,24,99,&h)==AIXR_DL_DATA);
+    assert(p&&calls==5&&h.token==123);OK(aixr_dlpack_release_versioned(&p));assert(calls==6);
+    const int64_t big[]={INT64_MIN,INT64_MAX,INT64_C(9007199254740993),-INT64_C(9007199254740993)};
+    p=typed(&calls,kDLInt,64,big,sizeof(big),1);
+    OK(aixr_dlpack_import_versioned(&p,sizeof(big),AIXR_DL_REQUIRE_NO_COPY,&h));assert(calls==6&&!p);
+    int64_t got[4]={0},rev[]={big[1],big[0],big[3],big[2]};size_t n=0;
+    OK(aixr_dlpack_tensor_read_i64(h,got,4,&n));assert(n==4&&memcmp(got,rev,sizeof(rev))==0);
+    OK(aixr_dlpack_tensor_release(h));assert(calls==7);
+    const uint8_t invalid[]={0,1,2,0};
+    p=typed(&calls,kDLBool,8,invalid,sizeof(invalid),0);h.token=123;
+    assert(aixr_dlpack_import_versioned(&p,4,AIXR_DL_REQUIRE_NO_COPY,&h)==AIXR_DL_DATA);
+    assert(!p&&calls==8&&h.token==123);
+    puts("Read-only borrowed pointer identity, signed-stride foreign arithmetic, exact I64, ownership/alias and copy negotiation passed");
+}
 int main(void){
     assert(aixr_dlpack_abi_version()==UINT32_C(0x00010000));
-    check_layout();copy_and_lifetime();malformed_and_version();typed_roundtrip();
+    check_layout();copy_and_lifetime();malformed_and_version();typed_roundtrip();borrowed_negotiation();
     puts("Native DLPack C harness all assertions passed");
     return 0;
 }

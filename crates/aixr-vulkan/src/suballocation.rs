@@ -1,10 +1,11 @@
-//! Native, buffer-only suballocation of unmapped device-local memory.
+//! Native, buffer-only suballocation of device-local or mapped host-visible memory.
 //!
 //! Distinct VkBuffer objects bind disjoint aligned ranges of VkDeviceMemory.
 //! Only compatible memory types and accounting categories share a block.
-//! Context submissions are synchronous; a range becomes free only when the
-//! last immutable buffer lease has been destroyed. No images, sparse memory,
-//! host mapping, relocation, or defragmentation are supported.
+//! A range becomes free only after the last lease has been destroyed,
+//! including those retained by native async fences. Host staging blocks
+//! are separately mapped once and atom-isolated. No images, sparse memory,
+//! relocation or defragmentation are supported.
 use crate::{
     context::Context,
     ledger::{Category, Reservation},
@@ -69,6 +70,13 @@ pub struct SuballocationUsage {
     pub dedicated_preferred_requests: u64,
     /// Requirement exceeds block size, or configured block exceeds the heap.
     pub oversized_requests: u64,
+    /// Mapped staging block backing, separate from device-local ranges.
+    pub mapped_blocks: u64,
+    pub mapped_bytes: u64,
+    pub native_maps: u64,
+    pub atom_alignment: u64,
+    pub coherent_mapped_blocks: u64,
+    pub noncoherent_mapped_blocks: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +222,30 @@ impl RangeBook {
     }
 }
 
+// Isolate every staging allocation (including tail padding) to whole native
+// noncoherent atoms. Host operations on different leases can therefore never
+// flush/invalidate another live transfer range.
+fn atom_isolated_requirement(
+    mut req: vk::MemoryRequirements,
+    atom: u64,
+) -> Result<vk::MemoryRequirements> {
+    if !atom.is_power_of_two() || !req.alignment.is_power_of_two() || req.size == 0 {
+        return Err(Error::Internal("invalid atom alignment".into()));
+    }
+    req.alignment = req.alignment.max(atom);
+    req.size = align_up(req.size, atom).ok_or(Error::Overflow)?;
+    Ok(req)
+}
+
+struct MappedAddress(std::ptr::NonNull<u8>);
+// SAFETY: this address is private to its Block. No slice/reference is exposed.
+// All host accesses are serialized by native_lock and bounded to the range
+// lease; ranges are atom aligned and GPU operations retain those leases until
+// actual fences complete. Retiring a block does not unmap it until the last
+// lease has been destroyed.
+unsafe impl Send for MappedAddress {}
+unsafe impl Sync for MappedAddress {}
+
 struct Block {
     ctx: Arc<Context>,
     memory: vk::DeviceMemory,
@@ -224,13 +256,20 @@ struct Block {
     reservation: Reservation,
     // Serializes native bind/destroy operations on the same backing handle.
     native_lock: Mutex<()>,
+    mapped: Option<MappedAddress>,
+    coherent: bool,
 }
 impl Drop for Block {
     fn drop(&mut self) {
         // Every VkBuffer lease owns this block until its VkBuffer has been
         // destroyed. Unknown native completion instead retains the backing.
         if self.ctx.may_destroy() {
-            unsafe { self.ctx.device.free_memory(self.memory, None) };
+            unsafe {
+                if self.mapped.is_some() {
+                    self.ctx.device.unmap_memory(self.memory);
+                }
+                self.ctx.device.free_memory(self.memory, None);
+            }
         } else {
             self.reservation.retain();
         }
@@ -253,6 +292,7 @@ struct State {
     dedicated_required_requests: u64,
     dedicated_preferred_requests: u64,
     oversized_requests: u64,
+    native_maps: u64,
 }
 impl State {
     fn live_slices(&self) -> u64 {
@@ -285,6 +325,7 @@ impl State {
 pub(crate) struct Suballocator {
     ctx: Arc<Context>,
     config: SuballocationConfig,
+    host_mapped: bool,
     state: Mutex<State>,
 }
 impl Suballocator {
@@ -292,6 +333,25 @@ impl Suballocator {
         Ok(Arc::new(Self {
             ctx,
             config: config.check()?,
+            host_mapped: false,
+            state: Mutex::new(State::default()),
+        }))
+    }
+    pub(crate) fn new_mapped(ctx: Arc<Context>, config: SuballocationConfig) -> Result<Arc<Self>> {
+        config.check()?;
+        if config.block_bytes > isize::MAX as u64
+            || !config
+                .block_bytes
+                .is_multiple_of(ctx.non_coherent_atom_size)
+        {
+            return Err(Error::InvalidShape(
+                "mapped staging block must be atom-aligned and addressable".into(),
+            ));
+        }
+        Ok(Arc::new(Self {
+            ctx,
+            config,
+            host_mapped: true,
             state: Mutex::new(State::default()),
         }))
     }
@@ -322,8 +382,27 @@ impl Suballocator {
             dedicated_required_requests: state.dedicated_required_requests,
             dedicated_preferred_requests: state.dedicated_preferred_requests,
             oversized_requests: state.oversized_requests,
+            mapped_blocks: 0,
+            mapped_bytes: 0,
+            native_maps: state.native_maps,
+            atom_alignment: if self.host_mapped {
+                self.ctx.non_coherent_atom_size
+            } else {
+                1
+            },
+            coherent_mapped_blocks: 0,
+            noncoherent_mapped_blocks: 0,
         };
         for entry in &state.entries {
+            if entry.block.mapped.is_some() {
+                usage.mapped_blocks += 1;
+                usage.mapped_bytes += entry.block.bytes;
+                if entry.block.coherent {
+                    usage.coherent_mapped_blocks += 1;
+                } else {
+                    usage.noncoherent_mapped_blocks += 1;
+                }
+            }
             usage.live_range_bytes += entry.ranges.live_bytes;
             if entry.retired {
                 usage.retired_blocks += 1;
@@ -360,25 +439,26 @@ impl Suballocator {
     // admission failures are errors, never hidden dedicated/CPU fallback.
     pub(crate) fn acquire(
         self: &Arc<Self>,
-        requirement: vk::MemoryRequirements,
+        mut requirement: vk::MemoryRequirements,
         memory_type: u32,
         category: Category,
         requires_dedicated: bool,
         prefers_dedicated: bool,
     ) -> Result<Option<RangeLease>> {
         self.ctx.check_health()?;
-        if !matches!(category, Category::Tensor | Category::Parameter) {
-            return Err(Error::Internal(
-                "host-visible suballocation unsupported".into(),
-            ));
+        if self.host_mapped != matches!(category, Category::Staging) {
+            return Err(Error::Internal("shared allocator category mismatch".into()));
         }
         let types = &self.ctx.memory.memory_types[..self.ctx.memory.memory_type_count as usize];
         let memory = types.get(memory_type as usize).ok_or(Error::Overflow)?;
+        let required_flags = if self.host_mapped {
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+        } else {
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+        };
         if requirement.memory_type_bits & (1u32.checked_shl(memory_type).ok_or(Error::Overflow)?)
             == 0
-            || !memory
-                .property_flags
-                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            || !memory.property_flags.contains(required_flags)
         {
             return Err(Error::Internal("incompatible shared memory type".into()));
         }
@@ -399,13 +479,21 @@ impl Suballocator {
                 state.dedicated_preferred_requests.saturating_add(1);
             return Ok(None);
         }
+        if self.host_mapped {
+            let atom = self.ctx.non_coherent_atom_size;
+            requirement = atom_isolated_requirement(requirement, atom)?;
+        }
         if requirement.size > self.config.block_bytes || self.config.block_bytes > heap.size {
             state.oversized_requests = state.oversized_requests.saturating_add(1);
             return Ok(None);
         }
         if state.live_slices() >= self.config.max_live_slices {
             return Err(Error::Limit {
-                name: "shared device live slice count",
+                name: if self.host_mapped {
+                    "shared staging live slice count"
+                } else {
+                    "shared device live slice count"
+                },
                 requested: state.live_slices() + 1,
                 maximum: self.config.max_live_slices,
             });
@@ -462,6 +550,9 @@ impl Suballocator {
             Err(error) => return Err(error),
         };
         let block = entry.block.clone();
+        if block.mapped.is_some() {
+            state.native_maps = state.native_maps.saturating_add(1);
+        }
         state.entries.push(entry);
         state.native_blocks_allocated = state.native_blocks_allocated.saturating_add(1);
         state.slices_allocated = state.slices_allocated.saturating_add(1);
@@ -485,7 +576,11 @@ impl Suballocator {
         let count = state.entries.len() as u64;
         if count >= self.config.max_blocks {
             return Err(Error::Limit {
-                name: "shared device block count",
+                name: if self.host_mapped {
+                    "shared staging block count"
+                } else {
+                    "shared device block count"
+                },
                 requested: count + 1,
                 maximum: self.config.max_blocks,
             });
@@ -502,7 +597,11 @@ impl Suballocator {
             })?;
         if heap_backing > heap_size {
             return Err(Error::Limit {
-                name: "shared device heap capacity",
+                name: if self.host_mapped {
+                    "shared staging heap capacity"
+                } else {
+                    "shared device heap capacity"
+                },
                 requested: heap_backing,
                 maximum: heap_size,
             });
@@ -527,6 +626,36 @@ impl Suballocator {
             )
         }
         .map_err(|e| Error::vk("vkAllocateMemory(shared block)", e))?;
+        let mapped = if self.host_mapped {
+            match unsafe {
+                self.ctx.device.map_memory(
+                    memory,
+                    0,
+                    self.config.block_bytes,
+                    vk::MemoryMapFlags::empty(),
+                )
+            } {
+                Ok(ptr) => match std::ptr::NonNull::new(ptr.cast::<u8>()) {
+                    Some(ptr) => Some(MappedAddress(ptr)),
+                    None => {
+                        unsafe {
+                            self.ctx.device.unmap_memory(memory);
+                            self.ctx.device.free_memory(memory, None);
+                        }
+                        return Err(Error::Internal("null mapped staging block pointer".into()));
+                    }
+                },
+                Err(err) => {
+                    unsafe { self.ctx.device.free_memory(memory, None) };
+                    return Err(Error::vk("vkMapMemory(shared staging block)", err));
+                }
+            }
+        } else {
+            None
+        };
+        let coherent = self.ctx.memory.memory_types[memory_type as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
         reservation.commit();
         Ok((
             BlockEntry {
@@ -539,6 +668,8 @@ impl Suballocator {
                     bytes: self.config.block_bytes,
                     reservation,
                     native_lock: Mutex::new(()),
+                    mapped,
+                    coherent,
                 }),
                 ranges,
                 retired: false,
@@ -579,7 +710,10 @@ pub(crate) fn pressure_error(error: &Error) -> bool {
                 | "total memory budget"
                 | "memory allocation count"
                 | "shared device block count"
-                | "shared device heap capacity",
+                | "shared device heap capacity"
+                | "staging memory budget"
+                | "shared staging block count"
+                | "shared staging heap capacity",
             ..
         } | Error::Vulkan {
             code: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
@@ -599,6 +733,72 @@ impl RangeLease {
     }
     pub(crate) fn offset(&self) -> u64 {
         self.range.offset
+    }
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.range.size
+    }
+    /// SAFETY: source must reference at least bytes initialized readable bytes
+    /// and not overlap the block. Caller owns a unique staging Allocation;
+    /// it has not yet been submitted for GPU use.
+    pub(crate) unsafe fn write_raw(&self, source: *const u8, bytes: usize) -> Result<()> {
+        self.block.ctx.check_health()?;
+        let _lock = self
+            .block
+            .native_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let address = self.mapped_range(bytes)?;
+        unsafe { std::ptr::copy_nonoverlapping(source, address, bytes) };
+        if !self.block.coherent {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(self.block.memory)
+                .offset(self.range.offset)
+                .size(self.range.size)];
+            unsafe { self.block.ctx.device.flush_mapped_memory_ranges(&range) }
+                .map_err(|e| Error::vk("vkFlushMappedMemoryRanges(shared staging)", e))?;
+        }
+        Ok(())
+    }
+    /// SAFETY: destination must be valid writable bytes, not overlap block.
+    /// Caller has proved native completion of the readback before reading.
+    pub(crate) unsafe fn read_raw(&self, destination: *mut u8, bytes: usize) -> Result<()> {
+        self.block.ctx.check_health()?;
+        let _lock = self
+            .block
+            .native_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let address = self.mapped_range(bytes)?;
+        if !self.block.coherent {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(self.block.memory)
+                .offset(self.range.offset)
+                .size(self.range.size)];
+            unsafe {
+                self.block
+                    .ctx
+                    .device
+                    .invalidate_mapped_memory_ranges(&range)
+            }
+            .map_err(|e| Error::vk("vkInvalidateMappedMemoryRanges(shared staging)", e))?;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(address, destination, bytes) };
+        Ok(())
+    }
+    fn mapped_range(&self, bytes: usize) -> Result<*mut u8> {
+        let address =
+            self.block.mapped.as_ref().ok_or_else(|| {
+                Error::Internal("device-local shared block cannot be mapped".into())
+            })?;
+        let bytes = u64::try_from(bytes).map_err(|_| Error::Overflow)?;
+        if bytes > self.range.size || self.range.end() > self.block.bytes {
+            return Err(Error::InvalidShape(
+                "mapped staging view exceeds its range".into(),
+            ));
+        }
+        let offset = usize::try_from(self.range.offset).map_err(|_| Error::Overflow)?;
+        // Block construction bounded the pointer span to isize::MAX.
+        Ok(unsafe { address.0.as_ptr().add(offset) })
     }
     pub(crate) fn bind(&self, buffer: vk::Buffer) -> std::result::Result<(), vk::Result> {
         let _lock = self
@@ -821,5 +1021,108 @@ mod tests {
         book.release(a);
         assert_eq!(book.free_bytes(), u64::MAX);
         assert_eq!(align_up(u64::MAX, 2), None);
+    }
+}
+
+#[cfg(test)]
+mod mapped_tests {
+    use super::*;
+    #[test]
+    fn atom_isolation_exact_bounds_no_overlapping_noncoherent_atoms() {
+        let req = |size, alignment| vk::MemoryRequirements {
+            size,
+            alignment,
+            memory_type_bits: 1,
+        };
+        for atom in [1, 4, 16, 64, 256] {
+            let mut book = RangeBook::new(4096).unwrap();
+            let mut ranges = Vec::new();
+            for size in [3, 17, 19, 65, 128, 257, 4, 201] {
+                let rounded = atom_isolated_requirement(req(size, 8), atom).unwrap();
+                let range = book
+                    .reserve(rounded.size, rounded.alignment)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(range.offset % atom, 0);
+                assert_eq!(range.size % atom, 0);
+                assert!(range.size >= size);
+                assert!(range.size - size < atom);
+                for prior in &ranges {
+                    let prior: &Range = prior;
+                    assert!(prior.end() <= range.offset || range.end() <= prior.offset);
+                }
+                ranges.push(range);
+            }
+            for range in ranges {
+                book.release(range);
+            }
+            assert_eq!(book.free_bytes(), 4096);
+        }
+        assert!(atom_isolated_requirement(req(u64::MAX, 8), 64).is_err());
+        assert!(atom_isolated_requirement(req(1, 8), 3).is_err());
+        assert!(atom_isolated_requirement(req(1, 0), 64).is_err());
+    }
+    #[test]
+    #[ignore = "requires actual Vulkan ICD"]
+    fn native_staging_buffer_bindings_are_disjoint_and_mapped_once() {
+        let index = std::env::var("AIXR_VULKAN_DEVICE").map_or(0, |v| v.parse().unwrap());
+        let ctx = Context::new(
+            crate::AdapterSelector::Index(index),
+            crate::AdapterPolicy::AnyVulkan,
+            crate::MemoryBudget::UNLIMITED,
+        )
+        .unwrap();
+        if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+            assert_eq!(ctx.info.kind, crate::AdapterKind::SoftwareCpu);
+        }
+        let atom = ctx.non_coherent_atom_size;
+        let bytes = atom.max(4096);
+        let pool = Suballocator::new_mapped(
+            ctx.clone(),
+            SuballocationConfig {
+                block_bytes: bytes,
+                max_blocks: 2,
+                max_idle_blocks: 1,
+                max_live_slices: 8,
+            },
+        )
+        .unwrap();
+        let mut a = crate::memory::Allocation::mapped_staging(
+            ctx.clone(),
+            32,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            &pool,
+        )
+        .unwrap();
+        let mut b = crate::memory::Allocation::mapped_staging(
+            ctx.clone(),
+            64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            &pool,
+        )
+        .unwrap();
+        let (am, ao) = a.memory_binding();
+        let (bm, bo) = b.memory_binding();
+        assert_eq!(am, bm);
+        assert_ne!(a.buffer, b.buffer);
+        assert_eq!(ao % atom, 0);
+        assert_eq!(bo % atom, 0);
+        assert_eq!(a.allocation_bytes % atom, 0);
+        assert_eq!(b.allocation_bytes % atom, 0);
+        assert!(ao + a.allocation_bytes <= bo || bo + b.allocation_bytes <= ao);
+        a.write_f32(&[1., 2., 3., 4.]).unwrap();
+        b.write_u32(&[0x90000001, 0xabcdef00]).unwrap();
+        assert_eq!(a.read_f32(4).unwrap(), vec![1., 2., 3., 4.]);
+        assert_eq!(b.read_u32(2).unwrap(), vec![0x90000001, 0xabcdef00]);
+        assert_eq!(pool.snapshot().native_maps, 1);
+        assert_eq!(ctx.ledger.snapshot().staging.live_bytes, bytes);
+        eprintln!(
+            "actual native mapped staging atom={atom}; offsets=({ao},{bo}); usage={:?}",
+            pool.snapshot()
+        );
+        drop(a);
+        drop(b);
+        pool.purge();
+        assert_eq!(ctx.ledger.snapshot().total.live_bytes, 0);
     }
 }

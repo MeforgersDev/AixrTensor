@@ -927,22 +927,11 @@ fn malformed_reduction_and_clip_contracts_are_rejected() {
     );
     fail(
         "Clip",
-        &["A", "lo", "hi"],
-        vec![],
-        vec![
-            tensor("lo", 11, &[], 9, f64s(&[2.])),
-            tensor("hi", 11, &[], 9, f64s(&[1.])),
-        ],
-    );
-    fail(
-        "Clip",
         &["A", "lo"],
         vec![],
         vec![tensor("lo", 11, &[], 9, f64s(&[f64::NAN]))],
     );
     fail("Clip", &["A"], vec![attr("min", 0)], vec![]);
-    fail("Max", &["A", "A", "A"], vec![], vec![]);
-    fail("Min", &["A"], vec![], vec![]);
 }
 #[test]
 fn reduction_cli_and_optional_actual_ort_reference() {
@@ -987,6 +976,173 @@ fn reduction_cli_and_optional_actual_ort_reference() {
             assert!(output.contains("PARITY PASS"));
             println!("{output}");
         }
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+fn expanded_fixture(ty: i64) -> Enc {
+    model(vec![
+        val(11, "X", ty, &[2, 3]),
+        val(11, "lo", ty, &[]),
+        val(11, "hi", ty, &[]),
+        tensor(
+            "_onnx_lowered_0",
+            ty,
+            &[1, 3],
+            9,
+            float_data(ty, &[2., -3., 4.]),
+        ),
+        tensor("row", ty, &[2, 1], 9, float_data(ty, &[-1., 5.])),
+        tensor("end", ty, &[], 9, float_data(ty, &[0.])),
+        node(
+            "Max",
+            &["X", "_onnx_lowered_0", "row", "end"],
+            "Maximum",
+            vec![],
+        ),
+        node(
+            "Min",
+            &["X", "row", "_onnx_lowered_0", "end"],
+            "Minimum",
+            vec![],
+        ),
+        node("Max", &["X"], "UnaryMaximum", vec![]),
+        node("Min", &["X"], "UnaryMinimum", vec![]),
+        node("Clip", &["X", "lo", "hi"], "DynamicClip", vec![]),
+        node("Clip", &["X", "lo"], "DynamicLower", vec![]),
+        node("Clip", &["X", "", "hi"], "DynamicUpper", vec![]),
+        val(12, "Maximum", ty, &[2, 3]),
+        val(12, "Minimum", ty, &[2, 3]),
+        val(12, "UnaryMaximum", ty, &[2, 3]),
+        val(12, "UnaryMinimum", ty, &[2, 3]),
+        val(12, "DynamicClip", ty, &[2, 3]),
+        val(12, "DynamicLower", ty, &[2, 3]),
+        val(12, "DynamicUpper", ty, &[2, 3]),
+    ])
+}
+fn expanded_inputs(ty: i64, lo: f64, hi: f64) -> TensorSet {
+    let mut t = reduction_input(ty);
+    for (name, val) in [("lo", lo), ("hi", hi)] {
+        t.insert(
+            name.into(),
+            TensorData {
+                shape: vec![],
+                dtype: t["X"].dtype,
+                data: vec![Scalar::Number(val)],
+            },
+        );
+    }
+    t
+}
+fn expanded_expected(lo: f64, hi: f64) -> Vec<(&'static str, Vec<f64>)> {
+    let col = [2., -3., 4.];
+    let row = [-1., 5.];
+    vec![
+        (
+            "Maximum",
+            (0..6)
+                .map(|i| X[i].max(col[i % 3]).max(row[i / 3]).max(0.))
+                .collect(),
+        ),
+        (
+            "Minimum",
+            (0..6)
+                .map(|i| X[i].min(row[i / 3]).min(col[i % 3]).min(0.))
+                .collect(),
+        ),
+        ("UnaryMaximum", X.to_vec()),
+        ("UnaryMinimum", X.to_vec()),
+        ("DynamicClip", X.map(|x| x.max(lo).min(hi)).to_vec()),
+        ("DynamicLower", X.map(|x| x.max(lo)).to_vec()),
+        ("DynamicUpper", X.map(|x| x.min(hi)).to_vec()),
+    ]
+}
+#[test]
+fn static_reversed_clip_matches_onnx_definition() {
+    let l = Limits::default();
+    let proto = model(vec![
+        tensor("A", 11, &[3], 9, f64s(&[-10., 1., 10.])),
+        tensor("lo", 11, &[], 9, f64s(&[2.])),
+        tensor("hi", 11, &[], 9, f64s(&[1.])),
+        node("Clip", &["A", "lo", "hi"], "R", vec![]),
+        val(12, "R", 11, &[3]),
+    ]);
+    let g = import(&proto, &l).unwrap();
+    let r = aixr_graph::execute(&g, &TensorSet::new(), &l).unwrap();
+    assert_eq!(values(&r, "R"), vec![1.; 3]);
+}
+#[test]
+fn expanded_variadic_and_runtime_clip_actual_native_and_ort() {
+    use std::{fs, process::Command};
+    let path = std::env::temp_dir().join(format!("aixr-onnx-expanded-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let l = Limits::default();
+    for ty in [1, 11] {
+        let model = expanded_fixture(ty);
+        let g = import(&model, &l).unwrap();
+        assert_eq!(g.nodes.len(), 14);
+        assert_eq!(g.inputs.len(), 8);
+        // Synthetic ids never replace caller's source ID.
+        assert!(g.inputs.iter().any(|i| i.id == "_onnx_lowered_0"));
+        let src = path.join(format!("expanded-{ty}.onnx"));
+        fs::write(&src, &model).unwrap();
+        for (case, (lo, hi)) in [(-1., 4.), (5., -1.), (-2., -2.)].into_iter().enumerate() {
+            let input = expanded_inputs(ty, lo, hi);
+            let native = aixr_graph::execute(&g, &input, &l).unwrap();
+            assert!(!native.fallback_used);
+            for (name, expected) in expanded_expected(lo, hi) {
+                assert_eq!(native.outputs[name].shape, [2, 3]);
+                assert_eq!(values(&native, name), expected, "{ty} {name}");
+            }
+            let file = path.join(format!("expanded-{ty}-{case}.json"));
+            fs::write(&file, serde_json::to_vec(&input).unwrap()).unwrap();
+            let actual = Command::new(env!("CARGO_BIN_EXE_aixr-onnx"))
+                .arg("run")
+                .arg(&src)
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(
+                actual.status.success(),
+                "{}",
+                String::from_utf8_lossy(&actual.stderr)
+            );
+            let cli: serde_json::Value = serde_json::from_slice(&actual.stdout).unwrap();
+            for (name, expected) in expanded_expected(lo, hi) {
+                assert_eq!(cli["outputs"][name]["data"], serde_json::json!(expected));
+            }
+        }
+        if let Some(refcli) = std::env::var_os("AIXR_ONNX_ORT_EXPANDED") {
+            let run = Command::new(refcli)
+                .arg(&src)
+                .arg(ty.to_string())
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let log = String::from_utf8(run.stdout).unwrap();
+            assert!(log.contains("PARITY PASS"));
+            println!("{log}");
+        }
+        assert!(import(
+            &model,
+            &Limits {
+                max_nodes: 13,
+                ..l.clone()
+            }
+        )
+        .is_err());
+        assert!(import(
+            &model,
+            &Limits {
+                max_inputs: 7,
+                ..l.clone()
+            }
+        )
+        .is_err());
     }
     fs::remove_dir_all(path).unwrap();
 }

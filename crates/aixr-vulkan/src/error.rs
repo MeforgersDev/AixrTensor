@@ -4,7 +4,7 @@ use std::{error, fmt};
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Explicit backend errors. No error triggers an implicit CPU fallback.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Error {
     Loader(String),
     Unsupported(String),
@@ -23,6 +23,11 @@ pub enum Error {
     },
     InvalidShape(String),
     ForeignBuffer,
+    ForeignEvent,
+    UnknownEvent,
+    AsyncPending,
+    AsyncCancelled,
+    AsyncEventKindMismatch,
     TransferPathMismatch,
     IndexOutOfBounds {
         extent: usize,
@@ -72,6 +77,11 @@ impl fmt::Display for Error {
             Self::AdapterUuidMismatch { index, expected, actual } => write!(f,"Vulkan adapter {index} UUID mismatch: expected {expected:02x?}, actual {actual:02x?}"),
             Self::InvalidShape(message) => write!(f,"invalid Vulkan operation shape: {message}"),
             Self::ForeignBuffer => write!(f,"buffer belongs to another Vulkan device context"),
+            Self::ForeignEvent => write!(f,"event belongs to another native async execution"),
+            Self::UnknownEvent => write!(f,"native async event released or unknown"),
+            Self::AsyncPending => write!(f,"native async event is still in flight"),
+            Self::AsyncCancelled => write!(f,"native async result discarded by cancellation"),
+            Self::AsyncEventKindMismatch => write!(f,"native async event has a different result type"),
             Self::TransferPathMismatch => write!(f,"explicit transfer path cannot be used for this session relationship"),
             Self::IndexOutOfBounds { extent } => write!(f,"Vulkan index exceeds axis extent {extent}"),
             Self::NonFinite { operation } => write!(f,"non-finite Vulkan value in {operation}"),

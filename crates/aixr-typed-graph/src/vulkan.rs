@@ -1,8 +1,8 @@
 //! Strict resident typed Vulkan graph. The optional GPU path never calls
 //! the CPU graph executor. Shape and dtype admission precede all uploads.
 use crate::{
-    bad, Compare, DType, Data, Graph, IntegerBinary, Limits, Literal, Logical, Op, Overflow,
-    Result, TensorSet, ValidatedGraph,
+    bad, CastMode, Compare, DType, Data, Graph, IntegerBinary, Limits, Literal, Logical, Op,
+    Overflow, Result, TensorSet, ValidatedGraph,
 };
 use aixr_vulkan::{
     GpuTypedTensor, TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLogical,
@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 /// Cumulative session-counter deltas measured around this graph call.
 /// Callers requiring isolated per-graph accounting must give the graph
 /// an exclusive session (no concurrent work through backend clones).
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TypedVulkanStats {
     pub dispatches: u64,
     pub tensor_upload_bytes: u64,
@@ -63,6 +63,7 @@ pub struct TypedVulkanReport {
 fn dtype(dt: DType) -> Result<TypedDType> {
     match dt {
         DType::I32 => Ok(TypedDType::I32),
+        DType::I64 => Ok(TypedDType::I64),
         DType::U8 => Ok(TypedDType::U8),
         DType::Bool => Ok(TypedDType::Bool),
         _ => Err(bad(format!(
@@ -178,7 +179,11 @@ fn reduction_request(op: &Op, rank: usize) -> Option<ReductionRequest> {
     })
 }
 
-fn admit(g: &ValidatedGraph, gpu: &VulkanBackend, max_resident_bytes: u64) -> Result<u64> {
+pub fn validate_vulkan(
+    g: &ValidatedGraph,
+    gpu: &VulkanBackend,
+    max_resident_bytes: u64,
+) -> Result<u64> {
     // Fail unsupported operations even if they are dead or empty. Do not
     // run any supported prefix or silently send unsupported nodes to CPU.
     for &i in g.order() {
@@ -186,6 +191,14 @@ fn admit(g: &ValidatedGraph, gpu: &VulkanBackend, max_resident_bytes: u64) -> Re
         if !matches!(
             node.op,
             Op::IntegerBinary { .. }
+                | Op::IntegerMatmul { .. }
+                | Op::Cast { .. }
+                | Op::Permute { .. }
+                | Op::Slice { .. }
+                | Op::Gather { .. }
+                | Op::GatherAxis { .. }
+                | Op::IndexSelect { .. }
+                | Op::GatherNd { .. }
                 | Op::IntegerUnary { .. }
                 | Op::Compare { .. }
                 | Op::Logical { .. }
@@ -203,6 +216,87 @@ fn admit(g: &ValidatedGraph, gpu: &VulkanBackend, max_resident_bytes: u64) -> Re
             )));
         }
         let input = &g.values[&node.inputs[0]];
+        let layout_shape = match &node.op {
+            Op::Permute { axes } => Some(vk(gpu.validate_typed_permute(
+                &input.shape,
+                axes,
+                dtype(input.dtype)?,
+            ))?),
+            Op::Slice {
+                axis,
+                start,
+                end,
+                step,
+            } => Some(vk(gpu.validate_typed_slice(
+                &input.shape,
+                *axis,
+                *start,
+                *end,
+                *step,
+                dtype(input.dtype)?,
+            ))?),
+            Op::Gather { axis } | Op::GatherAxis { axis } | Op::IndexSelect { axis } => {
+                let ids = &g.values[&node.inputs[1]];
+                let limit = TypedReductionLimits::default();
+                if matches!(node.op, Op::Gather { .. }) {
+                    Some(vk(gpu.validate_typed_gather(
+                        &input.shape,
+                        &ids.shape,
+                        *axis,
+                        dtype(input.dtype)?,
+                        limit,
+                    ))?)
+                } else {
+                    Some(vk(gpu.validate_typed_gather_axis(
+                        &input.shape,
+                        &ids.shape,
+                        *axis,
+                        dtype(input.dtype)?,
+                        limit,
+                    ))?)
+                }
+            }
+            Op::GatherNd { batch_dims } => {
+                let ids = &g.values[&node.inputs[1]];
+                Some(vk(gpu.validate_typed_gather_nd(
+                    &input.shape,
+                    &ids.shape,
+                    *batch_dims,
+                    dtype(input.dtype)?,
+                    TypedReductionLimits::default(),
+                ))?)
+            }
+            _ => None,
+        };
+        if layout_shape
+            .as_ref()
+            .is_some_and(|shape| *shape != g.values[&node.id].shape)
+        {
+            return Err(bad("typed layout preflight disagrees with validated graph"));
+        }
+        if let Op::IntegerMatmul { .. } = node.op {
+            let rhs = &g.values[&node.inputs[1]];
+            let (shape, _terms) = vk(gpu.validate_typed_matmul(
+                &input.shape,
+                &rhs.shape,
+                dtype(input.dtype)?,
+                TypedReductionLimits::default(),
+            ))
+            .map_err(|e| bad(format!("node {} matmul preflight: {e}", node.id)))?;
+            if shape != g.values[&node.id].shape {
+                return Err(bad("typed matmul preflight disagrees with graph metadata"));
+            }
+        }
+        if let Op::Cast { to, mode } = node.op {
+            let from = dtype(input.dtype)?;
+            let target = dtype(to)?;
+            if !cast_supported(from, target, mode) {
+                return Err(bad(format!(
+                    "node {}: unsupported typed Vulkan cast policy/dtype; no CPU fallback",
+                    node.id
+                )));
+            }
+        }
         if let Some(request) = reduction_request(&node.op, input.shape.len()) {
             let (shape, _terms) = vk(gpu.validate_typed_reduction(
                 &input.shape,
@@ -222,8 +316,8 @@ fn admit(g: &ValidatedGraph, gpu: &VulkanBackend, max_resident_bytes: u64) -> Re
     }
     let mut total = 0u64;
     for (id, value) in g.values() {
-        dtype(value.dtype).map_err(|e| bad(format!("value {id}: {e}")))?;
-        let count = vk(gpu.validate_typed_shape(&value.shape))
+        let dt = dtype(value.dtype).map_err(|e| bad(format!("value {id}: {e}")))?;
+        let count = vk(gpu.validate_typed_shape_dtype(&value.shape, dt))
             .map_err(|e| bad(format!("value {id}: {e}")))?;
         if count != value.elements {
             return Err(bad(
@@ -233,7 +327,7 @@ fn admit(g: &ValidatedGraph, gpu: &VulkanBackend, max_resident_bytes: u64) -> Re
         // Every empty tensor may still have a minimum descriptor backing.
         let bytes = u64::try_from(count.max(1))
             .ok()
-            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(dt.resident_element_bytes()))
             .ok_or_else(|| bad("typed Vulkan resident word estimate overflow"))?;
         total = total
             .checked_add(bytes)
@@ -248,6 +342,7 @@ fn admit(g: &ValidatedGraph, gpu: &VulkanBackend, max_resident_bytes: u64) -> Re
 fn upload(gpu: &VulkanBackend, d: &Data, shape: &[usize]) -> Result<GpuTypedTensor> {
     let host = match d {
         Data::I32(v) => TypedHostData::I32(v),
+        Data::I64(v) => TypedHostData::I64(v),
         Data::U8(v) => TypedHostData::U8(v),
         Data::Bool(v) => TypedHostData::Bool(v),
         _ => return Err(bad("unsupported typed Vulkan data")),
@@ -255,6 +350,37 @@ fn upload(gpu: &VulkanBackend, d: &Data, shape: &[usize]) -> Result<GpuTypedTens
     vk(gpu.upload_typed(host, shape))
 }
 
+fn cast_supported(from: TypedDType, to: TypedDType, mode: CastMode) -> bool {
+    match mode {
+        CastMode::Exact => from == to || (from == TypedDType::Bool && to != TypedDType::Bool),
+        CastMode::Truthy => from != TypedDType::Bool && to == TypedDType::Bool,
+        CastMode::Checked | CastMode::Saturating | CastMode::Wrapping => {
+            from != TypedDType::Bool && to != TypedDType::Bool
+        }
+        CastMode::RoundFloat => false,
+    }
+}
+fn cast(
+    gpu: &VulkanBackend,
+    from: &GpuTypedTensor,
+    to: DType,
+    mode: CastMode,
+) -> Result<GpuTypedTensor> {
+    let target = dtype(to)?;
+    if !cast_supported(from.dtype(), target, mode) {
+        return Err(bad("unsupported strict typed Vulkan cast"));
+    }
+    match mode {
+        CastMode::Exact if target == from.dtype() => vk(gpu.typed_reshape(from, from.shape())),
+        CastMode::Truthy => vk(gpu.typed_truthy(from)),
+        CastMode::Exact | CastMode::Checked => {
+            vk(gpu.typed_cast_integer(from, target, TypedOverflow::Checked))
+        }
+        CastMode::Saturating => vk(gpu.typed_cast_integer(from, target, TypedOverflow::Saturating)),
+        CastMode::Wrapping => vk(gpu.typed_cast_integer(from, target, TypedOverflow::Wrapping)),
+        CastMode::RoundFloat => Err(bad("typed Vulkan float cast unsupported")),
+    }
+}
 fn dispatch(gpu: &VulkanBackend, op: &Op, args: &[&GpuTypedTensor]) -> Result<GpuTypedTensor> {
     let a = args[0];
     if let Some(request) = reduction_request(op, a.shape().len()) {
@@ -268,6 +394,24 @@ fn dispatch(gpu: &VulkanBackend, op: &Op, args: &[&GpuTypedTensor]) -> Result<Gp
         ));
     }
     let r = match *op {
+        Op::IntegerMatmul { overflow: ov } => {
+            gpu.typed_matmul(a, args[1], overflow(ov), TypedReductionLimits::default())
+        }
+        Op::Cast { to, mode } => return cast(gpu, a, to, mode),
+        Op::Permute { ref axes } => gpu.typed_permute(a, axes),
+        Op::Gather { axis } => gpu.typed_gather(a, args[1], axis, TypedReductionLimits::default()),
+        Op::GatherAxis { axis } | Op::IndexSelect { axis } => {
+            gpu.typed_gather_axis(a, args[1], axis, TypedReductionLimits::default())
+        }
+        Op::GatherNd { batch_dims } => {
+            gpu.typed_gather_nd(a, args[1], batch_dims, TypedReductionLimits::default())
+        }
+        Op::Slice {
+            axis,
+            start,
+            end,
+            step,
+        } => gpu.typed_slice(a, axis, start, end, step),
         Op::IntegerBinary { op, overflow: ov } => {
             gpu.typed_arithmetic(arithmetic(op), overflow(ov), a, args[1])
         }
@@ -303,15 +447,40 @@ pub fn execute_vulkan(
 /// Execute an already validated graph using the explicitly selected real
 /// Vulkan context. Supported values stay resident until their last graph
 /// consumer. Only graph outputs and 4-byte checked arithmetic status words
-/// are downloaded. I64 and all unsupported ops are rejected before upload.
+/// are downloaded. I64 requires advertised shaderInt64. Unsupported ops are rejected before upload.
 pub fn execute_vulkan_validated(
     g: &ValidatedGraph,
     inputs: &TensorSet,
     gpu: &VulkanBackend,
     max_resident_bytes: u64,
 ) -> Result<TypedVulkanReport> {
-    crate::execute::validate_external(g, inputs, None)?;
-    let admitted = admit(g, gpu, max_resident_bytes)?;
+    execute_vulkan_cancelled(
+        g,
+        inputs,
+        gpu,
+        max_resident_bytes,
+        &crate::CancellationToken::new(),
+    )
+}
+
+/// Cooperative cancellation between completed Vulkan operations; no active command is interrupted.
+pub fn execute_vulkan_cancelled(
+    g: &ValidatedGraph,
+    inputs: &TensorSet,
+    gpu: &VulkanBackend,
+    max_resident_bytes: u64,
+    cancel: &crate::CancellationToken,
+) -> Result<TypedVulkanReport> {
+    let checkpoint = || {
+        if cancel.is_cancelled() {
+            Err(bad("typed Vulkan job cancelled"))
+        } else {
+            Ok(())
+        }
+    };
+    crate::execute::validate_external(g, inputs, Some(cancel))?;
+    checkpoint()?;
+    let admitted = validate_vulkan(g, gpu, max_resident_bytes)?;
     let before = gpu.stats();
     // Remaining use count includes output materialization. This metadata
     // map permits deterministic last-consumer retirement. Reshape aliases
@@ -327,6 +496,7 @@ pub fn execute_vulkan_validated(
     }
     let mut values = BTreeMap::<&str, GpuTypedTensor>::new();
     for inp in &g.graph.inputs {
+        checkpoint()?;
         let data = if let Some(d) = &inp.constant {
             d
         } else {
@@ -339,6 +509,7 @@ pub fn execute_vulkan_validated(
         }
     }
     for &i in g.order() {
+        checkpoint()?;
         let node = &g.graph.nodes[i];
         let args: Vec<_> = node.inputs.iter().map(|id| &values[id.as_str()]).collect();
         let result =
@@ -364,9 +535,11 @@ pub fn execute_vulkan_validated(
     }
     let mut outputs = TensorSet::new();
     for id in &g.graph.outputs {
+        checkpoint()?;
         let result = &values[id.as_str()];
         let data = match vk(gpu.download_typed(result))? {
             TypedValues::I32(v) => Data::I32(v),
+            TypedValues::I64(v) => Data::I64(v),
             TypedValues::U8(v) => Data::U8(v),
             TypedValues::Bool(v) => Data::Bool(v),
         };
@@ -378,6 +551,7 @@ pub fn execute_vulkan_validated(
             },
         );
     }
+    checkpoint()?;
     let after = gpu.stats();
     Ok(TypedVulkanReport {
         device: "vulkan:typed_native",

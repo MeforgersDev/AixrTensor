@@ -118,6 +118,28 @@ typedef struct {
 } aixr_async_typed_result_info_t;
 typedef struct {uint32_t dtype;size_t rank,elements,logical_bytes;} aixr_async_typed_output_info_t;
 enum { AIXR_ASYNC_TYPED_RESERVED=6 };
+/* Additive strict Vulkan typed APIs, available with Cargo feature vulkan.
+ * CPU APIs and layouts are unchanged. Software execution is never reported
+ * as physical. All caps are explicit; the adapter UUID must be nonzero.
+ * Existing typed_submit/poll/wait/take/read/release APIs apply unchanged.
+ */
+enum { AIXR_ASYNC_TYPED_VULKAN_PHYSICAL=2, AIXR_ASYNC_TYPED_VULKAN_SOFTWARE=3 };
+typedef struct {
+    size_t struct_size,adapter_index;uint8_t expected_uuid[16];uint8_t allow_software;
+    size_t max_inflight,max_contexts;
+    uint64_t max_device_bytes_per_context,max_staging_bytes_per_context,max_total_bytes_per_context,max_allocations_per_context;
+} aixr_async_typed_vulkan_config_t;
+typedef struct {
+    uint32_t backend;size_t adapter_index;uint8_t adapter_uuid[16];size_t context_index;
+    uint64_t context_job_id,admitted_resident_word_bytes,dispatches,tensor_upload_bytes,parameter_upload_bytes;
+    uint64_t download_bytes,validation_download_bytes,submissions;
+} aixr_async_typed_vulkan_result_info_t;
+aixr_async_status_t aixr_async_typed_vulkan_runtime_create(const aixr_async_config_t *config,
+    const aixr_async_typed_vulkan_config_t *vulkan,aixr_async_runtime_t *out);
+aixr_async_status_t aixr_async_typed_vulkan_session_open(aixr_async_runtime_t runtime,size_t adapter_index,
+    uint64_t max_resident_word_bytes,const uint8_t *graph,size_t graph_len,
+    const aixr_async_typed_session_config_t *config,aixr_async_session_t *out);
+aixr_async_status_t aixr_async_typed_vulkan_result_info(aixr_async_result_t result,aixr_async_typed_vulkan_result_info_t *out);
 uint32_t aixr_async_typed_abi_version(void);
 aixr_async_status_t aixr_async_typed_session_config_default(aixr_async_runtime_t runtime,aixr_async_typed_session_config_t *out);
 aixr_async_status_t aixr_async_typed_session_open(aixr_async_runtime_t runtime,const uint8_t *graph,size_t graph_len,

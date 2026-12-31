@@ -35,6 +35,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-collective"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
+
+[[package]]
 name = "aixr-compact-decoder"
 version = "0.1.0"
 dependencies = [
@@ -43,6 +50,7 @@ dependencies = [
  "aixr-gguf-matmul",
  "aixr-model-loader",
  "aixr-precision",
+ "sha2",
 ]
 
 [[package]]
@@ -61,6 +69,8 @@ name = "aixr-cpu-opt"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-precision",
+ "aixr-quant",
 ]
 
 [[package]]
@@ -140,6 +150,7 @@ version = "0.1.0"
 dependencies = [
  "aixr-core",
  "aixr-quant",
+ "aixr-typed-graph",
  "aixr-vulkan",
  "serde",
  "serde_json",
@@ -162,8 +173,10 @@ dependencies = [
  "aixr-core",
  "aixr-graph",
  "aixr-nn",
+ "aixr-precision",
  "aixr-spatial-sequence",
  "aixr-transformer",
+ "serde",
  "serde_json",
 ]
 
@@ -359,6 +372,7 @@ name = "aixr-tokenizer"
 version = "0.1.0"
 dependencies = [
  "aixr-gguf",
+ "unicode-general-category",
 ]
 
 [[package]]
@@ -598,6 +612,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
 
 [[package]]
 name = "unicode-ident"

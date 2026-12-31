@@ -232,8 +232,10 @@ impl TryFrom<&rt::EventStatus> for JobInfo {
             rt::JobPhase::Cancelled => (CANCELLED, 0, OK),
         };
         let t = &s.trace;
-        if t.requested_backend != "aixr-core native CPU"
-            || t.requested_adapter.is_some()
+        if !matches!(
+            t.requested_backend,
+            "aixr-core native CPU" | "aixr-execution-plan native CPU arena"
+        ) || t.requested_adapter.is_some()
             || t.vulkan.is_some()
         {
             return Err(err(INTERNAL, "unexpected non-CPU runtime event"));

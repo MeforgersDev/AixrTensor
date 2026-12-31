@@ -17,7 +17,10 @@ use std::{
 mod accumulation;
 pub use accumulation::{
     AccumulatedStep, AccumulatingTrainer, AccumulationConfig, AccumulationLimits,
-    AccumulationStatistics, GraphOptimizer, Microbatch, TrainingCancellation,
+    AccumulationStatistics, BatchSample, BatchSource, DatasetConfig, DatasetLimits, DatasetMetrics,
+    DatasetStep, DatasetTrainer, GraphOptimizer, InMemorySource, JsonLinesLimits, JsonLinesSource,
+    LearningRateSchedule, LossScaleConfig, LossScaleState, ManagedStep, ManagedTrainer, Microbatch,
+    ParameterStorage, PrecisionStatistics, TailPolicy, TrainingCancellation, TrainingPolicy,
 };
 mod advanced;
 mod checkpoint;
@@ -43,6 +46,7 @@ pub enum Error {
     Overflow,
     Allocation,
     Cancelled,
+    ScaledGradientOverflow,
 }
 impl From<aixr_graph::GraphError> for Error {
     fn from(e: aixr_graph::GraphError) -> Self {
@@ -77,6 +81,9 @@ impl fmt::Display for Error {
             Self::Overflow => f.write_str("graph grad size overflow"),
             Self::Allocation => f.write_str("graph grad allocation failed"),
             Self::Cancelled => f.write_str("graph grad training cancelled"),
+            Self::ScaledGradientOverflow => {
+                f.write_str("scaled training gradient or loss is nonfinite")
+            }
         }
     }
 }

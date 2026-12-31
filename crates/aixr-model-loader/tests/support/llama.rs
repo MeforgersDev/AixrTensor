@@ -291,11 +291,13 @@ impl Fixture {
     pub fn oracle(&self, tokens: &[usize], apply_rotary: bool) -> Vec<Vec<f64>> {
         let khd = D / Q;
         let kw = khd * self.kv_heads;
-        let eps = match self.meta["llama.attention.layer_norm_rms_epsilon"] {
+        let qwen2 = matches!(self.meta["general.architecture"],Meta::S(ref s) if s=="qwen2");
+        let arch = if qwen2 { "qwen2" } else { "llama" };
+        let eps = match self.meta[&format!("{arch}.attention.layer_norm_rms_epsilon")] {
             Meta::F(eps) => f64::from(eps),
             _ => unreachable!(),
         };
-        let base = match self.meta.get("llama.rope.freq_base") {
+        let base = match self.meta.get(&format!("{arch}.rope.freq_base")) {
             Some(Meta::F(base)) => f64::from(*base),
             None => 10000.,
             _ => unreachable!(),
@@ -333,6 +335,15 @@ impl Fixture {
             (0..x.len())
                 .map(|i| {
                     let in_head = i % khd;
+                    if qwen2 {
+                        let j = in_head % (khd / 2);
+                        let theta = position as f64 * base.powf(-2. * j as f64 / khd as f64);
+                        return if in_head < khd / 2 {
+                            x[i] * theta.cos() - x[i + khd / 2] * theta.sin()
+                        } else {
+                            x[i - khd / 2] * theta.sin() + x[i] * theta.cos()
+                        };
+                    }
                     let theta = position as f64
                         * base.powf(-(in_head as f64 - (in_head % 2) as f64) / khd as f64);
                     if in_head % 2 == 0 {
@@ -345,18 +356,27 @@ impl Fixture {
         };
         for layer in 0..L {
             let t = |key: &str| &self.tensors[&format!("blk.{layer}.{key}.weight")];
+            let projection = |input: &[f64], key: &str| {
+                let mut result = product(input, t(key));
+                if let Some(b) = self.tensors.get(&format!("blk.{layer}.{key}.bias")) {
+                    for (x, b) in result.iter_mut().zip(&b.values) {
+                        *x += f64::from(*b);
+                    }
+                }
+                result
+            };
             let normalized: Vec<_> = rows.iter().map(|r| rms(r, t("attn_norm"))).collect();
             let queries: Vec<_> = normalized
                 .iter()
                 .enumerate()
-                .map(|(pos, n)| rotate(product(n, t("attn_q")), pos))
+                .map(|(pos, n)| rotate(projection(n, "attn_q"), pos))
                 .collect();
             let keys: Vec<_> = normalized
                 .iter()
                 .enumerate()
-                .map(|(pos, n)| rotate(product(n, t("attn_k")), pos))
+                .map(|(pos, n)| rotate(projection(n, "attn_k"), pos))
                 .collect();
-            let values: Vec<_> = normalized.iter().map(|n| product(n, t("attn_v"))).collect();
+            let values: Vec<_> = normalized.iter().map(|n| projection(n, "attn_v")).collect();
             for pos in 0..rows.len() {
                 let mut attn = vec![];
                 for h in 0..Q {
@@ -406,7 +426,15 @@ impl Fixture {
             .get("output.weight")
             .unwrap_or(&self.tensors["token_embd.weight"]);
         rows.iter()
-            .map(|r| product(&rms(r, &self.tensors["output_norm.weight"]), output))
+            .map(|r| {
+                let mut out = product(&rms(r, &self.tensors["output_norm.weight"]), output);
+                if let Some(b) = self.tensors.get("output.bias") {
+                    for (x, b) in out.iter_mut().zip(&b.values) {
+                        *x += f64::from(*b);
+                    }
+                }
+                out
+            })
             .collect()
     }
 }
@@ -423,4 +451,229 @@ pub fn assert_oracle(actual: &[Vec<f32>], expected: &[Vec<f64>]) -> f64 {
         }
     }
     max
+}
+
+/// Complete original synthetic scored-BPE vocabulary, including all byte
+/// fallbacks. No production tokenizer or model weights are embedded here.
+pub fn spm_fixture(tied: bool, prefix: bool) -> Fixture {
+    let mut f = fixture(tied, K);
+    let normal = [
+        ("▁", 1.),
+        ("a", 1.),
+        ("b", 1.),
+        ("c", 1.),
+        ("h", 1.),
+        ("e", 1.),
+        ("l", 1.),
+        ("o", 1.),
+        ("ab", 4.),
+        ("bc", 4.),
+        ("abc", 5.),
+        ("▁a", 6.),
+        ("▁ab", 7.),
+        ("▁abc", 8.),
+        ("he", 5.),
+        ("ll", 5.),
+        ("llo", 6.),
+        ("hello", 9.),
+        ("▁hello", 10.),
+        ("ğ", 1.),
+        ("ü", 1.),
+        ("ş", 1.),
+        ("İ", 1.),
+        ("😀", 2.),
+        ("!", 1.),
+        ("?", 1.),
+        ("▁▁", 2.),
+        ("aa", 4.),
+        ("aaa", 5.),
+        ("aaaa", 6.),
+    ];
+    let mut labels = vec![
+        "<unk>".into(),
+        "<s>".into(),
+        "</s>".into(),
+        "<eot>".into(),
+        "<eom>".into(),
+        "<pad>".into(),
+    ];
+    let mut scores = vec![-100.; labels.len()];
+    let mut kinds = vec![2, 3, 3, 3, 3, 3];
+    for (label, score) in normal {
+        labels.push(label.into());
+        scores.push(score);
+        kinds.push(1);
+    }
+    for b in 0..256 {
+        labels.push(format!("<0x{b:02X}>"));
+        scores.push(-100.);
+        kinds.push(6);
+    }
+    let vocab = labels.len();
+    f.set("tokenizer.ggml.model", Meta::s("llama"));
+    f.set("tokenizer.ggml.tokens", Meta::Strings(labels));
+    f.set("tokenizer.ggml.scores", Meta::Scores(scores));
+    f.set("tokenizer.ggml.token_type", Meta::Ints(kinds));
+    for (name, id) in [
+        ("bos", 1),
+        ("eos", 2),
+        ("unknown", 0),
+        ("eot", 3),
+        ("eom", 4),
+        ("padding", 5),
+    ] {
+        f.set(&format!("tokenizer.ggml.{name}_token_id"), Meta::U(id));
+    }
+    f.set("tokenizer.ggml.add_bos_token", Meta::B(true));
+    f.set("tokenizer.ggml.add_eos_token", Meta::B(false));
+    f.set("tokenizer.ggml.add_space_prefix", Meta::B(prefix));
+    f.set("llama.vocab_size", Meta::U(vocab as u32));
+    f.set("llama.context_length", Meta::U(32));
+    f.tensors
+        .insert("token_embd.weight".into(), param(&[D, vocab], 1, false));
+    if !tied {
+        f.tensors
+            .insert("output.weight".into(), param(&[D, vocab], 3, false));
+    }
+    f
+}
+
+/// Native synthetic Qwen2 with nonzero Q/K/V and optional output biases,
+/// GQA or MHA. Standard Qwen2 split-half layout, not Llama adjacency.
+pub fn qwen2_fixture(tied: bool, kv_heads: usize, biases: bool) -> Fixture {
+    let mut f = fixture(tied, kv_heads);
+    f.meta = std::mem::take(&mut f.meta)
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key.strip_prefix("llama.")
+                    .map_or_else(|| key.clone(), |suffix| format!("qwen2.{suffix}")),
+                value,
+            )
+        })
+        .collect();
+    f.set("general.architecture", Meta::s("qwen2"));
+    f.set("general.name", Meta::s("Aixr Qwen2 split-half conformance"));
+    if biases {
+        let width = D / Q * kv_heads;
+        for i in 0..L {
+            for (j, (name, n)) in [("attn_q", D), ("attn_k", width), ("attn_v", width)]
+                .into_iter()
+                .enumerate()
+            {
+                f.tensors.insert(
+                    format!("blk.{i}.{name}.bias"),
+                    param(&[n], 17 + i * 3 + j, false),
+                );
+            }
+        }
+        f.tensors
+            .insert("output.bias".into(), param(&[V], 33, false));
+    }
+    f
+}
+
+/// Original ranked byte-BPE fixture with deliberate cross-lexeme candidate
+/// merges so pretokenization differences cannot hide behind byte fallback.
+pub fn bpe_fixture(pre: &str, qwen2: bool) -> Fixture {
+    let mut f = if qwen2 {
+        qwen2_fixture(false, K, true)
+    } else {
+        fixture(false, K)
+    };
+    let mut extra = 256;
+    let alphabet = (0..=255u8)
+        .map(|b| {
+            let cp = if matches!(b,33..=126|161..=172|174..=255) {
+                u32::from(b)
+            } else {
+                let cp = extra;
+                extra += 1;
+                cp
+            };
+            char::from_u32(cp).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let encode = |b: &[u8]| b.iter().map(|&b| alphabet[b as usize]).collect::<String>();
+    let mut labels = alphabet.iter().map(char::to_string).collect::<Vec<_>>();
+    let mut types = vec![1; 256];
+    for special in ["<unk>", "<s>", "</s>", "<eot>", "<eom>", "<pad>"] {
+        labels.push(special.into());
+        types.push(if special == "<unk>" { 2 } else { 3 });
+    }
+    let mut rules = Vec::new();
+    let mut seen = labels
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    for word in [
+        "abc",
+        "hello",
+        " aaa",
+        " aaa!",
+        "  abc",
+        "1234",
+        " 12",
+        "a1",
+        "!abc",
+        "?\r\n",
+        "'re",
+        "'RE",
+        "ğüşıİ",
+        "😀",
+        "漢字",
+        "é",
+        "e\u{301}",
+        "\r\n  ",
+        "\tletter",
+        "!abc123",
+        "aaab",
+        "aaaa",
+        "  ",
+        "\r\n",
+        "<eot>",
+    ] {
+        let bytes = word.as_bytes();
+        for end in 2..=bytes.len() {
+            let result = encode(&bytes[..end]);
+            if seen.insert(result.clone()) {
+                let left = encode(&bytes[..end - 1]);
+                let right = encode(&bytes[end - 1..end]);
+                rules.push(format!("{left} {right}"));
+                labels.push(result);
+                types.push(1);
+            }
+        }
+    }
+    let vocab = labels.len();
+    f.set("tokenizer.ggml.model", Meta::s("gpt2"));
+    f.set("tokenizer.ggml.pre", Meta::s(pre));
+    f.set("tokenizer.ggml.tokens", Meta::Strings(labels));
+    f.set("tokenizer.ggml.token_type", Meta::Ints(types));
+    f.set("tokenizer.ggml.merges", Meta::Strings(rules));
+    f.set("tokenizer.ggml.clean_spaces", Meta::B(false));
+    for (name, id) in [
+        ("unknown", 256),
+        ("bos", 257),
+        ("eos", 258),
+        ("eot", 259),
+        ("eom", 260),
+        ("padding", 261),
+    ] {
+        f.set(&format!("tokenizer.ggml.{name}_token_id"), Meta::U(id));
+    }
+    f.set("tokenizer.ggml.add_bos_token", Meta::B(pre == "llama3"));
+    f.set("tokenizer.ggml.add_eos_token", Meta::B(false));
+    let arch = if qwen2 { "qwen2" } else { "llama" };
+    f.set(&format!("{arch}.vocab_size"), Meta::U(vocab as u32));
+    f.set(&format!("{arch}.context_length"), Meta::U(32));
+    f.tensors
+        .insert("token_embd.weight".into(), param(&[D, vocab], 1, false));
+    f.tensors
+        .insert("output.weight".into(), param(&[D, vocab], 3, false));
+    if qwen2 {
+        f.tensors
+            .insert("output.bias".into(), param(&[vocab], 33, false));
+    }
+    f
 }

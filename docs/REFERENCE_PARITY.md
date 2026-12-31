@@ -257,3 +257,28 @@ AdamW; exact six-dtype CPU copy-only DLPack interop. Each source
 comparison remains bounded to its stated fixture. Physical GPU,
 arbitrary checkpoint/tokenizer compatibility, fused device event DAG
 and general reference performance equivalence are not inferred.
+
+## W16: extended actual references
+
+- [Model and vocabulary](W16_MODELS.md): pinned llama.cpp CPU exact
+  5,880 token sequences, 54,214 IDs and 1,574 piece-byte comparisons
+  across generated SPM/GPT-2/Llama3/Qwen2 vocabulary fixtures. Qwen2
+  compact full/incremental 216 reference logits maximum absolute error
+  2.0862e-7; standard-family C paths 952 logits max 1.1921e-7.
+- [Native math/training](W16_MATH_AND_TRAINING.md): actual LAPACK
+  3.12.1 across 432 rectangular/rank-deficient cases, singular values
+  scaled error 4.885e-15, QR diagonal 8.882e-16 and minimum-norm relative
+  error 1.610e-13; separate independent reconstruction/orthogonality.
+- [Native graph/formula and ONNX](W16_FORMULA_GRAPH_ONNX.md): real
+  official ONNX Runtime 1.22.0 matches 252 expanded-opset13 F32/F64
+  outputs exactly; independent formula math/gradients and pass parity.
+- [Native CPU](CPU_W16.md): actual prepared C runtime and ORT same-input
+  12 exact outputs; native retained compact and tuned kernel measurements
+  must not be confused with an external speed comparison.
+- [DLPack](W16_DLPACK_BORROWED.md): exact official header native
+  CPU foreign pointer and read-only ownership semantics, no writable
+  Rust tensor exposure or GPU pointer import.
+- [Native Vulkan events](W16_NATIVE_EVENTS.md) and
+  [typed GPU runtime](W16_TYPED_GPU.md): actual driver software device
+  arithmetic, resource leases, pressure and explicit native submission;
+  these are not matched external GPU or physical hardware tests.

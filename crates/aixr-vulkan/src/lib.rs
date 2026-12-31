@@ -1,15 +1,18 @@
 //! Native Vulkan compute for AixrTensor. No external tensor engine or CPU
-//! fallback is used. This initial backend provides synchronous, contiguous
+//! fallback is used. This backend provides contiguous
 //! F32 device buffers, elementwise arithmetic, tiled rank-2 matmul and fused
 //! row bias/ReLU. Row reductions, stable softmax/log-softmax, and unweighted
 //! layer/RMS normalization run via native workgroup reductions. Device
-//! capabilities are enumerated from the Vulkan driver. Native batched matmul,
+//! capabilities are enumerated from the Vulkan driver. Opt-in native fence DAG
+//! execution and persistently mapped host staging do not change the default
+//! synchronous API. Native batched matmul,
 //! streaming attention and compact Q4/Q8 linear products are also available.
 
 mod backend;
 mod compact;
 mod context;
 mod device_pool;
+mod driver_budget;
 mod error;
 mod indexing;
 mod instance;
@@ -23,13 +26,17 @@ mod suballocation;
 mod transfer;
 
 pub use backend::{
-    AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp, ExecutionStats,
-    GpuTypedTensor, RowReduction, TypedArithmetic, TypedCompare, TypedDType, TypedHostData,
-    TypedLogical, TypedOverflow, TypedReduction, TypedReductionLimits, TypedUnary, TypedValues,
-    UnaryOp, VulkanBackend,
+    AsyncEvent, AsyncEventInfo, AsyncEventKind, AsyncEventStatus, AsyncExecution, AsyncLimits,
+    AsyncStats, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp,
+    ExecutionStats, GpuTypedTensor, PressureReclaimStats, RowReduction, TypedArithmetic,
+    TypedCompare, TypedDType, TypedHostData, TypedLogical, TypedOverflow, TypedReduction,
+    TypedReductionLimits, TypedUnary, TypedValues, UnaryOp, VulkanBackend,
 };
 pub use compact::{GpuCompactOperand, GpuCompactTensor};
 pub use device_pool::{DevicePoolConfig, DevicePoolPurge, DevicePoolUsage};
+pub use driver_budget::{
+    DriverBudgetPolicy, DriverBudgetSnapshot, DriverHeapBudget, DriverPressureDecision,
+};
 pub use error::{Error, Result};
 pub use indexing::{AxisShape, GpuIndices};
 pub use instance::{

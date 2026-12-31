@@ -1,17 +1,18 @@
 //! Scheduler-owned typed work. A queued job owns its native typed input;
 //! only Runtime's existing dispatch workers may transition it to Running.
 use super::*;
+use crate::typed_executor::TypedExecutor;
 use crate::{
     typed::{TypedJob, TypedQueuedJob},
     TypedCancelResult, TypedJobId, TypedJobPhase as Phase, TypedJobStatus, TypedJobTrace,
     TypedRuntimeReport,
 };
-use aixr_typed_graph::{CancellationToken, TensorSet as TypedInputs, TypedSession};
+use aixr_typed_graph::{CancellationToken, TensorSet as TypedInputs};
 
 pub(super) struct TypedDispatch {
     id: TypedJobId,
     external: TypedInputs,
-    executor: Arc<TypedSession>,
+    executor: Arc<TypedExecutor>,
     cancel: CancellationToken,
 }
 
@@ -350,6 +351,15 @@ fn reserve_locked(shared: &Shared, s: &mut State, session: SessionId) -> Result<
             limit: c.max_events,
         });
     }
+    let device = owner.device;
+    let registered = &shared.devices[&device].info;
+    let (queued, running) = device_queue_count(s, device);
+    if queued + running + typed_reserved_count(s, device) >= registered.max_inflight {
+        return Err(Error::Busy {
+            resource: "device inflight",
+            limit: registered.max_inflight,
+        });
+    }
     let logical = owner.executor.reservation();
     let total = s
         .typed
@@ -374,7 +384,9 @@ fn reserve_locked(shared: &Shared, s: &mut State, session: SessionId) -> Result<
         TypedJob {
             status: TypedJobStatus {
                 id,
-                device: shared.cpu(),
+                device,
+                device_kind: owner.device_kind,
+                admitted_resident_word_bytes: owner.executor.resident_bytes(),
                 phase: Phase::Reserved,
                 cancel_requested: false,
                 failure: None,
@@ -446,8 +458,13 @@ fn take_result_locked(r: &mut TypedJob) -> Result<TypedRuntimeReport> {
     }
 }
 
-pub(super) fn pop_dispatch(shared: &Shared, s: &mut State, ordinal: usize) -> TypedDispatch {
-    let queued = s.typed.queue.pop_front().expect("queued typed payload");
+pub(super) fn pop_dispatch(
+    shared: &Shared,
+    s: &mut State,
+    ordinal: usize,
+    pos: usize,
+) -> TypedDispatch {
+    let queued = s.typed.queue.remove(pos).expect("queued typed payload");
     let owner = &s.typed.owners[&queued.id.owner()];
     let r = s.typed.jobs.get_mut(&queued.id).expect("queued typed job");
     debug_assert_eq!(r.status.phase, Phase::Queued);
@@ -474,7 +491,7 @@ pub(super) fn run_dispatch(shared: &Shared, job: TypedDispatch) {
         executor.run(external, &cancel)
     }))
     .map_err(|_| Error::WorkerPanicked)
-    .and_then(|r| r.map_err(|e| Error::GraphExecution(e.to_string())));
+    .and_then(|r| r);
     let mut s = shared.lock();
     let closing = s.sessions.get(&session).is_none_or(|x| !x.open);
     if cancel.is_cancelled() || s.shutdown || closing {
@@ -484,15 +501,17 @@ pub(super) fn run_dispatch(shared: &Shared, job: TypedDispatch) {
         let r = s.typed.jobs.get_mut(&id).expect("running typed job");
         r.status.trace.finished_ns = Some(shared.now());
         match outcome {
-            Ok(report)
+            Ok((report, vulkan))
                 if !report.execution.fallback_used
+                    && (r.status.device.ordinal != 0) == vulkan.is_some()
                     && report.execution.outputs.len() == r.output_slots =>
             {
                 r.status.output_count = report.execution.outputs.len();
                 r.result = Some(TypedRuntimeReport {
                     id,
-                    device: shared.cpu(),
+                    device: r.status.device,
                     report,
+                    vulkan,
                 });
                 r.status.phase = Phase::Succeeded;
                 s.typed.completed = s.typed.completed.saturating_add(1);
@@ -572,10 +591,14 @@ pub(super) fn validate_accounting(shared: &Shared, s: &State) -> Result<()> {
         let phase = j.status.phase;
         let charged = j.reservation.is_some();
         let result = j.result.is_some();
-        if !t.owners.contains_key(&owner)
-            || s.sessions
-                .get(&owner)
-                .is_none_or(|r| !r.open && phase != Phase::Running)
+        if t.owners.get(&owner).is_none_or(|o| {
+            o.device != j.status.device
+                || o.device_kind != j.status.device_kind
+                || o.executor.resident_bytes() != j.status.admitted_resident_word_bytes
+        }) || s
+            .sessions
+            .get(&owner)
+            .is_none_or(|r| !r.open && phase != Phase::Running)
             || (phase == Phase::Queued) != queued_ids.contains(id)
             || (result && phase != Phase::Succeeded)
             || charged != (!phase.is_terminal() || result)

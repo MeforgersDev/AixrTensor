@@ -1,0 +1,357 @@
+{
+  "baseline_commit": "75c567c54bb94edd54a060a54d0cb77566e81a62",
+  "weighting": "Relative engineering complexity index, overlapping acceptance rows; not hours or overall competitor parity",
+  "intensity_scale": {
+    "S": 1,
+    "M": 3,
+    "L": 8,
+    "XL": 20
+  },
+  "baseline_closed_ids": [
+    "GF05h",
+    "GF05i",
+    "GF05j",
+    "G20",
+    "C02",
+    "D01",
+    "D02",
+    "D04",
+    "D05",
+    "TG02",
+    "TG03",
+    "GF03",
+    "M02",
+    "M03",
+    "T02",
+    "T05",
+    "ONX02",
+    "ONX05",
+    "DL02"
+  ],
+  "baseline_closed_points": 56,
+  "remaining_points": 1354,
+  "remaining_rows": 131,
+  "target_points": 677,
+  "qualified_after_baseline": [
+    {
+      "id": "G03",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/CPU_W16.md"
+    },
+    {
+      "id": "G04",
+      "relative_effort_points": 20,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_NATIVE_EVENTS.md"
+    },
+    {
+      "id": "G06",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "G15",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_MATH_AND_TRAINING.md"
+    },
+    {
+      "id": "G21",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_DLPACK_BORROWED.md"
+    },
+    {
+      "id": "G23",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_MATH_AND_TRAINING.md"
+    },
+    {
+      "id": "G24",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_MATH_AND_TRAINING.md"
+    },
+    {
+      "id": "G25",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_MATH_AND_TRAINING.md"
+    },
+    {
+      "id": "C05",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/CPU_W16.md"
+    },
+    {
+      "id": "C06",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/CPU_W16.md"
+    },
+    {
+      "id": "C13",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/CPU_W16.md"
+    },
+    {
+      "id": "C15",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/CPU_W16.md"
+    },
+    {
+      "id": "D06",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_NATIVE_EVENTS.md"
+    },
+    {
+      "id": "D09",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_NATIVE_EVENTS.md"
+    },
+    {
+      "id": "D11",
+      "relative_effort_points": 20,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_NATIVE_EVENTS.md"
+    },
+    {
+      "id": "TG04",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_TYPED_GPU.md"
+    },
+    {
+      "id": "GF16",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "GF05a",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "GF05b",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "GF05c",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "GF05d",
+      "relative_effort_points": 1,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "GF05e",
+      "relative_effort_points": 1,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "GF05f",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "GF05g",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "M12",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_MODELS.md"
+    },
+    {
+      "id": "M14",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_MODELS.md"
+    },
+    {
+      "id": "M20",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_MODELS.md"
+    },
+    {
+      "id": "T06",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_MATH_AND_TRAINING.md"
+    },
+    {
+      "id": "T10",
+      "relative_effort_points": 8,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_MATH_AND_TRAINING.md"
+    },
+    {
+      "id": "ONX06",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "ONX07",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "ONX08",
+      "relative_effort_points": 3,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md"
+    },
+    {
+      "id": "DL06",
+      "relative_effort_points": 20,
+      "qualification": "W16 bounded native acceptance",
+      "evidence": "docs/W16_DLPACK_BORROWED.md"
+    }
+  ],
+  "qualified_points": 206,
+  "qualified_rows": 33,
+  "remaining_after_qualified_points": 1148,
+  "remaining_after_qualified_rows": 98,
+  "to_half_points": 471,
+  "related_remaining_gates": [
+    {
+      "ids": [
+        "G02",
+        "G09",
+        "G18",
+        "C03",
+        "C07",
+        "C08",
+        "C09",
+        "C10",
+        "C11",
+        "C12",
+        "C14",
+        "C16"
+      ],
+      "evidence": "docs/CPU_W16.md",
+      "status": "native CPU improvements; remaining provider/format/topology or external timing gates"
+    },
+    {
+      "ids": [
+        "G10",
+        "D12",
+        "GF09",
+        "TG13"
+      ],
+      "evidence": "docs/W16_NATIVE_EVENTS.md",
+      "status": "actual native F32 events and shared mapped staging, remaining typed/common Runtime callbacks, liveness and physical noncoherent"
+    },
+    {
+      "ids": [
+        "G05",
+        "TG01",
+        "TG05",
+        "TG06",
+        "TG07",
+        "TG08",
+        "TG09",
+        "TG10",
+        "TG11",
+        "TG12",
+        "TG14",
+        "GF14"
+      ],
+      "evidence": "docs/W16_TYPED_GPU.md",
+      "status": "native typed Runtime, signed I64 and actual integer operations; remaining U64/packed bytes, parallel reduction, float casts, scatter, wider accumulator and unified provider/hardware gates"
+    },
+    {
+      "ids": [
+        "GF01",
+        "GF02",
+        "GF04",
+        "GF05",
+        "GF15",
+        "G19",
+        "ONX01",
+        "ONX03",
+        "ONX04"
+      ],
+      "evidence": "docs/W16_FORMULA_GRAPH_ONNX.md",
+      "status": "actual typed formula and static import advances; strict full coverage, control flow and compiled gradients remain"
+    },
+    {
+      "ids": [
+        "G12",
+        "G13",
+        "T08",
+        "T01",
+        "T03",
+        "T04"
+      ],
+      "evidence": "docs/W16_MATH_AND_TRAINING.md",
+      "status": "native CPU rank group and F32 master/scale+compact projection, remaining physical collective, actual half graph kernels, incremental windows/groups/state"
+    },
+    {
+      "ids": [
+        "M01",
+        "M04",
+        "M05",
+        "M07",
+        "M11",
+        "M13",
+        "M17"
+      ],
+      "evidence": "docs/W16_MODELS.md",
+      "status": "actual standard SPM/ranked BPE and Qwen2, snapshots/advanced sampler; broader variants, templates, families, grammar and physical GPU unqualified"
+    },
+    {
+      "ids": [
+        "DL01",
+        "DL03",
+        "DL04",
+        "DL05",
+        "DL07",
+        "DL08",
+        "G22",
+        "G28"
+      ],
+      "evidence": "docs/W16_DLPACK_BORROWED.md",
+      "status": "CPU foreign read-only ownership completed; expanded widths, GPU stream interop, Windows C and full exchange API open"
+    }
+  ],
+  "integrated_W16_qualification": {
+    "default_regular": 862,
+    "all_feature_regular": 900,
+    "software_vulkan": 174,
+    "shader_modules": 21,
+    "full_release": "pass",
+    "strict_default_and_all_feature_clippy": "pass",
+    "native_C_and_external_reference": "pass",
+    "actual_lapack_cases": 432,
+    "actual_llama_cpp_token_ids": 54214,
+    "actual_ORT_expanded_op_outputs": 252,
+    "physical_gpu": "NOT_RUN",
+    "workspace_native_raw_lines": 143769,
+    "workspace_approx_nonblank_noncomment_lines": 136673
+  }
+}

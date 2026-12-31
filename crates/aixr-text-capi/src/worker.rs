@@ -1,9 +1,24 @@
 use crate::{Code, TextLimits, TextTick};
 use aixr_text_session::{Budget, Engine, Limits, Sampling, Scheduler, SequenceId, Status, Usage};
-use aixr_tokenizer::{EncodeSpecial, TokenId};
+use aixr_tokenizer::{DecodeSpecial, EncodeSpecial, TokenId};
 use std::{collections::BTreeMap, sync::mpsc, thread};
 
 pub enum Command {
+    Encode {
+        text: String,
+        policy: EncodeSpecial,
+        model_specials: bool,
+    },
+    Decode {
+        tokens: Vec<TokenId>,
+        policy: DecodeSpecial,
+        strip_prefix: bool,
+    },
+    RestoreNative {
+        key: u64,
+        checkpoint: Vec<u8>,
+    },
+    NativeCheckpoint(u64),
     Start {
         key: u64,
         text: String,
@@ -62,13 +77,24 @@ fn code(e: aixr_text_session::Error) -> Code {
     }
 }
 impl Worker {
-    pub fn spawn(bytes: Vec<u8>, limits: TextLimits, native: Limits) -> Result<Self, Code> {
+    pub fn spawn(
+        bytes: Vec<u8>,
+        limits: TextLimits,
+        native: Limits,
+        family: u32,
+    ) -> Result<Self, Code> {
         let (tx, rx) = mpsc::channel::<Request>();
         let (ready, wait) = mpsc::sync_channel(0);
         let join = thread::Builder::new()
             .name("aixr-text-model".into())
             .spawn(move || {
-                let engine = match Engine::load(&bytes, native) {
+                let engine = match match family {
+                    0 => Engine::load(&bytes, native),
+                    1 => Engine::load_llama(&bytes, native),
+                    2 => Engine::load_llama_bpe(&bytes, native),
+                    3 => Engine::load_qwen2(&bytes, native),
+                    _ => Err(aixr_text_session::Error::Invalid("family")),
+                } {
                     Ok(e) => e,
                     Err(e) => {
                         let _ = ready.send(Err(code(e)));
@@ -85,7 +111,7 @@ impl Worker {
                         let _ = answer.send(Ok(Reply::Unit));
                         break;
                     }
-                    let result = dispatch(&mut scheduler, &mut sessions, cmd);
+                    let result = dispatch(&engine, &mut scheduler, &mut sessions, cmd);
                     let _ = answer.send(result);
                 }
             })
@@ -122,11 +148,47 @@ fn find(sessions: &BTreeMap<u64, SequenceId>, key: u64) -> Result<SequenceId, Co
     sessions.get(&key).copied().ok_or(Code::NotFound)
 }
 fn dispatch(
+    engine: &Engine<'_>,
     scheduler: &mut Scheduler<'_, '_>,
     sessions: &mut BTreeMap<u64, SequenceId>,
     cmd: Command,
 ) -> Result<Reply, Code> {
     match cmd {
+        Command::Encode {
+            text,
+            policy,
+            model_specials,
+        } => {
+            let tokenizer = engine.tokenizer();
+            let ids = if model_specials {
+                tokenizer.encode_with_model_specials(&text, policy)
+            } else {
+                tokenizer.encode(&text, policy)
+            };
+            Ok(Reply::Tokens(ids.map_err(|e| code(e.into()))?))
+        }
+        Command::Decode {
+            tokens,
+            policy,
+            strip_prefix,
+        } => Ok(Reply::Bytes(
+            engine
+                .tokenizer()
+                .detokenize(&tokens, policy, strip_prefix)
+                .map_err(|e| code(e.into()))?,
+        )),
+        Command::RestoreNative { key, checkpoint } => {
+            let id = scheduler.restore_native(&checkpoint).map_err(code)?;
+            sessions.insert(key, id);
+            Ok(Reply::Unit)
+        }
+        Command::NativeCheckpoint(key) => Ok(Reply::Bytes(
+            scheduler
+                .session(find(sessions, key)?)
+                .map_err(code)?
+                .checkpoint_native()
+                .map_err(code)?,
+        )),
         Command::Start {
             key,
             text,

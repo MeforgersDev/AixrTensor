@@ -148,12 +148,16 @@ impl Allocation {
         if let Backing::Dedicated(reservation) = &mut backing {
             reservation.commit();
         }
+        let allocation_bytes = match &backing {
+            Backing::Dedicated(_) => requirements.size,
+            Backing::Shared(lease) => lease.reserved_bytes(),
+        };
         Ok(Self {
             ctx,
             buffer,
             memory,
             bytes,
-            allocation_bytes: requirements.size,
+            allocation_bytes,
             flags,
             backing,
         })
@@ -205,6 +209,23 @@ impl Allocation {
         )
     }
 
+    pub(crate) fn mapped_staging(
+        ctx: Arc<Context>,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+        allocator: &Arc<crate::suballocation::Suballocator>,
+    ) -> Result<Self> {
+        Self::new_with_suballocator(
+            ctx,
+            bytes,
+            usage,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+            vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+            crate::ledger::Category::Staging,
+            Some(allocator),
+        )
+    }
+
     /// Map a uniquely borrowed staging allocation and copy native-endian words.
     /// The memory is unmapped after the operation; the descriptor holds no host
     /// pointer and asynchronous work never references the caller slice.
@@ -232,6 +253,12 @@ impl Allocation {
             return Err(Error::Internal(
                 "attempt to map non-host-visible allocation".into(),
             ));
+        }
+        if let Backing::Shared(lease) = &self.backing {
+            // SAFETY: the staging lease is uniquely borrowed before submitting
+            // DMA, the source slice has exactly the checked byte count, and
+            // mapped shared blocks are not exposed to callers.
+            return unsafe { lease.write_raw(values.as_ptr().cast::<u8>(), byte_count) };
         }
         let map = Mapping::new(self)?;
         unsafe {
@@ -282,6 +309,12 @@ impl Allocation {
             return Err(Error::Internal(
                 "attempt to map non-host-visible allocation".into(),
             ));
+        }
+        if let Backing::Shared(lease) = &self.backing {
+            // SAFETY: every staging read occurs after a completion fence;
+            // result owns initialized writable storage disjoint from mapping.
+            unsafe { lease.read_raw(result.as_mut_ptr().cast::<u8>(), byte_count)? };
+            return Ok(result);
         }
         let map = Mapping::new(self)?;
         if !map

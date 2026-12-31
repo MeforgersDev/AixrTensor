@@ -18,12 +18,12 @@ struct Candidate {
     right_generation: usize,
     result: TokenId,
 }
-struct Work {
-    used: usize,
-    max: usize,
+pub(crate) struct Work {
+    pub(crate) used: usize,
+    pub(crate) max: usize,
 }
 impl Work {
-    fn charge(&mut self, n: usize) -> Result<()> {
+    pub(crate) fn charge(&mut self, n: usize) -> Result<()> {
         self.used = checked_add(self.used, n)?;
         if self.used > self.max {
             return Err(Error::Limit("encoding work"));
@@ -33,6 +33,12 @@ impl Work {
 }
 impl Tokenizer {
     pub fn encode_bytes(&self, bytes: &[u8], policy: EncodeSpecial) -> Result<Vec<TokenId>> {
+        if let Some(spm) = &self.spm {
+            return spm.encode(self, bytes, policy, false);
+        }
+        if let Some(bpe) = &self.ranked_bpe {
+            return bpe.encode(self, bytes, policy, false);
+        }
         if bytes.len() > self.limits.max_input_bytes {
             return Err(Error::Limit("input bytes"));
         }
@@ -63,7 +69,11 @@ impl Tokenizer {
         self.segment(&bytes[start..], &mut result, &mut work)?;
         Ok(result)
     }
-    fn special_match(&self, bytes: &[u8], work: &mut Work) -> Result<Option<(usize, TokenId)>> {
+    pub(crate) fn special_match(
+        &self,
+        bytes: &[u8],
+        work: &mut Work,
+    ) -> Result<Option<(usize, TokenId)>> {
         let mut node = 0;
         let mut found = None;
         for (i, &b) in bytes.iter().enumerate() {
@@ -81,13 +91,18 @@ impl Tokenizer {
         }
         Ok(found)
     }
-    fn emit(&self, result: &mut Vec<TokenId>, id: TokenId) -> Result<()> {
+    pub(crate) fn emit(&self, result: &mut Vec<TokenId>, id: TokenId) -> Result<()> {
         if result.len() >= self.limits.max_output_tokens {
             return Err(Error::Limit("output tokens"));
         }
         push(result, id)
     }
-    fn segment(&self, bytes: &[u8], result: &mut Vec<TokenId>, work: &mut Work) -> Result<()> {
+    pub(crate) fn segment(
+        &self,
+        bytes: &[u8],
+        result: &mut Vec<TokenId>,
+        work: &mut Work,
+    ) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }

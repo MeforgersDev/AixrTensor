@@ -1,0 +1,4 @@
+Prepared C ABI native exact outputs=12, fused dispatch=1 per job, retained result evidence PASS, config=128 evidence=184 bytes
+ORT reference 1.22.0 optimization disabled
+Prepared C ABI native exact outputs=12, fused dispatch=1 per job, retained result evidence PASS, config=128 evidence=184 bytes
+ORT/native prepared C same-input exact outputs=12 PASS

@@ -623,6 +623,101 @@ impl VulkanGraphSession {
             cache: inner.cache.report(),
         })
     }
+    /// Validate the typed dialect against the actual registered context, before
+    /// any upload or execution. The typed budget counts conservative resident
+    /// word payloads; the context also independently enforces native allocation
+    /// budgets including retained float constants and allocation pool backing.
+    pub fn validate_typed(
+        &self,
+        graph: &aixr_typed_graph::ValidatedGraph,
+        max_resident_bytes: u64,
+    ) -> Result<u64> {
+        let inner = self.lock()?;
+        if let Some(reason) = &inner.terminal_reason {
+            return Err(E::Execution {
+                node: "Vulkan session terminal".into(),
+                detail: reason.clone(),
+            });
+        }
+        aixr_typed_graph::validate_vulkan(graph, &inner.backend, max_resident_bytes)
+            .map_err(|e| E::Unsupported(e.to_string()))
+    }
+
+    /// Execute strict integer/Boolean tensors in the same serialized logical
+    /// context and physical memory ledger used for floating graphs. The
+    /// backend and its native storage cannot escape this lock. Cancellation
+    /// cooperates between completed commands; no resource is freed in flight.
+    pub fn run_typed(
+        &self,
+        graph: &aixr_typed_graph::ValidatedGraph,
+        external: &aixr_typed_graph::TensorSet,
+        max_resident_bytes: u64,
+        cancel: &aixr_typed_graph::CancellationToken,
+    ) -> Result<(u64, aixr_typed_graph::TypedVulkanReport)> {
+        let mut inner = self.lock()?;
+        if let Some(reason) = &inner.terminal_reason {
+            return Err(E::Execution {
+                node: "Vulkan session terminal".into(),
+                detail: reason.clone(),
+            });
+        }
+        if let Err(error) = inner.backend.check_health() {
+            inner.terminal_reason = Some(error.to_string());
+            inner.cache.clear();
+            inner.backend.purge_staging_pool();
+            inner.backend.purge_device_pool();
+            inner.backend.purge_suballocation();
+            return Err(E::Execution {
+                node: "Vulkan session terminal".into(),
+                detail: error.to_string(),
+            });
+        }
+        inner.jobs_started = inner
+            .jobs_started
+            .checked_add(1)
+            .ok_or_else(|| E::Limit("session job sequence overflow".into()))?;
+        let id = inner.jobs_started;
+        let result = aixr_typed_graph::execute_vulkan_cancelled(
+            graph,
+            external,
+            &inner.backend,
+            max_resident_bytes,
+            cancel,
+        );
+        if let Err(error) = inner.backend.check_health() {
+            inner.terminal_reason = Some(error.to_string());
+            inner.cache.clear();
+            inner.backend.purge_staging_pool();
+            inner.backend.purge_device_pool();
+            inner.backend.purge_suballocation();
+            inner.jobs_failed += 1;
+            return Err(E::Execution {
+                node: "Vulkan session terminal".into(),
+                detail: error.to_string(),
+            });
+        }
+        if cancel.is_cancelled() {
+            inner.jobs_cancelled += 1;
+            return Err(E::Execution {
+                node: "typed Vulkan session".into(),
+                detail: "cancelled at native graph boundary".into(),
+            });
+        }
+        match result {
+            Ok(report) => {
+                inner.jobs_completed += 1;
+                Ok((id, report))
+            }
+            Err(e) => {
+                inner.jobs_failed += 1;
+                Err(E::Execution {
+                    node: "typed Vulkan session".into(),
+                    detail: e.to_string(),
+                })
+            }
+        }
+    }
+
     /// Every admitted call receives a monotonically numbered job outcome,
     /// even when preflight/cancellation fails. Terminal sessions reject new
     /// work; unsuccessful jobs expose partial real counters but no outputs.

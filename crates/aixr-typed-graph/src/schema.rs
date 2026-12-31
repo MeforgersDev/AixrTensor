@@ -153,7 +153,12 @@ names!(FloatUnary {
     Relu,
     Exp,
     Log,
-    Sqrt
+    Sqrt,
+    Sin,
+    Cos,
+    Tanh,
+    Sigmoid,
+    Softplus
 });
 names!(IntegerUnary { Neg, Abs });
 names!(IntegerReduce {
@@ -209,6 +214,11 @@ pub enum Op {
     FloatUnary {
         op: FloatUnary,
     },
+    FloatPowI {
+        exponent: i32,
+    },
+    FloatAssertFinite,
+    Select,
     FloatReduce {
         op: FloatReduce,
         axis: Option<usize>,

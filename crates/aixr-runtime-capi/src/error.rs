@@ -47,7 +47,7 @@ impl From<aixr_runtime::Error> for Error {
             E::Shutdown => SHUTDOWN,
             E::ForeignHandle => FOREIGN,
             E::StaleSession | E::StaleEvent | E::StaleOutput => HANDLE,
-            E::UnsupportedDevice(_) | E::GraphUnsupported(_) => UNSUPPORTED,
+            E::UnsupportedDevice(_) | E::GraphUnsupported(_) | E::AdapterChanged(_) => UNSUPPORTED,
             E::Busy { .. } => BUSY,
             E::Overflow => OVERFLOW,
             E::GraphValidation(_) => VALIDATION,

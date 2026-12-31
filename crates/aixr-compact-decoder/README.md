@@ -119,3 +119,23 @@ and untied original standard GQA GGUF fixtures, one thread/F32 KV,
 1.192092895508e-7. Native dense and compact paths were exact in these
 fixtures. See [recorded evidence](../../comparisons/results/w15-llama-token-ids.txt).
 No general model or hardware throughput comparison is implied.
+
+## Qwen2 and native KV snapshots
+The explicit `load_qwen2` and CLI `--qwen2-token-ids` route implement the
+standard uniform dense Qwen2 subset with full split-half RoPE and optional
+separate Q/K/V and output biases. Native compact matrices remain borrowed;
+owned F32 bias bytes are reported separately from norm bytes. Unsupported
+architectures, sliding-window or scaled rotary variants, fused QKV, and other
+unknown semantic extensions reject rather than silently falling back.
+The optional pinned llama.cpp reference script compares full and step logits
+for original tied and untied Qwen2 fixtures in addition to the existing Llama
+fixtures, and a separate native F64 scalar oracle tests GQA/MHA, mixed storage,
+biases, and cache continuation.
+
+`Session::snapshot(max_bytes)` stores committed F32 K/V in a checked native
+binary format. `Model::restore_snapshot` validates exact full-file model
+SHA-256, shape, geometry, byte limits, finite data, and checksum, then restores
+the native cache without running projections or prefill. This is a trusted
+data-only snapshot, not an authentication mechanism. It does not store token
+history or prior logits; text sessions have an explicit combined native-state
+format.

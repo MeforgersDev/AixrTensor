@@ -15,8 +15,8 @@ pub use attention::{scaled_dot_product_attention, AttentionMask, AttentionOption
 pub use convolution::{avg_pool2d, conv2d, max_pool2d, Conv2dOptions, Pool2dOptions};
 pub use indexing::{concat, gather, index_select, scatter_add, stack};
 pub use math::{
-    abs, add, clamp, div, equal, exp, greater, log, matmul, maximum, minimum, mul, neg, relu,
-    sigmoid, silu, sqrt, sub, tanh,
+    abs, add, clamp, cos, div, equal, exp, greater, log, matmul, maximum, minimum, mul, neg, powi,
+    relu, sigmoid, silu, sin, softplus, sqrt, sub, tanh,
 };
 pub use norm::{layer_norm, rms_norm};
 pub use reduction::{log_softmax, logsumexp, max, mean, min, softmax, sum};
@@ -48,6 +48,10 @@ trait Float:
     fn ln(self) -> Self;
     fn sqrt(self) -> Self;
     fn tanh(self) -> Self;
+    fn sin(self) -> Self;
+    fn cos(self) -> Self;
+    fn ln_1p(self) -> Self;
+    fn powi(self, n: i32) -> Self;
     fn is_nan(self) -> bool;
     fn is_sign_negative(self) -> bool;
     fn read(input: &Tensor) -> Result<Vec<Self>>;
@@ -79,6 +83,18 @@ macro_rules! native_float {
             }
             fn sqrt(self) -> Self {
                 self.sqrt()
+            }
+            fn sin(self) -> Self {
+                self.sin()
+            }
+            fn cos(self) -> Self {
+                self.cos()
+            }
+            fn ln_1p(self) -> Self {
+                self.ln_1p()
+            }
+            fn powi(self, n: i32) -> Self {
+                self.powi(n)
             }
             fn tanh(self) -> Self {
                 self.tanh()

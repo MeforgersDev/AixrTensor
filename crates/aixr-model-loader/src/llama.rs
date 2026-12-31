@@ -107,11 +107,16 @@ const TOKEN_FLAGS: &[&str] = &[
     "tokenizer.ggml.add_eos_token",
     "tokenizer.ggml.add_space_prefix",
     "tokenizer.ggml.remove_extra_whitespaces",
+    "tokenizer.ggml.clean_spaces",
 ];
 
-fn validate_known_keys(g: &Gguf<'_>) -> Result<()> {
+fn validate_known_keys(g: &Gguf<'_>, architecture: &str) -> Result<()> {
     for &key in g.metadata.keys() {
-        if !GEOMETRY.contains(&key)
+        let geometry = key
+            .strip_prefix(architecture)
+            .and_then(|s| s.strip_prefix('.'))
+            .is_some_and(|s| GEOMETRY.iter().any(|k| k.strip_prefix("llama.") == Some(s)));
+        if !geometry
             && !INFO_STRINGS.contains(&key)
             && !TOKEN_IDS.contains(&key)
             && !TOKEN_FLAGS.contains(&key)
@@ -156,16 +161,14 @@ fn validate_known_keys(g: &Gguf<'_>) -> Result<()> {
     Ok(())
 }
 
-fn vocab(g: &Gguf<'_>) -> Result<usize> {
+fn vocab(g: &Gguf<'_>, key: &'static str) -> Result<usize> {
     // Token IDs are externally supplied; the vocabulary array establishes
     // output cardinality only. No BPE/SentencePiece or template evaluation.
     let tokens = array(g, "tokenizer.ggml.tokens", 8)?;
-    let n = if g.metadata.contains_key("llama.vocab_size") {
-        uint(g, "llama.vocab_size")?
+    let n = if g.metadata.contains_key(key) {
+        uint(g, key)?
     } else {
-        tokens.map(<[_]>::len).ok_or(Error::MissingMetadata(
-            "llama.vocab_size or tokenizer.ggml.tokens",
-        ))?
+        tokens.map(<[_]>::len).ok_or(Error::MissingMetadata(key))?
     };
     if n == 0 || tokens.is_some_and(|t| t.len() != n) {
         return Err(Error::InvalidMetadata("tokenizer.ggml.tokens"));
@@ -202,24 +205,44 @@ fn vocab(g: &Gguf<'_>) -> Result<usize> {
 /// potentially semantic extension. Tensor payloads are still checked by the
 /// subsequent native dense or compact loader.
 pub fn llama_layout(g: &Gguf<'_>, limits: &Limits) -> Result<LlamaLayout> {
-    if string(g, "general.architecture")? != "llama" {
+    standard_layout(g, limits, false)
+}
+/// Explicit dense Qwen2 token-ID geometry: uniform full split-half RoPE,
+/// separate Q/K/V projections and optional individual biases. No tokenizer
+/// or scaled/sliding/MoE extension.
+pub fn qwen2_layout(g: &Gguf<'_>, limits: &Limits) -> Result<LlamaLayout> {
+    standard_layout(g, limits, true)
+}
+fn standard_layout(g: &Gguf<'_>, limits: &Limits, qwen2: bool) -> Result<LlamaLayout> {
+    let architecture = if qwen2 { "qwen2" } else { "llama" };
+    macro_rules! arch_key {
+        ($suffix:literal) => {
+            if qwen2 {
+                concat!("qwen2.", $suffix)
+            } else {
+                concat!("llama.", $suffix)
+            }
+        };
+    }
+
+    if string(g, "general.architecture")? != architecture {
         return Err(Error::InvalidMetadata("general.architecture"));
     }
-    validate_known_keys(g)?;
-    let q = uint(g, "llama.attention.head_count")?;
-    let eps_key = "llama.attention.layer_norm_rms_epsilon";
+    validate_known_keys(g, architecture)?;
+    let q = uint(g, arch_key!("attention.head_count"))?;
+    let eps_key = arch_key!("attention.layer_norm_rms_epsilon");
     if !matches!(g.metadata.get(eps_key), Some(Value::F32(_))) {
         return Err(Error::InvalidMetadata(eps_key));
     }
     let c = Config {
-        vocab: vocab(g)?,
-        width: uint(g, "llama.embedding_length")?,
-        layers: uint(g, "llama.block_count")?,
+        vocab: vocab(g, arch_key!("vocab_size"))?,
+        width: uint(g, arch_key!("embedding_length"))?,
+        layers: uint(g, arch_key!("block_count"))?,
         query_heads: q,
-        kv_heads: optional_uint(g, "llama.attention.head_count_kv", q)?,
-        hidden: uint(g, "llama.feed_forward_length")?,
-        max_sequence: uint(g, "llama.context_length")?,
-        rope_base: optional_float(g, "llama.rope.freq_base", 10000.)?,
+        kv_heads: optional_uint(g, arch_key!("attention.head_count_kv"), q)?,
+        hidden: uint(g, arch_key!("feed_forward_length"))?,
+        max_sequence: uint(g, arch_key!("context_length"))?,
+        rope_base: optional_float(g, arch_key!("rope.freq_base"), 10000.)?,
         epsilon: float(g, eps_key)?,
         max_elements: limits.max_weight_elements.max(limits.max_cache_elements),
     };
@@ -231,26 +254,29 @@ pub fn llama_layout(g: &Gguf<'_>, limits: &Limits) -> Result<LlamaLayout> {
     }
     c.validate()?;
     let hd = c.head_dim()?;
-    optional_exact_uint(g, "llama.attention.key_length", hd)?;
-    optional_exact_uint(g, "llama.attention.value_length", hd)?;
-    optional_exact_uint(g, "llama.rope.dimension_count", hd)?;
-    optional_exact_uint(g, "llama.expert_count", 0)?;
-    optional_exact_uint(g, "llama.expert_used_count", 0)?;
-    if g.metadata.contains_key("llama.rope.scaling.type")
-        && !matches!(string(g, "llama.rope.scaling.type")?, "none" | "linear")
+    optional_exact_uint(g, arch_key!("attention.key_length"), hd)?;
+    optional_exact_uint(g, arch_key!("attention.value_length"), hd)?;
+    optional_exact_uint(g, arch_key!("rope.dimension_count"), hd)?;
+    optional_exact_uint(g, arch_key!("expert_count"), 0)?;
+    optional_exact_uint(g, arch_key!("expert_used_count"), 0)?;
+    if g.metadata.contains_key(arch_key!("rope.scaling.type"))
+        && !matches!(
+            string(g, arch_key!("rope.scaling.type"))?,
+            "none" | "linear"
+        )
     {
-        return Err(Error::InvalidMetadata("llama.rope.scaling.type"));
+        return Err(Error::InvalidMetadata(arch_key!("rope.scaling.type")));
     }
-    optional_exact_float(g, "llama.rope.scaling.factor", 1.)?;
-    optional_exact_float(g, "llama.rope.scale_linear", 1.)?;
-    if let Some(v) = g.metadata.get("llama.rope.scaling.finetuned") {
+    optional_exact_float(g, arch_key!("rope.scaling.factor"), 1.)?;
+    optional_exact_float(g, arch_key!("rope.scale_linear"), 1.)?;
+    if let Some(v) = g.metadata.get(arch_key!("rope.scaling.finetuned")) {
         if !matches!(v, Value::Bool(false)) {
-            return Err(Error::InvalidMetadata("llama.rope.scaling.finetuned"));
+            return Err(Error::InvalidMetadata(arch_key!("rope.scaling.finetuned")));
         }
     }
     optional_exact_uint(
         g,
-        "llama.rope.scaling.original_context_length",
+        arch_key!("rope.scaling.original_context_length"),
         c.max_sequence,
     )?;
     let cache = mul(mul(mul(2, c.kv_width()?)?, c.max_sequence)?, c.layers)?;
@@ -262,6 +288,23 @@ pub fn llama_layout(g: &Gguf<'_>, limits: &Limits) -> Result<LlamaLayout> {
     let mut shapes = super::expected_shapes(&c)?;
     if tied_output {
         shapes.remove("output.weight");
+    }
+    if qwen2 {
+        let mut optional = vec![("output.bias".to_owned(), c.vocab)];
+        for layer in 0..c.layers {
+            for (name, width) in [
+                ("attn_q", c.width),
+                ("attn_k", c.kv_width()?),
+                ("attn_v", c.kv_width()?),
+            ] {
+                optional.push((format!("blk.{layer}.{name}.bias"), width));
+            }
+        }
+        for (name, width) in optional {
+            if g.descriptors().iter().any(|d| d.name == name) {
+                shapes.insert(name, vec![width]);
+            }
+        }
     }
 
     // Also preflight logical dense-equivalent size, counting the tied output

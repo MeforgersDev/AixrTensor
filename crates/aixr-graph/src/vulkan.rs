@@ -14,6 +14,8 @@ use aixr_vulkan::{
 };
 #[path = "vulkan_matmul.rs"]
 mod matmul;
+#[path = "native_async.rs"]
+pub mod native_async;
 #[path = "vulkan_session.rs"]
 mod session;
 #[path = "vulkan_views.rs"]

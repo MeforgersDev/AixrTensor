@@ -85,6 +85,7 @@ pub struct VulkanAdapterInfo {
     pub physical_gpu: bool,
     pub software_cpu: bool,
     pub compute_queue: bool,
+    pub shader_int64: bool,
     /// Driver-reported heap size, never a measured free-memory budget.
     pub memory_heaps: Vec<(u64, bool)>,
 }
@@ -245,7 +246,10 @@ pub struct DeviceInfo {
     pub max_inflight: usize,
     pub max_contexts: usize,
 }
-pub use aixr_execution_plan::{KernelPolicy as PreparedKernelPolicy, PreparedPackedConfig};
+pub use aixr_execution_plan::{
+    KernelPolicy as PreparedKernelPolicy, PackedExecutionOptions, PreparedPackedConfig,
+    ResidentAlgorithm, ResidentTuneConfig,
+};
 #[derive(Debug, Clone)]
 pub struct PreparedCpuConfig {
     pub contexts: usize,
@@ -286,11 +290,26 @@ pub struct CpuArenaTrace {
     pub packed_simd_groups: usize,
     pub packed_multirow_blocks: usize,
     pub packed_scalar_elements: usize,
+    pub packed_k_panels: usize,
+    pub fused_post_ops: usize,
+    pub fused_post_op_values: usize,
+    pub epilogue_constant_capacity_bytes: usize,
+    pub tuner_scratch_reservation_bytes: usize,
+    pub tuner_peak_trial_capacity_bytes: usize,
+    pub tuner_hits: usize,
+    pub tuner_misses: usize,
+    pub tuned_single_row_tiles: usize,
+    pub tuned_multirow_tiles: usize,
+    pub tuned_blocked_tiles: usize,
 }
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
     /// Explicit strict prepared CPU executor, disabled by default.
     pub prepared_cpu: Option<PreparedCpuConfig>,
+    /// Separate explicit opt-in. Existing prepared CPU callers retain the
+    /// original route. Fusion costs share packed_rhs max_cache_bytes;
+    /// tuner trials share scratch_budget_per_context.
+    pub prepared_cpu_optimization: Option<PackedExecutionOptions>,
     pub host_pool: aixr_memory::PoolConfig,
     pub workers: usize,
     pub max_inflight: usize,
@@ -309,6 +328,7 @@ impl RuntimeConfig {
     pub fn bounded(host_bytes: usize, workers: usize) -> Self {
         Self {
             prepared_cpu: None,
+            prepared_cpu_optimization: None,
             host_pool: aixr_memory::PoolConfig::bounded(host_bytes),
             workers,
             max_inflight: workers.saturating_mul(4).max(1),
@@ -335,6 +355,23 @@ impl RuntimeConfig {
             return Err(Error::InvalidConfig(
                 "invalid worker, queue, session or record limit",
             ));
+        }
+        if let Some(options) = self.prepared_cpu_optimization {
+            let Some(p) = &self.prepared_cpu else {
+                return Err(Error::InvalidConfig(
+                    "CPU optimizations require prepared CPU",
+                ));
+            };
+            if p.packed_rhs.is_none()
+                || options.validate().is_err()
+                || options
+                    .tuning
+                    .is_some_and(|t| t.max_trial_scratch_bytes >= p.scratch_budget_per_context)
+            {
+                return Err(Error::InvalidConfig(
+                    "invalid packed CPU optimization or scratch reservation",
+                ));
+            }
         }
         if let Some(p) = &self.prepared_cpu {
             if p.contexts == 0

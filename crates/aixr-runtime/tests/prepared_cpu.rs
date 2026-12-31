@@ -276,3 +276,71 @@ fn runtime_packed_budget_and_external_only_weight_rejected_without_fallback() {
     check(&r, s, &g, &TensorSet::new(), &done);
     r.validate_accounting().unwrap();
 }
+
+#[test]
+fn runtime_explicit_optimized_prepared_backend_fuses_tunes_and_invalidates_constants() {
+    use aixr_runtime::{
+        PackedExecutionOptions, PreparedKernelPolicy, PreparedPackedConfig, ResidentAlgorithm,
+        ResidentTuneConfig,
+    };
+    let mut c = config();
+    c.prepared_cpu.as_mut().unwrap().packed_rhs = Some(PreparedPackedConfig {
+        max_cache_bytes: 4096,
+        kernel: PreparedKernelPolicy::Auto,
+    });
+    c.prepared_cpu_optimization = Some(PackedExecutionOptions {
+        algorithm: ResidentAlgorithm::Blocked { block_k: 32 },
+        fuse_epilogues: true,
+        tuning: Some(ResidentTuneConfig {
+            max_entries: 16,
+            max_tuning_scalar_terms: 100_000,
+            max_trial_scratch_bytes: 4096,
+            warmups: 1,
+            samples: 3,
+        }),
+    });
+    let r = Runtime::new(c.clone()).unwrap();
+    let s = r.open_session().unwrap();
+    let mut g = graph();
+    let x = TensorSet::new();
+    let first = submit(&r, s, &g, &x);
+    check(&r, s, &g, &x, &first);
+    let a = first.trace.cpu_arena.unwrap();
+    assert_eq!(a.fused_post_ops, 2);
+    assert_eq!(a.fused_post_op_values, 8);
+    assert_eq!(a.tiles_executed, 2);
+    assert_eq!(a.tuner_misses, 2);
+    assert_eq!(a.tuner_hits, 0);
+    assert_eq!(a.tuner_peak_trial_capacity_bytes, 16);
+    assert!(!a.prepared_hit);
+    assert_eq!(
+        a.tuned_single_row_tiles + a.tuned_multirow_tiles + a.tuned_blocked_tiles,
+        2
+    );
+    g.inputs[0].data.as_mut().unwrap()[0] = Scalar::Number(-7.);
+    let second = submit(&r, s, &g, &x);
+    check(&r, s, &g, &x, &second);
+    let b = second.trace.cpu_arena.unwrap();
+    assert!(b.prepared_hit);
+    assert_eq!(b.tuner_hits, 2);
+    assert_eq!(b.tuner_misses, 0);
+    assert_eq!(b.tuner_peak_trial_capacity_bytes, 0);
+    assert_eq!(b.resident_rhs_allocations_this_job, 0);
+    g.inputs[2].data.as_mut().unwrap()[0] = Scalar::Number(-13.);
+    let third = submit(&r, s, &g, &x);
+    check(&r, s, &g, &x, &third);
+    let z = third.trace.cpu_arena.unwrap();
+    assert!(!z.prepared_hit);
+    assert_eq!(z.tuner_misses, 2);
+    let other = r.open_session().unwrap();
+    let fourth = submit(&r, other, &g, &x);
+    check(&r, other, &g, &x, &fourth);
+    assert!(!fourth.trace.cpu_arena.unwrap().prepared_hit);
+    r.close_session(s).unwrap();
+    r.close_session(other).unwrap();
+    r.purge_idle_host_cache();
+    r.validate_accounting().unwrap();
+    assert_eq!(r.stats().host_pool.charged_bytes(), 0);
+    c.prepared_cpu.as_mut().unwrap().packed_rhs = None;
+    assert!(Runtime::new(c).is_err());
+}

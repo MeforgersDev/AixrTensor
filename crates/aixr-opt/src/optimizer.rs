@@ -112,6 +112,8 @@ struct AttrKey {
     start: Option<usize>,
     end: Option<usize>,
     step: Option<usize>,
+    lo_bits: Option<u64>,
+    hi_bits: Option<u64>,
 }
 
 fn type_key(dtype: FloatType) -> u8 {
@@ -128,7 +130,16 @@ impl AttrKey {
         if attrs.present().iter().any(|field| {
             !matches!(
                 *field,
-                "axis" | "axes" | "keepdim" | "shape" | "dtype" | "start" | "end" | "step"
+                "axis"
+                    | "axes"
+                    | "keepdim"
+                    | "shape"
+                    | "dtype"
+                    | "start"
+                    | "end"
+                    | "step"
+                    | "lo"
+                    | "hi"
             )
         }) {
             return None;
@@ -142,6 +153,8 @@ impl AttrKey {
             start: attrs.start,
             end: attrs.end,
             step: attrs.step,
+            lo_bits: attrs.lo.map(|s| s.value().to_bits()),
+            hi_bits: attrs.hi.map(|s| s.value().to_bits()),
         })
     }
 }
@@ -169,6 +182,16 @@ fn safe_cse(op: Operation) -> bool {
             | Mul
             | Div
             | Matmul
+            | Maximum
+            | Minimum
+            | Equal
+            | Greater
+            | Silu
+            | Clamp
+            | LogSoftmax
+            | LogSumExp
+            | Concat
+            | Stack
             | Neg
             | Abs
             | Exp

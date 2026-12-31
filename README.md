@@ -206,6 +206,17 @@ See [development instructions](docs/DEVELOPMENT.md) for contribution and validat
 requirements. Vulkan shader sources and regeneration instructions are included
 in the backend crate.
 
+## W16 native conformance
+
+W16 adds native asynchronous Vulkan event graphs, common typed GPU Runtime
+admission and exact signed I64, mapped staging and memory pressure, prepared
+CPU tuning and fusion, standard tokenizer and Qwen2 compact execution,
+rank-revealing native linear algebra, bounded managed training and CPU rank
+collectives, checked formula/ONNX operators, and read-only foreign CPU
+DLPack no-copy interop. See the [W16 milestone](docs/MILESTONE_16.md) and
+[frozen acceptance record](docs/competitive-audit/qualification.json) for
+exact verified scopes rather than full-framework or physical GPU claims.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

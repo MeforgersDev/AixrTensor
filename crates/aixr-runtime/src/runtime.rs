@@ -273,13 +273,22 @@ fn device_queue_count(s: &State, d: DeviceId) -> (usize, usize) {
             _ => {}
         }
     }
-    // The typed native CPU path uses these same dispatch workers. Reserved
-    // (not yet queued) handles are covered by global admission separately.
-    if d.ordinal == 0 {
-        queued += s.typed.queue.len();
-        running += s.typed.running();
+    // Typed and float jobs share per-device context admissions.
+    for job in s.typed.jobs.values().filter(|j| j.status.device == d) {
+        match job.status.phase {
+            crate::TypedJobPhase::Queued => queued += 1,
+            crate::TypedJobPhase::Running => running += 1,
+            _ => {}
+        }
     }
     (queued, running)
+}
+fn typed_reserved_count(s: &State, d: DeviceId) -> usize {
+    s.typed
+        .jobs
+        .values()
+        .filter(|j| j.status.device == d && j.status.phase == crate::TypedJobPhase::Reserved)
+        .count()
 }
 struct Shared {
     id: u64,
@@ -343,7 +352,10 @@ impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self> {
         config.validate()?;
         let backend: Arc<dyn GraphBackend> = if let Some(p) = config.prepared_cpu.clone() {
-            Arc::new(crate::prepared_cpu::PreparedCpu::new(p))
+            Arc::new(crate::prepared_cpu::PreparedCpu::new(
+                p,
+                config.prepared_cpu_optimization,
+            ))
         } else {
             Arc::new(NativeCpu)
         };
@@ -493,7 +505,7 @@ impl Runtime {
                     id: d.info.id,
                     queued,
                     running,
-                    inflight: queued + running,
+                    inflight: queued + running + typed_reserved_count(&s, d.info.id),
                     max_inflight: d.info.max_inflight,
                     max_contexts: d.info.max_contexts,
                 }
@@ -563,7 +575,7 @@ impl Runtime {
                 });
             }
             let (queued, running) = device_queue_count(&s, device);
-            if queued + running >= registered.info.max_inflight {
+            if queued + running + typed_reserved_count(&s, device) >= registered.info.max_inflight {
                 return Err(Error::Busy {
                     resource: "device inflight",
                     limit: registered.info.max_inflight,
@@ -894,7 +906,9 @@ impl Runtime {
         }
         for d in self.shared.devices.values() {
             let (queued, running) = device_queue_count(&s, d.info.id);
-            if queued + running > d.info.max_inflight || running > d.info.max_contexts {
+            if queued + running + typed_reserved_count(&s, d.info.id) > d.info.max_inflight
+                || running > d.info.max_contexts
+            {
                 return Err(Error::Internal("per-device queue bound"));
             }
         }
@@ -1028,12 +1042,15 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
                         device_queue_count(&s, j.device).1
                             < shared.devices[&j.device].info.max_contexts
                     });
-                    let typed_ready = !s.typed.queue.is_empty()
-                        && device_queue_count(&s, shared.cpu()).1
-                            < shared.devices[&shared.cpu()].info.max_contexts;
-                    if typed_ready && (s.typed.prefer_typed || float_pos.is_none()) {
+                    let typed_pos = s.typed.queue.iter().position(|j| {
+                        let device = s.typed.jobs[&j.id].status.device;
+                        device_queue_count(&s, device).1 < shared.devices[&device].info.max_contexts
+                    });
+                    if let Some(pos) =
+                        typed_pos.filter(|_| s.typed.prefer_typed || float_pos.is_none())
+                    {
                         s.typed.prefer_typed = false;
-                        let job = typed_async::pop_dispatch(&shared, &mut s, ordinal);
+                        let job = typed_async::pop_dispatch(&shared, &mut s, ordinal, pos);
                         drop(s);
                         shared.wake.notify_all();
                         typed_async::run_dispatch(&shared, job);
@@ -1159,8 +1176,9 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
 // These methods intentionally reuse the same State lock as the floating graph
 // path. Native TypedSession work and teardown occur outside that lock.
 impl Runtime {
-    /// Create a persistent native CPU typed session. Uses one regular owner
-    /// slot and a bounded separate typed worker pool; no F64 coercion.
+    /// Create a strict typed CPU or registered Vulkan session. CPU uses a
+    /// bounded native worker pool; Vulkan uses the common registered
+    /// context queue and default per-job resident cap. No F64 coercion.
     pub fn open_typed_session(
         &self,
         device: DeviceId,
@@ -1168,17 +1186,47 @@ impl Runtime {
         limits: &aixr_typed_graph::Limits,
         config: aixr_typed_graph::SessionConfig,
     ) -> Result<SessionId> {
+        self.open_typed_session_with_device_budget(
+            device,
+            graph,
+            limits,
+            config,
+            self.shared.config.max_graph_logical_bytes as u64,
+        )
+    }
+
+    /// Typed GPU admission has an explicit conservative resident-word cap;
+    /// CPU uses only existing logical host limits. Registered native context
+    /// physical allocation budgets remain independently enforced.
+    pub fn open_typed_session_with_device_budget(
+        &self,
+        device: DeviceId,
+        graph: &aixr_typed_graph::Graph,
+        limits: &aixr_typed_graph::Limits,
+        config: aixr_typed_graph::SessionConfig,
+        max_resident_word_bytes: u64,
+    ) -> Result<SessionId> {
         if device.runtime != self.id() {
             return Err(Error::ForeignHandle);
         }
-        if device != self.cpu_device() {
-            return Err(Error::UnsupportedDevice(
-                "typed graph supports registered native CPU only".into(),
-            ));
-        }
+        let registered = self
+            .shared
+            .devices
+            .get(&device)
+            .ok_or_else(|| Error::UnsupportedDevice(format!("ordinal {}", device.ordinal)))?;
+        let cpu = device == self.cpu_device();
         let c = &self.shared.config;
+        let window = config
+            .workers
+            .workers
+            .checked_add(config.workers.queue_capacity)
+            .ok_or(Error::Overflow)?;
         if config.workers.workers == 0
             || config.workers.workers > c.workers
+            || config.workers.queue_capacity == 0
+            || config.max_inflight_jobs == 0
+            || config.max_inflight_jobs > window
+            || (!cpu && config.max_inflight_jobs > registered.info.max_inflight)
             || config.max_inflight_jobs > c.max_session_inflight
             || config.max_inflight_logical_bytes > c.host_pool.budget_bytes
         {
@@ -1188,7 +1236,7 @@ impl Runtime {
         }
         // Validate before allocating workers; keep the final admission check
         // in the scheduler lock to avoid racing other session creation.
-        if c.prepared_cpu.is_some() {
+        if cpu && c.prepared_cpu.is_some() {
             return Err(Error::GraphUnsupported(
                 "typed graphs do not use prepared CPU arena".into(),
             ));
@@ -1233,6 +1281,30 @@ impl Runtime {
                 limit: c.max_graph_logical_bytes,
             });
         }
+        let gpu_executor = if cpu {
+            None
+        } else {
+            #[cfg(feature = "vulkan")]
+            {
+                if max_resident_word_bytes == 0 {
+                    return Err(Error::InvalidConfig("zero typed Vulkan resident cap"));
+                }
+                Some(crate::typed_executor::TypedExecutor::vulkan(
+                    validated,
+                    config,
+                    registered.backend.clone(),
+                    max_resident_word_bytes,
+                )?)
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                let _ = max_resident_word_bytes;
+                return Err(Error::UnsupportedDevice(
+                    "typed Vulkan requires vulkan feature".into(),
+                ));
+            }
+        };
+        let worker_count = if cpu { config.workers.workers } else { 0 };
         let mut s = self.shared.lock();
         if s.shutdown {
             return Err(Error::Shutdown);
@@ -1245,7 +1317,7 @@ impl Runtime {
         }
         if s.typed
             .workers()
-            .checked_add(config.workers.workers)
+            .checked_add(worker_count)
             .ok_or(Error::Overflow)?
             > c.workers
         {
@@ -1259,8 +1331,10 @@ impl Runtime {
             seq: s.next_session,
         };
         let next = s.next_session.checked_add(1).ok_or(Error::Overflow)?;
-        let executor = aixr_typed_graph::TypedSession::new(graph, limits, config)
-            .map_err(|e| Error::GraphValidation(e.to_string()))?;
+        let executor = match gpu_executor {
+            Some(s) => s,
+            None => crate::typed_executor::TypedExecutor::cpu(graph, limits, config)?,
+        };
         s.next_session = next;
         s.sessions.insert(
             id,
@@ -1273,7 +1347,9 @@ impl Runtime {
             id,
             crate::typed::TypedOwner {
                 executor: Arc::new(executor),
-                workers: config.workers.workers,
+                workers: worker_count,
+                device,
+                device_kind: registered.info.kind,
                 external_inputs: graph
                     .inputs
                     .iter()

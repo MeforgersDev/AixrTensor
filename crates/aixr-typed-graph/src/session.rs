@@ -111,7 +111,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn add(a: usize, b: usize) -> SessionResult<usize> {
     a.checked_add(b).ok_or(SessionError::Overflow)
 }
-fn reservation(g: &ValidatedGraph) -> SessionResult<LogicalReservation> {
+pub fn reservation(g: &ValidatedGraph) -> SessionResult<LogicalReservation> {
     let mut external = 0usize;
     let mut output = 0usize;
     for inp in &g.graph.inputs {

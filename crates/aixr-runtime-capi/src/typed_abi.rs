@@ -153,7 +153,11 @@ impl TryFrom<&TypedJobStatus> for TypedJobInfo {
         let logical = s.logical_reservation;
         Ok(Self {
             phase,
-            backend: CPU,
+            backend: match s.device_kind {
+                aixr_runtime::DeviceKind::NativeCpu => CPU,
+                aixr_runtime::DeviceKind::VulkanPhysical => TYPED_VULKAN_PHYSICAL,
+                aixr_runtime::DeviceKind::VulkanSoftware => TYPED_VULKAN_SOFTWARE,
+            },
             failure_status,
             output_count: s.output_count,
             cancel_requested: u8::from(s.cancel_requested),
@@ -609,5 +613,200 @@ pub unsafe extern "C" fn aixr_async_typed_result_read_bool(
             }
         }
         Ok(())
+    })
+}
+
+pub const TYPED_VULKAN_PHYSICAL: u32 = 2;
+pub const TYPED_VULKAN_SOFTWARE: u32 = 3;
+
+/// Additive Vulkan registration; the original CPU constructor/config ABI is
+/// unchanged. No implicit adapter selection or unbounded memory budget.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TypedVulkanConfig {
+    pub struct_size: usize,
+    pub adapter_index: usize,
+    pub expected_uuid: [u8; 16],
+    pub allow_software: u8,
+    pub max_inflight: usize,
+    pub max_contexts: usize,
+    pub max_device_bytes_per_context: u64,
+    pub max_staging_bytes_per_context: u64,
+    pub max_total_bytes_per_context: u64,
+    pub max_allocations_per_context: u64,
+}
+impl TypedVulkanConfig {
+    fn native(self, config: Config) -> Result<aixr_runtime::VulkanDeviceConfig> {
+        if self.struct_size != size_of::<Self>() {
+            return Err(err(ABI_MISMATCH, "typed Vulkan config size mismatch"));
+        }
+        if self.expected_uuid == [0; 16]
+            || self.allow_software > 1
+            || self.max_contexts == 0
+            || self.max_contexts > config.workers
+            || self.max_inflight < self.max_contexts
+            || self.max_inflight > config.max_inflight
+            || self.max_device_bytes_per_context == 0
+            || self.max_staging_bytes_per_context == 0
+            || self.max_total_bytes_per_context < self.max_device_bytes_per_context
+            || self.max_total_bytes_per_context < self.max_staging_bytes_per_context
+            || self.max_allocations_per_context == 0
+        {
+            return Err(err(INVALID, "invalid explicit typed Vulkan registration"));
+        }
+        let mut native =
+            aixr_runtime::VulkanDeviceConfig::new(self.adapter_index, self.allow_software == 1);
+        native.expected_uuid = Some(
+            self.expected_uuid
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        );
+        native.max_inflight = self.max_inflight;
+        native.max_contexts = self.max_contexts;
+        native.device_memory_budget_per_context = Some(aixr_runtime::VulkanMemoryBudget {
+            max_device_bytes: self.max_device_bytes_per_context,
+            max_staging_bytes: self.max_staging_bytes_per_context,
+            max_total_bytes: self.max_total_bytes_per_context,
+            max_allocations: self.max_allocations_per_context,
+        });
+        Ok(native)
+    }
+}
+/// Create a Runtime with registered CPU and one explicit Vulkan device.
+/// Without the optional feature, returns UNSUPPORTED and does not create one.
+///
+/// # Safety
+/// Configuration pointers (when nonnull) are readable initialized structs;
+/// out is writable and disjoint from configuration.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_async_typed_vulkan_runtime_create(
+    config: *const Config,
+    vulkan: *const TypedVulkanConfig,
+    out: *mut RuntimeId,
+) -> Status {
+    boundary(|| {
+        validate(out.cast_const(), 1)?;
+        let config = if config.is_null() {
+            Config::default()
+        } else {
+            if unsafe { read(config.cast::<usize>()) }? != size_of::<Config>() {
+                return Err(err(ABI_MISMATCH, "runtime config size mismatch"));
+            }
+            unsafe { read(config) }?
+        };
+        if unsafe { read(vulkan.cast::<usize>()) }? != size_of::<TypedVulkanConfig>() {
+            return Err(err(ABI_MISMATCH, "typed Vulkan config size mismatch"));
+        }
+        let vk = unsafe { read(vulkan) }?.native(config)?;
+        let mut native = config.native()?;
+        native.vulkan_devices.push(vk);
+        let id = bridge::create_native(config, native)?;
+        unsafe { write(out, id) }
+    })
+}
+/// Open a strict typed session on one registered Vulkan adapter, with an
+/// explicit per-job resident-word bound in bytes. No CPU fallback.
+///
+/// # Safety
+/// graph initialized readable bytes; config initialized readable struct;
+/// out valid, writable and disjoint from all input.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_async_typed_vulkan_session_open(
+    runtime: RuntimeId,
+    adapter_index: usize,
+    max_resident_word_bytes: u64,
+    graph: *const u8,
+    graph_len: usize,
+    config: *const TypedSessionConfig,
+    out: *mut SessionId,
+) -> Status {
+    boundary(|| {
+        validate(out.cast_const(), 1)?;
+        let b = bridge::get(runtime)?;
+        if unsafe { read(config.cast::<usize>()) }? != size_of::<TypedSessionConfig>() {
+            return Err(err(ABI_MISMATCH, "typed session config size mismatch"));
+        }
+        let c = unsafe { read(config) }?;
+        let id = unsafe {
+            with_bytes(graph, graph_len, b.config().max_graph_bytes, |g| {
+                b.open_typed_vulkan(g, c, adapter_index, max_resident_word_bytes)
+            })
+        }?;
+        unsafe { write(out, id) }
+    })
+}
+/// Exact successful native counter deltas and registered device identity.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TypedVulkanResultInfo {
+    pub backend: u32,
+    pub adapter_index: usize,
+    pub adapter_uuid: [u8; 16],
+    pub context_index: usize,
+    pub context_job_id: u64,
+    pub admitted_resident_word_bytes: u64,
+    pub dispatches: u64,
+    pub tensor_upload_bytes: u64,
+    pub parameter_upload_bytes: u64,
+    pub download_bytes: u64,
+    pub validation_download_bytes: u64,
+    pub submissions: u64,
+}
+/// Read actual native trace from an independently owned typed result.
+/// CPU results return UNSUPPORTED; out remains unchanged.
+///
+/// # Safety
+/// out valid writable TypedVulkanResultInfo.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_async_typed_vulkan_result_info(
+    result: ResultId,
+    out: *mut TypedVulkanResultInfo,
+) -> Status {
+    boundary(|| {
+        validate(out.cast_const(), 1)?;
+        let r = bridge::typed_result(result)?;
+        let trace = r
+            .report
+            .vulkan
+            .as_ref()
+            .ok_or_else(|| err(crate::UNSUPPORTED, "not a Vulkan typed result"))?;
+        let mut uuid = [0; 16];
+        if trace.adapter.uuid.len() != 32 {
+            return Err(err(INTERNAL, "invalid registered UUID"));
+        }
+        for (value, hex) in uuid
+            .iter_mut()
+            .zip(trace.adapter.uuid.as_bytes().as_chunks::<2>().0.iter())
+        {
+            let text =
+                std::str::from_utf8(hex).map_err(|_| err(INTERNAL, "invalid registered UUID"))?;
+            *value = u8::from_str_radix(text, 16)
+                .map_err(|_| err(INTERNAL, "invalid registered UUID"))?;
+        }
+        let backend = if trace.adapter.physical_gpu {
+            TYPED_VULKAN_PHYSICAL
+        } else {
+            TYPED_VULKAN_SOFTWARE
+        };
+        unsafe {
+            write(
+                out,
+                TypedVulkanResultInfo {
+                    backend,
+                    adapter_index: trace.adapter.adapter_index,
+                    adapter_uuid: uuid,
+                    context_index: trace.context_index,
+                    context_job_id: trace.context_job_id,
+                    admitted_resident_word_bytes: trace.admitted_resident_word_bytes,
+                    dispatches: trace.dispatches,
+                    tensor_upload_bytes: trace.tensor_upload_bytes,
+                    parameter_upload_bytes: trace.parameter_upload_bytes,
+                    download_bytes: trace.download_bytes,
+                    validation_download_bytes: trace.validation_download_bytes,
+                    submissions: trace.submissions,
+                },
+            )
+        }
     })
 }

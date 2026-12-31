@@ -22,11 +22,72 @@ uint ordered_compare(uint op,uint a,uint b,bool signed_order) {
     }
     return 0u;
 }
+shared uint tile_a[64];
+shared uint tile_b[64];
+
+void tiled_matmul(uint policy,uint dtype,uint rank) {
+    uint m=params.words[5],n=params.words[6],k=params.words[7];
+    uint lane=gl_LocalInvocationID.x,lr=lane/8u,lc=lane%8u;
+    uint row=gl_WorkGroupID.y*8u+lr,col=gl_WorkGroupID.x*8u+lc;
+    bool active_lane=row<m && col<n;
+    uint batch=gl_WorkGroupID.z,ai=0u,bi=0u;
+    for(uint axis=0u;axis<rank;axis++) {
+        uint base=8u+3u*axis,dim=params.words[base],coord=batch%dim;
+        batch/=dim;
+        ai+=coord*params.words[base+1u];
+        bi+=coord*params.words[base+2u];
+    }
+    uint sum=0u,failure=0u;
+    // All 64 lanes participate in both barriers, including padded outputs.
+    // The exactly K ascending product/add recurrence is preserved at tails.
+    for(uint begin=0u;begin<k;) {
+        uint remain=k-begin,terms=min(remain,8u);
+        tile_a[lane]=row<m && lc<terms?x.words[ai+row*k+begin+lc]:0u;
+        tile_b[lane]=col<n && lr<terms?y.words[bi+(begin+lr)*n+col]:0u;
+        barrier();
+        if(active_lane) {
+            for(uint p=0u;p<terms;p++) {
+                uint a=tile_a[lr*8u+p],b=tile_b[p*8u+lc];
+                uint product=dtype==0u?signed_math(2u,a,b,policy,failure):byte_math(2u,a,b,policy,failure);
+                sum=dtype==0u?signed_math(0u,sum,product,policy,failure):byte_math(0u,sum,product,policy,failure);
+            }
+        }
+        barrier();
+        begin+=terms;
+    }
+    if(active_lane) {
+        z.words[(gl_WorkGroupID.z*m+row)*n+col]=sum;
+        if(failure!=0u) atomicOr(status.flags,failure);
+    }
+}
 void main() {
+    uint op=params.words[1],policy=params.words[2],dtype=params.words[3],rank=params.words[4];
+    if(op==24u) { tiled_matmul(policy,dtype,rank); return; }
     uint i=gl_GlobalInvocationID.x;
     if (i>=params.words[0]) return;
-    uint op=params.words[1],policy=params.words[2],dtype=params.words[3],rank=params.words[4];
-    uint ai=0u,bi=0u,position=i;
+    if(op==20u) {
+        // One invocation owns one output. The host has independently checked
+        // address products, matching contraction, rank and bounded K work.
+        uint m=params.words[5],n=params.words[6],k=params.words[7];
+        uint col=i%n,row=(i/n)%m,batch=i/n/m;
+        uint ai=0u,bi=0u;
+        for(uint axis=0u;axis<rank;axis++) {
+            uint base=8u+3u*axis,dim=params.words[base],coord=batch%dim;
+            batch/=dim;
+            ai+=coord*params.words[base+1u];
+            bi+=coord*params.words[base+2u];
+        }
+        uint sum=0u,failure=0u;
+        for(uint p=0u;p<k;p++) {
+            uint a=x.words[ai+row*k+p],b=y.words[bi+p*n+col];
+            uint product=dtype==0u?signed_math(2u,a,b,policy,failure):byte_math(2u,a,b,policy,failure);
+            sum=dtype==0u?signed_math(0u,sum,product,policy,failure):byte_math(0u,sum,product,policy,failure);
+        }
+        z.words[i]=sum;
+        if(failure!=0u) atomicOr(status.flags,failure);
+        return;
+    }
+    uint ai=op==25u?params.words[5u+3u*rank]:0u,bi=0u,position=i;
     // Metadata: dimensions, x strides, y strides in reverse axis order.
     // Zero stride broadcasts a singleton without physically repeating it.
     for(uint k=0u;k<rank;k++) {
@@ -48,6 +109,10 @@ void main() {
             case 17u: r=a^b; break;
             case 18u: r=1u-a; break;
             case 19u: r=a; break; // materialized broadcast
+            case 21u: r=byte_result(a,(a&SIGN)!=0u,policy,failure); break;
+            case 22u: r=a; break;
+            case 23u: r=uint(a!=0u); break;
+            case 25u: r=a; break; // materialized permutation/slice
         }
     }
     z.words[i]=r;

@@ -205,6 +205,21 @@ impl Tensor {
         found.ok_or_else(|| Error::Bounds(format!("element offset {offset} outside storage")))
     }
 
+    /// First nonfinite logical row-major element, without copying or widening
+    /// storage. Handles noncontiguous, broadcast, scalar and empty views.
+    pub fn first_non_finite(&self) -> Option<usize> {
+        match &self.storage {
+            Storage::F32(data) => self
+                .layout
+                .logical_offsets()
+                .position(|i| !data[i].is_finite()),
+            Storage::F64(data) => self
+                .layout
+                .logical_offsets()
+                .position(|i| !data[i].is_finite()),
+        }
+    }
+
     /// Copy values in logical row-major order and convert them to F32.
     pub fn to_vec_f32(&self) -> Result<Vec<f32>> {
         let mut out = reserved_vec(self.numel())?;

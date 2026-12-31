@@ -3,6 +3,7 @@ use aixr_decoder::Config;
 use aixr_gguf::{Gguf, Type, Value};
 use aixr_gguf_matmul::{Config as MatrixConfig, Limits as MatrixLimits, Matrix};
 use aixr_precision::{Bf16, F16};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -29,6 +30,7 @@ pub struct WeightReport {
     pub borrowed_matrix_bytes: usize,
     /// Owned F32 normalization-vector payload only.
     pub owned_norm_bytes: usize,
+    pub owned_bias_bytes: usize,
     /// Total encoded payload in caller-owned GGUF file, excluding padding.
     pub encoded_weight_bytes: usize,
     /// Hypothetical F32 dense payload for every parameter, including norms.
@@ -43,8 +45,11 @@ pub struct WeightReport {
 pub(crate) struct Layer<'a> {
     pub attention_norm: Vec<f32>,
     pub query: Matrix<'a>,
+    pub query_bias: Option<Vec<f32>>,
     pub key: Matrix<'a>,
+    pub key_bias: Option<Vec<f32>>,
     pub value: Matrix<'a>,
+    pub value_bias: Option<Vec<f32>>,
     pub output: Matrix<'a>,
     pub ffn_norm: Vec<f32>,
     pub gate: Matrix<'a>,
@@ -53,10 +58,13 @@ pub(crate) struct Layer<'a> {
 }
 pub struct Model<'a> {
     pub(crate) config: Config,
+    pub(crate) fingerprint: [u8; 32],
     pub(crate) layers: Vec<Layer<'a>>,
     pub(crate) embedding: Matrix<'a>,
     pub(crate) final_norm: Vec<f32>,
     pub(crate) output: Matrix<'a>,
+    pub(crate) output_bias: Option<Vec<f32>>,
+    pub(crate) split_half_rope: bool,
     pub(crate) frequencies: Vec<f32>,
     pub(crate) matrix_config: MatrixConfig,
     pub(crate) projection_terms: usize,
@@ -133,31 +141,41 @@ fn config(g: &Gguf<'_>, limits: &Limits, allow_text_metadata: bool) -> Result<Co
     Ok(c)
 }
 pub fn load<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
-    load_internal(bytes, limits, false, false)
+    load_internal(bytes, limits, Dialect::Custom)
 }
 /// Opt-in: ignores only explicitly named text metadata keys. Caller must validate their values.
 pub fn load_allow_text_metadata<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
-    load_internal(bytes, limits, true, false)
+    load_internal(bytes, limits, Dialect::CustomText)
 }
 /// Explicit standard Llama GGUF token-ID subset, with strict metadata check.
 pub fn load_llama<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
-    load_internal(bytes, limits, false, true)
+    load_internal(bytes, limits, Dialect::Llama)
 }
-fn load_internal<'a>(
-    bytes: &'a [u8],
-    limits: &Limits,
-    allow_text_metadata: bool,
-    standard_llama: bool,
-) -> Result<Model<'a>> {
+/// Strict standard Qwen2 token-ID inference: split-half RoPE, uniform dense layers, optional separate QKV and head biases.
+pub fn load_qwen2<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
+    load_internal(bytes, limits, Dialect::Qwen2)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Custom,
+    CustomText,
+    Llama,
+    Qwen2,
+}
+fn load_internal<'a>(bytes: &'a [u8], limits: &Limits, dialect: Dialect) -> Result<Model<'a>> {
     if bytes.len() > limits.loader.max_file_bytes {
         return Err(Error::Limit("file bytes"));
     }
     let g = aixr_gguf::parse(bytes, &limits.loader.container)?;
-    let (c, shapes, tied_output) = if standard_llama {
-        let layout = aixr_model_loader::llama_layout(&g, &limits.loader)?;
+    let (c, shapes, tied_output) = if matches!(dialect, Dialect::Llama | Dialect::Qwen2) {
+        let layout = if dialect == Dialect::Qwen2 {
+            aixr_model_loader::qwen2_layout(&g, &limits.loader)?
+        } else {
+            aixr_model_loader::llama_layout(&g, &limits.loader)?
+        };
         (layout.config, layout.shapes, layout.tied_output)
     } else {
-        let c = config(&g, limits, allow_text_metadata)?;
+        let c = config(&g, limits, dialect == Dialect::CustomText)?;
         let shapes = aixr_model_loader::expected_shapes(&c)?;
         (c, shapes, false)
     };
@@ -169,6 +187,7 @@ fn load_internal<'a>(
         tied_output,
         borrowed_matrix_bytes: 0,
         owned_norm_bytes: 0,
+        owned_bias_bytes: 0,
         encoded_weight_bytes: 0,
         dense_equivalent_bytes: 0,
         max_cache_bytes: mul(cache, 4)?,
@@ -195,7 +214,12 @@ fn load_internal<'a>(
             if matches!(d.dtype, Type::Q4_0 | Type::Q8_0) {
                 return Err(Error::Tensor(d.name.to_owned()));
             }
-            report.owned_norm_bytes = add(report.owned_norm_bytes, mul(d.elements, 4)?)?;
+            let bytes = mul(d.elements, 4)?;
+            if d.name.ends_with(".bias") {
+                report.owned_bias_bytes = add(report.owned_bias_bytes, bytes)?;
+            } else {
+                report.owned_norm_bytes = add(report.owned_norm_bytes, bytes)?;
+            }
         } else {
             report.borrowed_matrix_bytes = add(report.borrowed_matrix_bytes, d.bytes)?;
             if d.name != "token_embd.weight" {
@@ -238,6 +262,13 @@ fn load_internal<'a>(
         finite(&v)?;
         Ok(v)
     };
+    let read_bias = |name: &str| -> Result<Option<Vec<f32>>> {
+        if shapes.contains_key(name) {
+            Ok(Some(read_norm(name)?))
+        } else {
+            Ok(None)
+        }
+    };
     let embedding = read_matrix("token_embd.weight")?;
     let output = if tied_output {
         embedding
@@ -255,8 +286,11 @@ fn load_internal<'a>(
         layers.push(Layer {
             attention_norm: norm("attn_norm")?,
             query: matrix("attn_q")?,
+            query_bias: read_bias(&format!("blk.{i}.attn_q.bias"))?,
             key: matrix("attn_k")?,
+            key_bias: read_bias(&format!("blk.{i}.attn_k.bias"))?,
             value: matrix("attn_v")?,
+            value_bias: read_bias(&format!("blk.{i}.attn_v.bias"))?,
             output: matrix("attn_output")?,
             ffn_norm: norm("ffn_norm")?,
             gate: matrix("ffn_gate")?,
@@ -270,12 +304,15 @@ fn load_internal<'a>(
         *f = c.rope_base.powf(-2. * i as f64 / hd as f64) as f32;
     }
     Ok(Model {
+        fingerprint: Sha256::digest(bytes).into(),
         config: c,
         layers,
         embedding,
         final_norm,
         output,
         frequencies,
+        output_bias: read_bias("output.bias")?,
+        split_half_rope: dialect == Dialect::Qwen2,
         projection_terms,
         max_dot_terms: limits.max_dot_terms,
         matrix_config: MatrixConfig {

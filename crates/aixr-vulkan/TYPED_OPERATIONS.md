@@ -1,11 +1,12 @@
 # Native typed Vulkan arithmetic and resident tensors
 
 `GpuTypedTensor` has private resident storage and a checked contiguous shape.
-Only I32, U8, Bool are accepted by `TypedHostData`; passing a typed tensor
-to floating kernels is not possible. I32 uses its exact raw bits; U8 and
-Bool use canonical widened u32 words (four bytes resident per item), so
-`logical_bytes`, `resident_bytes`, and `allocation_bytes` differ. No
-native byte-packing or shaderInt64 support is implied.
+I32, U8 and Bool use the default integer shader; I64 is explicitly admitted only
+when the selected physical adapter advertises and enables shaderInt64. I64 has
+exact two-u32-word storage (8 bytes). Passing a typed tensor to floating
+kernels is not possible. I32 uses exact raw bits; U8 and Bool use canonical
+widened u32 words (4 resident bytes per item), so logical_bytes, resident_bytes,
+and allocation_bytes differ. Native byte packing and U64 are not supported.
 
 ```rust
 use aixr_vulkan::{
@@ -31,12 +32,14 @@ assert_eq!(gpu.download_typed(&r)?, TypedValues::I32(vec![
   U8 negate checks/ saturates to 0/ wraps modulo 256. Zero denominator
   fails under every policy; if a dispatch contains both overflow and
   zero-denominator errors, zero denominator wins deterministically.
-- I32 signed and U8 unsigned Eq/Ne/Lt/Le/Gt/Ge return immutable typed Bool;
+- I32 and I64 signed plus U8 unsigned Eq/Ne/Lt/Le/Gt/Ge return immutable typed Bool;
   Bool only Eq/Ne. Bool And/Or/Xor/Not operate on canonical words.
 - All binary operations obey right-aligned N-D broadcast without
   repeated input payload allocation. Reshape is a checked contiguous alias;
-  explicit broadcast materializes through the native shader. No general
-  strided typed views, casts, matmul or gather/scatter yet.
+  explicit broadcast materializes through the native shader. Checked permutation and positive-step slice materialize a native contiguous
+  result. Explicit integer/Bool casts, ordered arithmetic, matrix contracts, and
+  I64-indexed gathers are native. General mutable strided aliases, typed
+  scatter, floating casts and I8/I16/U16/U32/U64 remain unsupported.
 - Shape metadata has at most 16 dimensions and uses checked uint
   address/stride products even for empty tensors. Vulkan storage-range,
   descriptor count (five), launch bounds, context ownership and real
@@ -62,7 +65,7 @@ performance/ABI equivalence are **NOT_RUN**.
 
 `typed_reduce` selects one or all axes; `typed_reduce_axes` accepts an
 arbitrary validated axis set and optional retained singleton dimensions.
-I32/U8 Sum/Product/Min/Max and Bool All/Any execute entirely on the
+I32/I64/U8 Sum/Product/Min/Max and Bool All/Any execute entirely on the
 selected Vulkan device. Each invocation owns an output lane and visits
 the selected input coordinates in increasing original row-major order,
 independent of the order in which axes were requested. Checked and
@@ -78,3 +81,51 @@ empty lane. Empty outputs execute no shader. Duplicate/out-of-range axes
 and work limits are rejected before output allocation or transfer.
 The shader reuses the same explicitly checked integer helpers and native
 status protocol; only checked sum/product request scalar status readback.
+
+## W16 native typed execution extensions
+
+- `typed_matmul` implements rank-one vector and matrix contraction, arbitrary
+  right-aligned batch broadcasting and checked K-order product/add narrowing.
+  I32/U8 eligible matrices use a shared-memory 8x8 native tile with bounded
+  tails; other shapes use a scalar lane kernel. I64 uses a separate native
+  scalar lane shader. `validate_typed_matmul` constrains address products,
+  dispatch dimensions, per-lane and total scalar term visits before transfer.
+  Not a tensor-core or physical GPU performance claim.
+- `typed_cast_integer` and `typed_truthy` implement I32/U8/I64 explicit
+  checked, saturating, wrapping conversions, exact Bool to integer and integer
+  truthiness. Exact U8 widen to I32 aliases canonical widened words. Integer
+  narrowing uses exact status checks. Floating special-value conversions have
+  their own future capability gate.
+- `typed_permute` and `typed_slice` check logical and physical address bounds,
+  materialize only on-device and preserve identity aliases.
+- `typed_gather`, `typed_gather_axis`, `typed_gather_nd` perform same-rank,
+  index-axis and batched coordinate gather using I64 index storage. Negative
+  and out-of-range indices are checked on device; a single 4-byte status is
+  read, never an index payload. Even an empty output with nonempty axis/ND
+  indices executes bounded device validation lanes to honor exact CPU behavior.
+  Scatter/update paths and joins are not silently emulated.
+- I64 is feature-gated through the exact adapter selected while creating the
+  logical device. The default 32-bit shader remains separate, requiring no
+  shaderInt64 capability. I64 shader uses unsigned modular operations and
+  magnitude/division checks to avoid signed overflow and preserve exact policy.
+  The independent i128 oracle remains test-only. The qualification target was
+  real llvmpipe software Vulkan, **not physical B580 hardware**.
+
+## Common asynchronous Runtime
+Use `Runtime::open_typed_session_with_device_budget(device, graph, limits,
+config, max_resident_word_bytes)` on an explicitly registered Vulkan device.
+The common bounded FIFO dispatcher schedules typed and floating jobs with the
+same persistent native context pool and physical allocation ledger. The cap
+conservatively sums resident tensor word payloads (not driver allocation peak,
+plus separate physical and host limits); queued/reserved jobs share per-device
+inflight admission. Typed device jobs add no CPU compute pool. Existing
+reserve/submit/enqueue/wait/cancel/take/release calls apply; cancellation is
+cooperative between completed Vulkan operations, not active command
+preemption. Unsupported graph nodes (even dead ones) reject before upload.
+Returned reports include actual adapter identity, context job sequence and
+measured upload/download/validation/submission/dispatch counter deltas.
+C ABI adds explicit typed Vulkan runtime registration/open and a result trace
+query, preserving existing CPU layout and handles. Build
+`aixr-runtime-capi --features vulkan`. The typed result remains readable
+after runtime teardown. See `tests/run_typed_vulkan_c.sh` with the exact
+software adapter UUID; no physical hardware results are implied.

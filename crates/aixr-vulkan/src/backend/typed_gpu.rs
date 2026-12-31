@@ -1,8 +1,11 @@
 //! Strict native integer/bool storage, dispatch and N-D broadcast. There
-//! is no floating-point conversion, CPU arithmetic fallback or optional
-//! shaderInt64 requirement. Bool/U8 are explicitly widened to u32 words.
+//! is no floating-point conversion or CPU arithmetic fallback. Bool/U8
+//! use widened u32 words. I64 uses two u32 words and optional shaderInt64.
 use super::*;
 
+mod gather;
+mod layout;
+mod matmul;
 mod reduction;
 pub use reduction::{TypedReduction, TypedReductionLimits};
 pub const MAX_TYPED_RANK: usize = 16;
@@ -13,16 +16,37 @@ pub enum TypedDType {
     I32 = 0,
     U8 = 1,
     Bool = 2,
+    I64 = 3,
 }
 impl TypedDType {
     pub fn logical_element_bytes(self) -> u64 {
         match self {
             Self::I32 => 4,
+            Self::I64 => 8,
             Self::U8 | Self::Bool => 1,
         }
     }
     pub fn resident_element_bytes(self) -> u64 {
-        4
+        self.words_per_element() as u64 * 4
+    }
+    fn words_per_element(self) -> usize {
+        if self == Self::I64 {
+            2
+        } else {
+            1
+        }
+    }
+    fn resident_words(self, count: usize) -> Result<usize> {
+        count
+            .checked_mul(self.words_per_element())
+            .ok_or(Error::Overflow)
+    }
+    fn word_kernel(self) -> Kernel {
+        if self == Self::I64 {
+            Kernel::TypedI64
+        } else {
+            Kernel::TypedWords
+        }
     }
 }
 
@@ -68,10 +92,11 @@ pub enum TypedLogical {
     Xor = 17,
 }
 
-/// Host values intentionally cannot be confused with F32 or I64 operands.
+/// Host values intentionally cannot be confused with floating operands.
 #[derive(Clone, Copy, Debug)]
 pub enum TypedHostData<'a> {
     I32(&'a [i32]),
+    I64(&'a [i64]),
     U8(&'a [u8]),
     Bool(&'a [bool]),
 }
@@ -79,6 +104,7 @@ impl TypedHostData<'_> {
     pub fn dtype(self) -> TypedDType {
         match self {
             Self::I32(_) => TypedDType::I32,
+            Self::I64(_) => TypedDType::I64,
             Self::U8(_) => TypedDType::U8,
             Self::Bool(_) => TypedDType::Bool,
         }
@@ -86,6 +112,7 @@ impl TypedHostData<'_> {
     pub fn len(self) -> usize {
         match self {
             Self::I32(v) => v.len(),
+            Self::I64(v) => v.len(),
             Self::U8(v) => v.len(),
             Self::Bool(v) => v.len(),
         }
@@ -94,9 +121,15 @@ impl TypedHostData<'_> {
         self.len() == 0
     }
     fn to_words(self) -> Result<Vec<u32>> {
-        let mut words = reserve(self.len())?;
+        let mut words = reserve(self.dtype().resident_words(self.len())?)?;
         match self {
             Self::I32(v) => words.extend(v.iter().map(|&x| x as u32)),
+            Self::I64(v) => {
+                for &n in v {
+                    let b = n as u64;
+                    words.extend([b as u32, (b >> 32) as u32]);
+                }
+            }
             Self::U8(v) => words.extend(v.iter().map(|&x| u32::from(x))),
             Self::Bool(v) => words.extend(v.iter().map(|&x| u32::from(x))),
         }
@@ -106,6 +139,7 @@ impl TypedHostData<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypedValues {
     I32(Vec<i32>),
+    I64(Vec<i64>),
     U8(Vec<u8>),
     Bool(Vec<bool>),
 }
@@ -113,6 +147,7 @@ impl TypedValues {
     pub fn dtype(&self) -> TypedDType {
         match self {
             Self::I32(_) => TypedDType::I32,
+            Self::I64(_) => TypedDType::I64,
             Self::U8(_) => TypedDType::U8,
             Self::Bool(_) => TypedDType::Bool,
         }
@@ -120,6 +155,7 @@ impl TypedValues {
     pub fn len(&self) -> usize {
         match self {
             Self::I32(v) => v.len(),
+            Self::I64(v) => v.len(),
             Self::U8(v) => v.len(),
             Self::Bool(v) => v.len(),
         }
@@ -146,7 +182,7 @@ impl GpuTypedTensor {
         &self.shape
     }
     pub fn len(&self) -> usize {
-        self.storage.len()
+        self.storage.len() / self.dtype.words_per_element()
     }
     pub fn is_empty(&self) -> bool {
         self.storage.is_empty()
@@ -262,7 +298,7 @@ impl WordPlan {
             params.extend([shape[axis] as u32, a_stride[axis], b_stride[axis]]);
         }
         Ok(Self {
-            kernel: Kernel::TypedWords,
+            kernel: a.dtype.word_kernel(),
             shape,
             elements,
             params,
@@ -279,10 +315,23 @@ impl VulkanBackend {
     /// Preflight shape and word backing without allocating or uploading.
     /// A U8/Bool logical byte requires four bytes of resident word storage.
     pub fn validate_typed_shape(&self, shape: &[usize]) -> Result<usize> {
+        self.validate_typed_shape_dtype(shape, TypedDType::I32)
+    }
+
+    /// Exact physical storage and optional native shader capability admission.
+    pub fn validate_typed_shape_dtype(&self, shape: &[usize], dtype: TypedDType) -> Result<usize> {
         self.check_health()?;
-        Kernel::TypedWords.check_descriptor_limits(&self.ctx)?;
+        if dtype == TypedDType::I64 && !self.info().shader_int64 {
+            return Err(Error::Unsupported(
+                "native I64 requires advertised shaderInt64".into(),
+            ));
+        }
+        dtype.word_kernel().check_descriptor_limits(&self.ctx)?;
         let (elements, _) = strides(shape)?;
-        memory::f32_buffer_bytes(elements, self.info().max_storage_buffer_range)?;
+        memory::f32_buffer_bytes(
+            dtype.resident_words(elements)?,
+            self.info().max_storage_buffer_range,
+        )?;
         if elements != 0 {
             check_dispatch(
                 [groups_for(elements as u32, 64), 1, 1],
@@ -296,7 +345,7 @@ impl VulkanBackend {
     }
 
     pub fn upload_typed(&self, data: TypedHostData<'_>, shape: &[usize]) -> Result<GpuTypedTensor> {
-        let elements = self.validate_typed_shape(shape)?;
+        let elements = self.validate_typed_shape_dtype(shape, data.dtype())?;
         if elements != data.len() {
             return Err(Error::InvalidShape(format!(
                 "typed upload has {} values, shape requires {elements}",
@@ -304,12 +353,10 @@ impl VulkanBackend {
             )));
         }
         let words = data.to_words()?;
-        let storage = self.empty_or_output(elements)?;
+        let storage = self.empty_or_output(data.dtype().resident_words(elements)?)?;
         if elements != 0 {
             let bytes = storage.logical_bytes();
-            let mut staging = self
-                .staging_pool
-                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self.acquire_staging(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_u32(&words)?;
             self.copy_upload(&staging, &storage.allocation, bytes)?;
             staging.finish();
@@ -328,9 +375,7 @@ impl VulkanBackend {
         if bytes == 0 {
             return Ok(Vec::new());
         }
-        let mut staging = self
-            .staging_pool
-            .acquire(bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let mut staging = self.acquire_staging(bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
         let duration = self.ctx.submit(|command| unsafe {
             self.ctx.device.cmd_copy_buffer(
                 command,
@@ -362,6 +407,17 @@ impl VulkanBackend {
         self.typed_check(input)?;
         let words = self.download_words(&input.storage, false)?;
         Ok(match input.dtype {
+            TypedDType::I64 => {
+                let (pairs, tail) = words.as_chunks::<2>();
+                if !tail.is_empty() {
+                    return Err(Error::Internal("odd I64 resident word count".into()));
+                }
+                let mut result = reserve(pairs.len())?;
+                for &[lo, hi] in pairs {
+                    result.push((u64::from(lo) | (u64::from(hi) << 32)) as i64);
+                }
+                TypedValues::I64(result)
+            }
             TypedDType::I32 => {
                 let mut result = reserve(words.len())?;
                 result.extend(words.into_iter().map(|x| x as i32));
@@ -439,7 +495,7 @@ impl VulkanBackend {
             return Err(Error::Unsupported("integer unary operation on Bool".into()));
         }
         let may_error = policy == TypedOverflow::Checked
-            && (a.dtype == TypedDType::I32 || op == TypedUnary::Neg);
+            && (a.dtype != TypedDType::U8 || op == TypedUnary::Neg);
         let plan = WordPlan::new(a, a, a.shape.clone(), op as u32, policy)?;
         self.dispatch_typed(a, a, a.dtype, plan, may_error)
     }
@@ -486,7 +542,7 @@ impl VulkanBackend {
     /// Checked contiguous reshape is an alias, not a transfer or dispatch.
     pub fn typed_reshape(&self, a: &GpuTypedTensor, shape: &[usize]) -> Result<GpuTypedTensor> {
         self.typed_check(a)?;
-        if self.validate_typed_shape(shape)? != a.len() {
+        if self.validate_typed_shape_dtype(shape, a.dtype)? != a.len() {
             return Err(Error::InvalidShape(
                 "typed reshape changes element count".into(),
             ));
@@ -502,11 +558,65 @@ impl VulkanBackend {
     /// directly into the address mapping in arithmetic and comparison.
     pub fn typed_broadcast(&self, a: &GpuTypedTensor, shape: &[usize]) -> Result<GpuTypedTensor> {
         self.typed_check(a)?;
-        self.validate_typed_shape(shape)?;
+        self.validate_typed_shape_dtype(shape, a.dtype)?;
         let plan = WordPlan::new(a, a, shape.to_vec(), 19, TypedOverflow::Wrapping)?;
         self.dispatch_typed(a, a, a.dtype, plan, false)
     }
 
+    /// Strict same-width typed integer casts. Bool exact converts canonical
+    /// 0/1 directly; I32 -> U8 obeys the explicit overflow policy. U8 -> I32
+    /// is exact under all policies. Bool identity is handled by reshape/alias.
+    pub fn typed_cast_integer(
+        &self,
+        a: &GpuTypedTensor,
+        to: TypedDType,
+        policy: TypedOverflow,
+    ) -> Result<GpuTypedTensor> {
+        self.typed_check(a)?;
+        if to == TypedDType::Bool {
+            return Err(Error::Unsupported(
+                "integer cast target Bool requires truthy".into(),
+            ));
+        }
+        if a.dtype == to || (to == TypedDType::I32 && a.dtype == TypedDType::U8) {
+            // DType reinterpretation between U8 and I32 is exact because U8
+            // storage uses canonical widened words, not packed bytes.
+            return Ok(GpuTypedTensor {
+                storage: a.storage.clone(),
+                shape: a.shape.clone(),
+                dtype: to,
+            });
+        }
+        let op = match (a.dtype, to) {
+            (TypedDType::I32, TypedDType::U8) => 21,
+            (TypedDType::I32 | TypedDType::U8 | TypedDType::Bool, TypedDType::I64) => 27,
+            (TypedDType::I64, TypedDType::I32) => 28,
+            (TypedDType::I64, TypedDType::U8) => 29,
+            (TypedDType::Bool, TypedDType::I32 | TypedDType::U8) => 22,
+            _ => return Err(Error::Unsupported("typed cast dtype pair".into())),
+        };
+        let mut plan = WordPlan::new(a, a, a.shape.clone(), op, policy)?;
+        if op == 27 {
+            plan.kernel = Kernel::TypedI64;
+        }
+        self.dispatch_typed(
+            a,
+            a,
+            to,
+            plan,
+            matches!(op, 21 | 28 | 29) && policy == TypedOverflow::Checked,
+        )
+    }
+    /// Native integer truthiness. Negative I32 values are nonzero and no
+    /// conversion through float or host arithmetic is performed.
+    pub fn typed_truthy(&self, a: &GpuTypedTensor) -> Result<GpuTypedTensor> {
+        self.typed_check(a)?;
+        if a.dtype == TypedDType::Bool {
+            return Err(Error::Unsupported("truthy requires integer input".into()));
+        }
+        let plan = WordPlan::new(a, a, a.shape.clone(), 23, TypedOverflow::Wrapping)?;
+        self.dispatch_typed(a, a, TypedDType::Bool, plan, false)
+    }
     fn dispatch_typed(
         &self,
         a: &GpuTypedTensor,
@@ -515,12 +625,17 @@ impl VulkanBackend {
         plan: WordPlan,
         check_status: bool,
     ) -> Result<GpuTypedTensor> {
-        if plan.elements != self.validate_typed_shape(&plan.shape)? {
+        if plan.elements != self.validate_typed_shape_dtype(&plan.shape, dtype)? {
             return Err(Error::Internal(
                 "typed plan shape changed after validation".into(),
             ));
         }
-        let output = self.empty_or_output(plan.elements)?;
+        if plan.kernel == Kernel::TypedI64 && !self.info().shader_int64 {
+            return Err(Error::Unsupported(
+                "native I64 requires advertised shaderInt64".into(),
+            ));
+        }
+        let output = self.empty_or_output(dtype.resident_words(plan.elements)?)?;
         if !output.is_empty() {
             // Device-local status initialized by a native fill command; no
             // staging data or CPU scalar reduction. Atomic storage updates
@@ -586,6 +701,11 @@ impl VulkanBackend {
                     [0] => (),
                     [1] => return Err(Error::TypedIntegerOverflow),
                     [2 | 3] => return Err(Error::TypedZeroDivisor),
+                    [4] => {
+                        return Err(Error::InvalidShape(
+                            "typed Vulkan gather index outside axis".into(),
+                        ))
+                    }
                     _ => return Err(Error::Internal("invalid typed arithmetic status".into())),
                 }
             }

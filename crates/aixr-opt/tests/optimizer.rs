@@ -757,3 +757,136 @@ fn folded_intermediate_requested_as_output_stays_under_original_name() {
     assert_eq!(outputs["a"].data[0].value(), 4.);
     assert_eq!(outputs["b"].data[0].value(), 8.);
 }
+
+#[test]
+fn pipeline_explicit_order_budget_convergence_and_real_output_parity() {
+    use aixr_opt::{optimize_pipeline, Pass, PipelineOptions, Stop};
+    let g = graph(
+        vec![
+            input("x", &[4], FloatType::F64, None),
+            input("a", &[], FloatType::F64, Some(&[2.])),
+            input("b", &[], FloatType::F64, Some(&[3.])),
+        ],
+        vec![
+            plain("out", Operation::Add, &["p", "q"]),
+            plain("p", Operation::Mul, &["x", "k"]),
+            plain("q", Operation::Mul, &["x", "k"]),
+            plain("k", Operation::Add, &["a", "b"]),
+            plain("dead", Operation::Mul, &["x", "a"]),
+        ],
+        &["out"],
+    );
+    let l = Limits::default();
+    let ext = external("x", &[4], FloatType::F64, &[-3., -0., 2., 7.]);
+    let before = aixr_graph::execute(&g, &ext, &l).unwrap();
+    let c = PipelineOptions {
+        passes: vec![Pass::Prune, Pass::StructuralCse, Pass::ConstantFold],
+        ..Default::default()
+    };
+    let optimized = optimize_pipeline(&g, &l, &c).unwrap();
+    assert_eq!(optimized.report.stop, Stop::Converged);
+    assert_eq!(optimized.report.stages.len(), 6);
+    assert_eq!(
+        optimized.report.stages[..3]
+            .iter()
+            .map(|s| s.pass)
+            .collect::<Vec<_>>(),
+        c.passes
+    );
+    assert!(optimized.report.final_scalar_work < optimized.report.initial_scalar_work);
+    assert_eq!(optimized.graph.nodes.len(), 2);
+    let after = optimized.execute(&ext, &l).unwrap();
+    assert_output_parity(&before.outputs, &after.outputs);
+    assert_eq!(
+        after.outputs["out"]
+            .data
+            .iter()
+            .map(|s| s.value().to_bits())
+            .collect::<Vec<_>>(),
+        [-30f64, -0., 20., 70.].map(f64::to_bits)
+    );
+    for (opts, stop) in [
+        (
+            PipelineOptions {
+                max_rounds: 1,
+                ..c.clone()
+            },
+            Stop::RoundLimit,
+        ),
+        (
+            PipelineOptions {
+                max_pass_runs: 1,
+                ..c.clone()
+            },
+            Stop::PassLimit,
+        ),
+        (
+            PipelineOptions {
+                max_total_folding_work: 0,
+                max_total_folded_bytes: 0,
+                ..c.clone()
+            },
+            Stop::Converged,
+        ),
+    ] {
+        let r = optimize_pipeline(&g, &l, &opts).unwrap();
+        assert_eq!(r.report.stop, stop);
+        assert!(r.report.charged_folding_work <= opts.max_total_folding_work);
+        assert!(r.report.folded_payload_bytes <= opts.max_total_folded_bytes);
+        assert_output_parity(&before.outputs, &r.execute(&ext, &l).unwrap().outputs);
+    }
+    assert!(optimize_pipeline(
+        &g,
+        &l,
+        &PipelineOptions {
+            passes: vec![Pass::Prune, Pass::Prune],
+            ..c
+        }
+    )
+    .is_err());
+}
+
+#[test]
+fn expanded_exact_cse_clamp_bit_attributes_and_native_constant_folding() {
+    // Same +/- zero bounds are not structurally identical; clamp's signed
+    // zero behavior can be output-visible. Different operand order is never
+    // canonicalized either.
+    let l = Limits::default();
+    let attrs = |lo: f64, hi: f64| Attributes {
+        lo: Some(Scalar::Number(lo)),
+        hi: Some(Scalar::Number(hi)),
+        ..Default::default()
+    };
+    let g = graph(
+        vec![
+            input("x", &[3], FloatType::F64, None),
+            input("c", &[3], FloatType::F64, Some(&[-2., 0., 2.])),
+        ],
+        vec![
+            node("clamp1", Operation::Clamp, &["x"], attrs(-0., 2.)),
+            node("clamp2", Operation::Clamp, &["x"], attrs(-0., 2.)),
+            node("clamp3", Operation::Clamp, &["x"], attrs(0., 2.)),
+            plain("max1", Operation::Maximum, &["clamp2", "clamp3"]),
+            plain("max2", Operation::Maximum, &["clamp2", "clamp3"]),
+            plain("v", Operation::Add, &["max1", "max2"]),
+            plain("cmp", Operation::Greater, &["c", "c"]),
+            node("const_clamp", Operation::Clamp, &["c"], attrs(-1., 1.)),
+            plain("const_silu", Operation::Silu, &["const_clamp"]),
+        ],
+        &["clamp1", "v", "cmp", "const_silu"],
+    );
+    let ext = external("x", &[3], FloatType::F64, &[-0., 1., 3.]);
+    let before = aixr_graph::execute(&g, &ext, &l).unwrap();
+    let result = optimize(&g, &l, &OptimizationOptions::default()).unwrap();
+    let after = result.execute(&ext, &l).unwrap();
+    assert_output_parity(&before.outputs, &after.outputs);
+    assert_eq!(result.report.cse_aliases["clamp2"], "clamp1");
+    assert_eq!(result.report.cse_aliases["max2"], "max1");
+    assert!(!result.report.cse_aliases.contains_key("clamp3"));
+    assert!(result
+        .report
+        .folds
+        .iter()
+        .any(|f| f.node_id == "const_silu"));
+    assert!(result.report.folds.iter().any(|f| f.node_id == "cmp"));
+}

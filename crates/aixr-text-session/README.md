@@ -182,3 +182,31 @@ KV/dot-term reservation and destroys its session. A failed admission does
 not allocate a decoder or advance the sequence ID. Checkpoint restore
 validates its aggregate reservation before replay. No fused kernels or
 shared sampler state are involved.
+
+## Explicit standard families and native trusted checkpoints
+`Engine::load_llama` loads the scored SPM Llama subset;
+`Engine::load_llama_bpe` loads the ranked byte-BPE Llama subset and
+`Engine::load_qwen2` loads the strict Qwen2 BPE model subset. Text starts apply
+metadata BOS/EOS flags; token-ID starts use caller IDs exactly. Standard model
+stop IDs include EOS/EOT/EOM, with terminal stop excluded from KV. Ordinary
+pieces retain raw bytes, including split UTF-8. Custom dialect semantics are
+unchanged.
+
+`Sampling::Advanced(AdvancedSampling)` adds recent prompt+generated history
+repetition/frequency/presence penalties, min-p relative probability and
+min_keep. Explicit chain order is penalties, temperature, top-k, min-p,
+nucleus, native deterministic draw. `Sampler::distribution` reports the
+actual retained probabilities without advancing RNG. Version 3 history
+checkpoints append the exact advanced configuration; existing v1/v2 layouts
+remain preserved. Legacy restore always replays, checks every generated choice
+and verifies terminal and RNG state.
+
+Separately `Session::checkpoint_native` / `Engine::restore_native` and
+`Scheduler::restore_native` use an authenticated-by-caller trusted snapshot
+containing bounded history, F32 logits and native KV state, preserving exact
+PRNG/continuation without prefill. Internal checksums detect accidental
+corruption; they are **not authentication**. Header, model hash, geometry,
+status, finite native payload, byte/sequence admission, and RNG state are
+checked before a new scheduler entry is committed. Arbitrary numerical state
+from an untrusted producer is not independently recomputed in this explicit
+mode; use the replay-verified history route for that trust model.

@@ -111,7 +111,9 @@ fn global() -> MutexGuard<'static, Registry> {
         .unwrap_or_else(|e| e.into_inner())
 }
 pub(crate) fn create(config: Config) -> Result<RuntimeId> {
-    let native = config.native()?;
+    create_native(config, config.native()?)
+}
+pub(crate) fn create_native(config: Config, native: rt::RuntimeConfig) -> Result<RuntimeId> {
     let mut r = global();
     if r.runtimes.len() >= MAX_RUNTIMES {
         return Err(err(LIMIT, "runtime descriptor limit"));

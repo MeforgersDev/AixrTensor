@@ -15,3 +15,7 @@ aixr-graph = { path = "../aixr-graph" }
 aixr-memory = { path = "../aixr-memory" }
 serde = "1"
 serde_json = "1"
+
+[features]
+default = []
+vulkan = ["aixr-runtime/vulkan"]

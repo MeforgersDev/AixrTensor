@@ -2,7 +2,11 @@
 //! pre-tokenizer, or automatic BOS/EOS. Not a SentencePiece/GPT tokenizer.
 mod encode;
 mod metadata;
+mod ranked_bpe;
+mod spm;
 pub use metadata::from_gguf;
+pub use ranked_bpe::from_gpt2_gguf;
+pub use spm::{from_llama_gguf, SpecialIds};
 
 use std::collections::{BTreeMap, BTreeSet};
 pub type TokenId = u32;
@@ -85,6 +89,8 @@ pub struct Tokenizer {
     ranks: BTreeMap<(TokenId, TokenId), (usize, TokenId)>,
     // Lexicographic byte trie. Node index 0 is root.
     specials: Vec<TrieNode>,
+    spm: Option<spm::Spm>,
+    ranked_bpe: Option<ranked_bpe::RankedBpe>,
     limits: Limits,
 }
 #[derive(Debug, Default)]
@@ -102,6 +108,14 @@ fn push<T>(v: &mut Vec<T>, value: T) -> Result<()> {
 }
 impl Tokenizer {
     pub fn new(pieces: Vec<Piece>, merges: &[Merge], limits: Limits) -> Result<Self> {
+        Self::new_ranked(pieces, merges, limits, true)
+    }
+    fn new_ranked(
+        pieces: Vec<Piece>,
+        merges: &[Merge],
+        limits: Limits,
+        require_reachable: bool,
+    ) -> Result<Self> {
         if pieces.len() > limits.max_vocab || pieces.len() > u32::MAX as usize {
             return Err(Error::Limit("vocabulary"));
         }
@@ -186,7 +200,10 @@ impl Tokenizer {
         }
         // A non-byte normal token must be reachable, not silently unused.
         for (i, p) in pieces.iter().enumerate() {
-            if matches!(p, Piece::Bytes(_)) && !reachable.contains(&(i as TokenId)) {
+            if require_reachable
+                && matches!(p, Piece::Bytes(_))
+                && !reachable.contains(&(i as TokenId))
+            {
                 return Err(Error::Invalid("unreachable byte piece"));
             }
         }
@@ -195,6 +212,8 @@ impl Tokenizer {
             bytes: raw,
             ranks,
             specials: trie,
+            spm: None,
+            ranked_bpe: None,
             limits,
         })
     }
@@ -212,6 +231,38 @@ impl Tokenizer {
     }
     pub fn encode(&self, text: &str, policy: EncodeSpecial) -> Result<Vec<TokenId>> {
         self.encode_bytes(text.as_bytes(), policy)
+    }
+    /// Explicit standard metadata special injection; custom BPE does not inject IDs.
+    pub fn encode_with_model_specials(
+        &self,
+        text: &str,
+        policy: EncodeSpecial,
+    ) -> Result<Vec<TokenId>> {
+        match &self.spm {
+            Some(spm) => spm.encode(self, text.as_bytes(), policy, true),
+            None => match &self.ranked_bpe {
+                Some(bpe) => bpe.encode(self, text.as_bytes(), policy, true),
+                None => self.encode(text, policy),
+            },
+        }
+    }
+    pub fn special_ids(&self) -> Option<&SpecialIds> {
+        self.spm
+            .as_ref()
+            .map(|spm| &spm.ids)
+            .or_else(|| self.ranked_bpe.as_ref().map(|bpe| &bpe.ids))
+    }
+    /// Strip the artificial leading metaspace only if requested.
+    pub fn detokenize(
+        &self,
+        tokens: &[TokenId],
+        policy: DecodeSpecial,
+        strip_prefix: bool,
+    ) -> Result<Vec<u8>> {
+        match &self.spm {
+            Some(spm) => spm.detokenize(self, tokens, policy, strip_prefix),
+            None => self.decode_bytes(tokens, policy),
+        }
     }
     pub fn decode_bytes(&self, tokens: &[TokenId], policy: DecodeSpecial) -> Result<Vec<u8>> {
         if tokens.len() > self.limits.max_output_tokens {

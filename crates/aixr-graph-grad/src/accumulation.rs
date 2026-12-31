@@ -9,7 +9,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+mod policy;
 mod state;
+pub use policy::{
+    BatchSample, BatchSource, DatasetConfig, DatasetLimits, DatasetMetrics, DatasetStep,
+    DatasetTrainer, InMemorySource, JsonLinesLimits, JsonLinesSource, LearningRateSchedule,
+    LossScaleConfig, LossScaleState, ManagedStep, ManagedTrainer, ParameterStorage,
+    PrecisionStatistics, TailPolicy, TrainingPolicy,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GraphOptimizer {
@@ -268,6 +275,12 @@ impl Norm {
     }
 }
 
+struct StepPolicy<'a> {
+    optimizer: GraphOptimizer,
+    projected: Option<&'a TensorSet>,
+    loss_scale: Option<f64>,
+}
+
 impl AccumulatingTrainer {
     pub fn new(
         plan: GraphGrad,
@@ -321,8 +334,12 @@ impl AccumulatingTrainer {
     }
 
     pub fn forward(&self, feed: &TensorSet) -> Result<Forward<'_>> {
+        self.forward_with(feed, &self.parameters)
+    }
+
+    fn forward_with(&self, feed: &TensorSet, parameters: &TensorSet) -> Result<Forward<'_>> {
         self.plan.validate_feed(feed)?;
-        let mut external = self.parameters.clone();
+        let mut external = parameters.clone();
         for (id, value) in feed {
             if external.insert(id.clone(), value.clone()).is_some() {
                 return Err(invalid(format!("feed overrides trainable {id}")));
@@ -408,6 +425,27 @@ impl AccumulatingTrainer {
         loss_output: &str,
         cancellation: &TrainingCancellation,
     ) -> Result<AccumulatedStep> {
+        self.step_internal(
+            batches,
+            loss_output,
+            cancellation,
+            StepPolicy {
+                optimizer: self.config.optimizer,
+                projected: None,
+                loss_scale: None,
+            },
+            |_| Ok(()),
+        )
+    }
+
+    fn step_internal(
+        &mut self,
+        batches: &[Microbatch<'_>],
+        loss_output: &str,
+        cancellation: &TrainingCancellation,
+        policy: StepPolicy<'_>,
+        validate_candidate: impl FnOnce(&TensorSet) -> Result<()>,
+    ) -> Result<AccumulatedStep> {
         cancellation.check()?;
         let next_step = self.steps.checked_add(1).ok_or(Error::Overflow)?;
         if next_step > self.plan.limits.max_steps {
@@ -431,11 +469,29 @@ impl AccumulatingTrainer {
         let mut mean_loss = 0.;
         for (batch, weight) in batches.iter().zip(weights) {
             cancellation.check()?;
-            let run = self.forward(batch.feed)?;
+            let run =
+                self.forward_with(batch.feed, policy.projected.unwrap_or(&self.parameters))?;
             cancellation.check()?;
             let loss = run.output(loss_output)?.to_vec_f64()?[0];
             mean_loss = finite_scalar(mean_loss + weight * loss, "weighted loss")?;
-            let report = run.backward_scalar(loss_output)?;
+            let report = if let Some(scale) = policy.loss_scale {
+                let dtype = run.output(loss_output)?.dtype();
+                let seed = Tensor::full(&[], dtype, scale)?;
+                let scaled_loss = ops::mul(run.output(loss_output)?, &seed)?;
+                match finite(&scaled_loss, "scaled loss") {
+                    Err(Error::NonFinite(_)) => return Err(Error::ScaledGradientOverflow),
+                    other => other?,
+                }
+                match run.backward(&[OutputSeed {
+                    id: loss_output,
+                    seed: Some(&seed),
+                }]) {
+                    Err(Error::NonFinite(_)) => return Err(Error::ScaledGradientOverflow),
+                    other => other?,
+                }
+            } else {
+                run.backward_scalar(loss_output)?
+            };
             statistics.reverse_passes =
                 checked_add(statistics.reverse_passes, report.reverse_passes)?;
             statistics.peak_tape_nodes = statistics.peak_tape_nodes.max(report.tape_nodes);
@@ -444,7 +500,19 @@ impl AccumulatingTrainer {
             for (id, contribution) in report.trainable {
                 cancellation.check()?;
                 if let Some(contribution) = contribution {
-                    let scaled = ops::mul(&contribution.cast(DType::F64)?, &weight)?;
+                    let widened = contribution.cast(DType::F64)?;
+                    let unscaled = if let Some(scale) = policy.loss_scale {
+                        ops::div(&widened, &Tensor::full(&[], DType::F64, scale)?)?
+                    } else {
+                        widened
+                    };
+                    if policy.loss_scale.is_some() {
+                        match finite(&unscaled, &id) {
+                            Err(Error::NonFinite(_)) => return Err(Error::ScaledGradientOverflow),
+                            other => other?,
+                        }
+                    }
+                    let scaled = ops::mul(&unscaled, &weight)?;
                     let slot = gradients
                         .get_mut(&id)
                         .ok_or_else(|| invalid("unexpected trainable gradient"))?;
@@ -477,7 +545,7 @@ impl AccumulatingTrainer {
             let clipped = norm.apply(gradient, scale, self.config.clip_global_norm)?;
             let grad = clipped.cast(parameter.dtype())?;
             finite(&grad, id)?;
-            let updated = match (&mut optimizer, self.config.optimizer) {
+            let updated = match (&mut optimizer, policy.optimizer) {
                 (OptimizerState::Sgd, GraphOptimizer::Sgd(config)) => {
                     config.optimizer()?.step(&parameter, &grad)?
                 }
@@ -497,6 +565,8 @@ impl AccumulatingTrainer {
             finite(&updated, id)?;
             parameters.insert(id.clone(), to_data(&updated)?);
         }
+        cancellation.check()?;
+        validate_candidate(&parameters)?;
         cancellation.check()?;
         self.parameters = parameters;
         self.optimizer = optimizer;

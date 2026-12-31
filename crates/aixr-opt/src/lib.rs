@@ -9,10 +9,14 @@ mod error;
 mod fold;
 mod liveness;
 mod optimizer;
+mod pipeline;
 mod topology;
 
 pub use error::{OptError, Result};
 pub use liveness::{analyze_liveness, LivenessReport, ValueLifetime};
 pub use optimizer::{
     optimize, FoldEvent, FoldSkip, OptimizationOptions, OptimizationReport, OptimizedGraph,
+};
+pub use pipeline::{
+    optimize_pipeline, Pass, PipelineOptions, PipelineReport, PipelineResult, Stage, Stop,
 };

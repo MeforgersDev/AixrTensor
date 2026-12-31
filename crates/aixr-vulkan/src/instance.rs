@@ -47,6 +47,10 @@ pub struct DeviceInfo {
     pub max_compute_shared_memory_size: u32,
     pub max_memory_allocation_count: u32,
     pub shader_float64: bool,
+    /// Physical shaderInt64 feature; enabled at logical device creation iff
+    /// this exact enumerated adapter advertises it. Operation support still
+    /// depends on the backend's individual kernel/precision gates.
+    pub shader_int64: bool,
     /// The device-reported heap sizes, not a measured free-memory budget.
     pub memory_heaps: Vec<MemoryHeap>,
 }
@@ -221,6 +225,7 @@ impl InstanceState {
             max_compute_shared_memory_size: properties.limits.max_compute_shared_memory_size,
             max_memory_allocation_count: properties.limits.max_memory_allocation_count,
             shader_float64: features.shader_float64 != 0,
+            shader_int64: features.shader_int64 != 0,
             memory_heaps,
         }
     }
@@ -263,6 +268,7 @@ mod selection_tests {
             max_compute_shared_memory_size: 0,
             max_memory_allocation_count: 0,
             shader_float64: false,
+            shader_int64: false,
             memory_heaps: vec![],
         }
     }

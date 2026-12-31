@@ -8,6 +8,7 @@ mod data;
 mod prepared_cpu;
 mod runtime;
 mod typed;
+mod typed_executor;
 mod types;
 pub use aixr_graph::schema::TensorSet;
 pub use aixr_graph::{Graph, Limits, TensorData};
@@ -17,6 +18,6 @@ pub use data::PooledTensor;
 pub use runtime::Runtime;
 pub use typed::{
     TypedCancelResult, TypedJobId, TypedJobPhase, TypedJobStatus, TypedJobTrace,
-    TypedRuntimeReport, TypedRuntimeStats,
+    TypedRuntimeReport, TypedRuntimeStats, TypedVulkanTrace,
 };
 pub use types::*;

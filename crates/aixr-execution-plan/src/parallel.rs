@@ -7,7 +7,9 @@ use super::{
 use aixr_cpu_executor::{
     CancellationToken, CpuPool, ExecutorError, PoolConfig as WorkerConfig, Tile,
 };
-use aixr_cpu_opt::{KernelPolicy, ResidentRhs, ResolvedKernel};
+use aixr_cpu_opt::{
+    KernelPolicy, ResidentAlgorithm, ResidentRhs, ResidentTuneConfig, ResidentTuner, ResolvedKernel,
+};
 use aixr_graph::schema::{FloatType, Graph, Limits, Operation, Scalar, TensorData, TensorSet};
 use aixr_memory::{Buffer, BufferPool, PoolConfig, Request};
 use serde::Serialize;
@@ -34,6 +36,31 @@ pub struct ParallelConfig {
 pub struct PreparedPackedConfig {
     pub max_cache_bytes: usize,
     pub kernel: KernelPolicy,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PackedExecutionOptions {
+    pub algorithm: ResidentAlgorithm,
+    pub fuse_epilogues: bool,
+    pub tuning: Option<ResidentTuneConfig>,
+}
+impl Default for PackedExecutionOptions {
+    fn default() -> Self {
+        Self {
+            algorithm: ResidentAlgorithm::MultiRow,
+            fuse_epilogues: false,
+            tuning: None,
+        }
+    }
+}
+impl PackedExecutionOptions {
+    pub fn validate(self) -> Result<()> {
+        self.algorithm.validate().map_err(ext)?;
+        if let Some(t) = self.tuning {
+            t.validate().map_err(ext)?;
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Serialize)]
 pub struct WorkerEvidence {
@@ -64,9 +91,20 @@ pub struct ParallelEvidence {
     pub resident_rhs_allocations: usize,
     pub resident_rhs_capacity_bytes: usize,
     pub resident_rhs_cache_allocations_this_run: usize,
+    pub epilogue_constant_capacity_bytes: usize,
+    pub tuner_scratch_reservation_bytes: usize,
+    pub tuner_peak_trial_capacity_bytes: usize,
     pub packed_simd_groups: usize,
     pub packed_multirow_blocks: usize,
     pub packed_scalar_elements: usize,
+    pub packed_k_panels: usize,
+    pub fused_post_ops: usize,
+    pub fused_post_op_values: usize,
+    pub tuner_hits: usize,
+    pub tuner_misses: usize,
+    pub tuned_single_row_tiles: usize,
+    pub tuned_multirow_tiles: usize,
+    pub tuned_blocked_tiles: usize,
 }
 #[derive(Debug, Serialize)]
 pub struct ParallelNodeTrace {
@@ -81,6 +119,14 @@ pub struct ParallelNodeTrace {
     pub packed_simd_groups: usize,
     pub packed_multirow_blocks: usize,
     pub packed_scalar_elements: usize,
+    pub packed_k_panels: usize,
+    pub fused_post_ops: usize,
+    pub fused_post_op_values: usize,
+    pub tuner_hits: usize,
+    pub tuner_misses: usize,
+    pub tuned_single_row_tiles: usize,
+    pub tuned_multirow_tiles: usize,
+    pub tuned_blocked_tiles: usize,
 }
 #[derive(Debug, Serialize)]
 pub struct ParallelReport {
@@ -111,14 +157,16 @@ pub struct PreparedExecution {
     packed_count: usize,
     packed_allocations: usize,
     packed_bytes: usize,
+    epilogue_bytes: usize,
+    tuner_scratch: usize,
     successful_runs: usize,
 }
 impl PreparedExecution {
     pub fn new(g: &Graph, l: &Limits, config: ParallelConfig) -> Result<Self> {
-        Self::prepare(g, l, config, true, None)
+        Self::prepare(g, l, config, true, None, PackedExecutionOptions::default())
     }
     pub fn new_distinct(g: &Graph, l: &Limits, config: ParallelConfig) -> Result<Self> {
-        Self::prepare(g, l, config, false, None)
+        Self::prepare(g, l, config, false, None, PackedExecutionOptions::default())
     }
     /// Enable actual retained rank-two RHS for compatible inline matmul
     /// weights, including vector and batch-invariant RHS. Other nodes use the ordinary arena route, and each
@@ -129,7 +177,23 @@ impl PreparedExecution {
         config: ParallelConfig,
         packing: PreparedPackedConfig,
     ) -> Result<Self> {
-        Self::prepare(g, l, config, true, Some(packing))
+        Self::prepare(
+            g,
+            l,
+            config,
+            true,
+            Some(packing),
+            PackedExecutionOptions::default(),
+        )
+    }
+    pub fn new_packed_optimized(
+        g: &Graph,
+        l: &Limits,
+        config: ParallelConfig,
+        packing: PreparedPackedConfig,
+        options: PackedExecutionOptions,
+    ) -> Result<Self> {
+        Self::prepare(g, l, config, true, Some(packing), options)
     }
     fn prepare(
         g: &Graph,
@@ -137,10 +201,21 @@ impl PreparedExecution {
         config: ParallelConfig,
         reuse: bool,
         packing: Option<PreparedPackedConfig>,
+        options: PackedExecutionOptions,
     ) -> Result<Self> {
         if config.tile_elements == 0 {
             return Err(bad("tile_elements must be positive"));
         }
+        options.validate()?;
+        let (graph, epilogues, epilogue_bytes) = if options.fuse_epilogues {
+            let budget = packing
+                .ok_or_else(|| bad("fusion requires packed mode"))?
+                .max_cache_bytes;
+            super::fused::lower(g, l, budget)?
+        } else {
+            (g.clone(), BTreeMap::new(), 0)
+        };
+        let g = &graph;
         let p = plan_impl(g, l, reuse)?;
         if p.arena_requested_bytes > config.arena_budget {
             return Err(bad("arena logical capacity exceeds budget"));
@@ -161,11 +236,16 @@ impl PreparedExecution {
             )?;
             scratch_bound = scratch_bound.max(peak);
         }
-        if scratch_bound > config.scratch_budget {
+        let tuner_scratch = options.tuning.map_or(0, |x| x.max_trial_scratch_bytes);
+        if add(scratch_bound, tuner_scratch)? > config.scratch_budget {
             return Err(bad("tile scratch preflight exceeds budget"));
         }
+        let packing = packing.map(|mut p| {
+            p.max_cache_bytes -= epilogue_bytes;
+            p
+        });
         let (packed, packed_count, packed_allocations, packed_bytes) =
-            prepare_packed(g, &p, packing)?;
+            prepare_packed(g, &p, packing, options, epilogues)?;
         let arena_pool = BufferPool::new(PoolConfig::bounded(config.arena_budget)).map_err(ext)?;
         let mut buffers = Vec::new();
         buffers.try_reserve_exact(p.slots.len()).map_err(ext)?;
@@ -198,8 +278,18 @@ impl PreparedExecution {
             packed_count,
             packed_allocations,
             packed_bytes,
+            epilogue_bytes,
+            tuner_scratch,
             successful_runs: 0,
         })
+    }
+    /// Snapshot measured process-local profiles. No disk import/export or
+    /// portable reuse; every successful miss is independently qualified.
+    pub fn resident_tuning_profiles(&self) -> Result<Vec<aixr_cpu_opt::ResidentTuneReport>> {
+        let Some(tuner) = self.packed.iter().flatten().find_map(|p| p.tuner.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        Ok(tuner.lock().map_err(ext)?.profiles().cloned().collect())
     }
     pub fn plan(&self) -> &Plan {
         &self.plan
@@ -235,7 +325,9 @@ impl PreparedExecution {
         for i in &self.graph.inputs {
             ownership.insert(self.plan.values[&i.id].slot, i.id.clone());
         }
-        let scratch = Arc::new(ScratchTracker::new(self.config.scratch_budget));
+        let scratch = Arc::new(ScratchTracker::new(
+            self.config.scratch_budget - self.tuner_scratch,
+        ));
         let actual = Arc::new(ActualWork::default());
         let mut trace = Vec::new();
         trace
@@ -257,6 +349,13 @@ impl PreparedExecution {
             let before_simd = actual.packed_simd.load(Ordering::Relaxed);
             let before_multirow = actual.packed_multirow.load(Ordering::Relaxed);
             let before_scalar = actual.packed_scalar.load(Ordering::Relaxed);
+            let before_k = actual.k_panels.load(Ordering::Relaxed);
+            let before_fused = actual.fused_values.load(Ordering::Relaxed);
+            let before_hits = actual.tuner_hits.load(Ordering::Relaxed);
+            let before_misses = actual.tuner_misses.load(Ordering::Relaxed);
+            let before_single = actual.tuned_single.load(Ordering::Relaxed);
+            let before_multi = actual.tuned_multi.load(Ordering::Relaxed);
+            let before_blocked = actual.tuned_blocked.load(Ordering::Relaxed);
             if !alias(n.op) {
                 let a = &self.plan.values[&n.inputs[0]];
                 let b = n.inputs.get(1).map(|id| &self.plan.values[id]);
@@ -303,6 +402,23 @@ impl PreparedExecution {
                 tiles_executed: actual.tiles.load(Ordering::Relaxed) - before_tiles,
                 elapsed_ns: start.elapsed().as_nanos(),
                 route: match self.packed[idx].as_ref().map(|p| p.rhs.kernel()) {
+                    Some(_)
+                        if self.packed[idx]
+                            .as_ref()
+                            .is_some_and(|p| p.epilogue.is_some()) =>
+                    {
+                        "resident_rhs_fused_epilogue"
+                    }
+                    Some(_) if self.packed[idx].as_ref().is_some_and(|p| p.tuner.is_some()) => {
+                        "resident_rhs_tuned"
+                    }
+                    Some(_)
+                        if self.packed[idx].as_ref().is_some_and(|p| {
+                            matches!(p.algorithm, ResidentAlgorithm::Blocked { .. })
+                        }) =>
+                    {
+                        "resident_rhs_blocked"
+                    }
                     Some(ResolvedKernel::Avx2) => "resident_rhs_avx2",
                     Some(ResolvedKernel::Scalar) => "resident_rhs_scalar",
                     _ if alias(n.op) => "view_alias",
@@ -313,6 +429,17 @@ impl PreparedExecution {
                     - before_multirow,
                 packed_scalar_elements: actual.packed_scalar.load(Ordering::Relaxed)
                     - before_scalar,
+                packed_k_panels: actual.k_panels.load(Ordering::Relaxed) - before_k,
+                fused_post_ops: self.packed[idx]
+                    .as_ref()
+                    .and_then(|p| p.epilogue.as_ref())
+                    .map_or(0, |e| e.removed),
+                fused_post_op_values: actual.fused_values.load(Ordering::Relaxed) - before_fused,
+                tuner_hits: actual.tuner_hits.load(Ordering::Relaxed) - before_hits,
+                tuner_misses: actual.tuner_misses.load(Ordering::Relaxed) - before_misses,
+                tuned_single_row_tiles: actual.tuned_single.load(Ordering::Relaxed) - before_single,
+                tuned_multirow_tiles: actual.tuned_multi.load(Ordering::Relaxed) - before_multi,
+                tuned_blocked_tiles: actual.tuned_blocked.load(Ordering::Relaxed) - before_blocked,
             });
         }
         let mut outputs = TensorSet::new();
@@ -372,16 +499,33 @@ impl PreparedExecution {
                 arena_new_allocations_this_run: stats.new_allocations - before.new_allocations,
                 physical_slot_reassignments: reassignments,
                 scratch_peak_capacity_bytes: scratch.peak.load(Ordering::Relaxed),
-                scratch_preflight_bound_bytes: self.scratch_bound,
+                scratch_preflight_bound_bytes: add(self.scratch_bound, self.tuner_scratch)?,
                 input_scalar_capacity_bytes: input_scalar_bytes,
                 output_scalar_capacity_bytes: output_scalar_bytes,
                 resident_rhs_count: self.packed_count,
                 resident_rhs_allocations: self.packed_allocations,
                 resident_rhs_capacity_bytes: self.packed_bytes,
                 resident_rhs_cache_allocations_this_run: 0,
+                epilogue_constant_capacity_bytes: self.epilogue_bytes,
+                tuner_scratch_reservation_bytes: self.tuner_scratch,
+                tuner_peak_trial_capacity_bytes: actual.tuner_trial_peak.load(Ordering::Relaxed),
                 packed_simd_groups: actual.packed_simd.load(Ordering::Relaxed),
                 packed_multirow_blocks: actual.packed_multirow.load(Ordering::Relaxed),
                 packed_scalar_elements: actual.packed_scalar.load(Ordering::Relaxed),
+                packed_k_panels: actual.k_panels.load(Ordering::Relaxed),
+                fused_post_ops: self
+                    .packed
+                    .iter()
+                    .flatten()
+                    .filter_map(|p| p.epilogue.as_ref())
+                    .map(|e| e.removed)
+                    .sum(),
+                fused_post_op_values: actual.fused_values.load(Ordering::Relaxed),
+                tuner_hits: actual.tuner_hits.load(Ordering::Relaxed),
+                tuner_misses: actual.tuner_misses.load(Ordering::Relaxed),
+                tuned_single_row_tiles: actual.tuned_single.load(Ordering::Relaxed),
+                tuned_multirow_tiles: actual.tuned_multi.load(Ordering::Relaxed),
+                tuned_blocked_tiles: actual.tuned_blocked.load(Ordering::Relaxed),
                 workers: WorkerEvidence {
                     configured_workers: self.config.workers.workers,
                     queue_capacity: self.config.workers.queue_capacity,
@@ -402,17 +546,28 @@ impl PreparedExecution {
 struct PackedUse {
     rhs: Arc<ResidentRhs>,
     rows: usize,
+    algorithm: ResidentAlgorithm,
+    tuner: Option<Arc<Mutex<ResidentTuner>>>,
+    epilogue: Option<Arc<super::fused::Epilogue>>,
 }
 type PackedPreparation = (Vec<Option<PackedUse>>, usize, usize, usize);
 fn prepare_packed(
     g: &Graph,
     plan: &Plan,
     cfg: Option<PreparedPackedConfig>,
+    options: PackedExecutionOptions,
+    mut epilogues: BTreeMap<String, super::fused::Epilogue>,
 ) -> Result<PackedPreparation> {
     let mut nodes = vec![None; g.nodes.len()];
     let Some(cfg) = cfg else {
         return Ok((nodes, 0, 0, 0));
     };
+    let tuner = options
+        .tuning
+        .map(ResidentTuner::new)
+        .transpose()
+        .map_err(ext)?
+        .map(|t| Arc::new(Mutex::new(t)));
     let mut cache: BTreeMap<&str, Arc<ResidentRhs>> = BTreeMap::new();
     let mut bytes = 0;
     // Input definitions are immutable in this cloned graph and external
@@ -465,7 +620,16 @@ fn prepare_packed(
         {
             return Err(bad("resident RHS folded row extent"));
         }
-        nodes[index] = Some(PackedUse { rhs: packed, rows });
+        nodes[index] = Some(PackedUse {
+            rhs: packed,
+            rows,
+            algorithm: options.algorithm,
+            tuner: tuner.clone(),
+            epilogue: epilogues.remove(&node.id).map(Arc::new),
+        });
+    }
+    if !epilogues.is_empty() {
+        return Err(bad("fused epilogue missing eligible packed matmul"));
     }
     if cache.is_empty() {
         return Err(bad(
@@ -483,6 +647,14 @@ struct ActualWork {
     packed_simd: AtomicUsize,
     packed_multirow: AtomicUsize,
     packed_scalar: AtomicUsize,
+    k_panels: AtomicUsize,
+    fused_values: AtomicUsize,
+    tuner_hits: AtomicUsize,
+    tuner_misses: AtomicUsize,
+    tuned_single: AtomicUsize,
+    tuned_multi: AtomicUsize,
+    tuned_blocked: AtomicUsize,
+    tuner_trial_peak: AtomicUsize,
     tiles: AtomicUsize,
     threads: Mutex<HashSet<ThreadId>>,
 }
@@ -559,17 +731,65 @@ impl NodeWork {
         if let Some(packed) = &self.packed {
             let a = self.a.read().map_err(ext)?;
             scratch.bytes.resize(size, 0);
+            let lhs = a
+                .read(0, mul(self.a_meta.elements, dt.byte_size())?)
+                .map_err(ext)?;
+            let algorithm = if let Some(tuner) = &packed.tuner {
+                if packed.rhs.shape()[0] == 0 {
+                    packed.algorithm
+                } else {
+                    let report = tuner
+                        .lock()
+                        .map_err(ext)?
+                        .select_algorithm(&packed.rhs, packed.rows, lhs, tile.range(), || {
+                            cancel.is_cancelled()
+                        })
+                        .map_err(ext)?;
+                    if report.cache_hit {
+                        self.actual.tuner_hits.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.actual.tuner_misses.fetch_add(1, Ordering::Relaxed);
+                        self.actual
+                            .tuner_trial_peak
+                            .fetch_max(report.trial_scratch_capacity_bytes, Ordering::Relaxed);
+                    }
+                    let counter = match report.selected {
+                        ResidentAlgorithm::SingleRow => &self.actual.tuned_single,
+                        ResidentAlgorithm::MultiRow => &self.actual.tuned_multi,
+                        ResidentAlgorithm::Blocked { .. } => &self.actual.tuned_blocked,
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    report.selected
+                }
+            } else {
+                packed.algorithm
+            };
             let stats = packed
                 .rhs
-                .multiply_tile(
+                .multiply_tile_algorithm(
                     packed.rows,
-                    a.read(0, mul(self.a_meta.elements, dt.byte_size())?)
-                        .map_err(ext)?,
+                    lhs,
                     tile.range(),
                     &mut scratch.bytes,
                     || cancel.is_cancelled(),
+                    algorithm,
                 )
                 .map_err(ext)?;
+            self.actual
+                .k_panels
+                .fetch_add(stats.k_panels, Ordering::Relaxed);
+            if let Some(epilogue) = &packed.epilogue {
+                let values = epilogue.apply(
+                    dt,
+                    packed.rhs.shape()[1],
+                    tile.range(),
+                    &mut scratch.bytes,
+                    || cancel.is_cancelled(),
+                )?;
+                self.actual
+                    .fused_values
+                    .fetch_add(values, Ordering::Relaxed);
+            }
             self.actual
                 .packed_simd
                 .fetch_add(stats.simd_groups, Ordering::Relaxed);

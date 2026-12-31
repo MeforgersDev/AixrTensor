@@ -1,0 +1,29 @@
+{
+  "device": "cpu:parallel_host_arena",
+  "run_index": 1,
+  "outputs": {
+    "Z": {
+      "shape": [
+        2,
+        2
+      ],
+      "dtype": "f32",
+      "data": [
+        0.0,
+        0.0,
+        1.5,
+        1.5
+      ]
+    }
+  },
+  "evidence": {
+    "tiles": 2,
+    "fused_post_ops": 3,
+    "tuner_misses": 2,
+    "tuner_peak_trial_capacity_bytes": 16
+  }
+}
+{
+  "passed": true,
+  "candidate": "cpu:parallel_host_arena"
+}

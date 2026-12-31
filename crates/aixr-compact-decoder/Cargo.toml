@@ -9,3 +9,4 @@ aixr-model-loader = { path = "../aixr-model-loader" }
 aixr-gguf = { path = "../aixr-gguf" }
 aixr-precision = { path = "../aixr-precision" }
 aixr-gguf-matmul = { path = "../aixr-gguf-matmul" }
+sha2 = "0.10"

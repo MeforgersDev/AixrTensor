@@ -5,7 +5,9 @@ use crate::{
     types::{CpuArenaTrace, PreparedCpuConfig, SessionId},
     Error, Result,
 };
-use aixr_execution_plan::{ParallelConfig, PreparedExecution, WorkerConfig};
+use aixr_execution_plan::{
+    PackedExecutionOptions, ParallelConfig, PreparedExecution, WorkerConfig,
+};
 use aixr_graph::{execute::NodeTrace, schema::TensorSet, Graph, Limits, RunReport};
 use std::{
     borrow::Cow,
@@ -47,6 +49,7 @@ struct Entry {
 }
 pub(crate) struct PreparedCpu {
     config: PreparedCpuConfig,
+    options: Option<PackedExecutionOptions>,
     contexts: Vec<Mutex<Option<Entry>>>,
     free: Mutex<Vec<usize>>,
     wake: Condvar,
@@ -64,12 +67,13 @@ impl Drop for Lease<'_> {
     }
 }
 impl PreparedCpu {
-    pub fn new(config: PreparedCpuConfig) -> Self {
+    pub fn new(config: PreparedCpuConfig, options: Option<PackedExecutionOptions>) -> Self {
         Self {
             contexts: (0..config.contexts).map(|_| Mutex::new(None)).collect(),
             free: Mutex::new((0..config.contexts).rev().collect()),
             wake: Condvar::new(),
             config,
+            options,
         }
     }
     fn lease(&self, cancel: &JobCancellation) -> Result<Option<Lease<'_>>> {
@@ -130,7 +134,8 @@ impl GraphBackend for PreparedCpu {
         // The key contains the exact normalized values, not a hash with a
         // collision or mutable external pointer identity.
         let (g, x) = if self.config.packed_rhs.is_some() {
-            let (graph, inputs) = packed_graph(g, x, l)?;
+            let (graph, inputs) =
+                packed_graph(g, x, l, self.options.is_some_and(|o| o.fuse_epilogues))?;
             (Cow::Owned(graph), Cow::Owned(inputs))
         } else {
             if g.inputs.iter().any(|i| i.data.is_some()) {
@@ -171,9 +176,17 @@ impl GraphBackend for PreparedCpu {
                     queue_capacity: self.config.worker_queue_capacity,
                 },
             };
-            let prepared = match self.config.packed_rhs {
-                Some(packing) => PreparedExecution::new_packed(g.as_ref(), l, config, packing),
-                None => PreparedExecution::new(g.as_ref(), l, config),
+            let prepared = match (self.config.packed_rhs, self.options) {
+                (Some(packing), Some(options)) => {
+                    PreparedExecution::new_packed_optimized(g.as_ref(), l, config, packing, options)
+                }
+                (Some(packing), None) => {
+                    PreparedExecution::new_packed(g.as_ref(), l, config, packing)
+                }
+                (None, None) => PreparedExecution::new(g.as_ref(), l, config),
+                (None, Some(_)) => {
+                    return Err(Error::Internal("packed CPU optimization configuration"))
+                }
             }
             .map_err(|e| {
                 let s = e.to_string();
@@ -225,6 +238,17 @@ impl GraphBackend for PreparedCpu {
             packed_simd_groups: e.packed_simd_groups,
             packed_multirow_blocks: e.packed_multirow_blocks,
             packed_scalar_elements: e.packed_scalar_elements,
+            packed_k_panels: e.packed_k_panels,
+            fused_post_ops: e.fused_post_ops,
+            fused_post_op_values: e.fused_post_op_values,
+            epilogue_constant_capacity_bytes: e.epilogue_constant_capacity_bytes,
+            tuner_scratch_reservation_bytes: e.tuner_scratch_reservation_bytes,
+            tuner_peak_trial_capacity_bytes: e.tuner_peak_trial_capacity_bytes,
+            tuner_hits: e.tuner_hits,
+            tuner_misses: e.tuner_misses,
+            tuned_single_row_tiles: e.tuned_single_row_tiles,
+            tuned_multirow_tiles: e.tuned_multirow_tiles,
+            tuned_blocked_tiles: e.tuned_blocked_tiles,
         };
         let trace = actual
             .trace
@@ -235,6 +259,11 @@ impl GraphBackend for PreparedCpu {
                 backend: match n.route {
                     "resident_rhs_avx2" => "aixr-execution-plan native resident RHS AVX2",
                     "resident_rhs_scalar" => "aixr-execution-plan native resident RHS scalar",
+                    "resident_rhs_blocked" => "aixr-execution-plan native blocked resident RHS",
+                    "resident_rhs_tuned" => "aixr-execution-plan native tuned resident RHS",
+                    "resident_rhs_fused_epilogue" => {
+                        "aixr-execution-plan native resident RHS fused epilogue"
+                    }
                     _ => "aixr-execution-plan native CPU arena",
                 },
                 device: actual.device.into(),
@@ -266,10 +295,10 @@ impl GraphBackend for PreparedCpu {
 /// Other staged inline values are ordinary job data and do not evict a
 /// prepared context. No caller supplied external weight is implicitly
 /// promoted into the persistent cache.
-fn packed_graph(g: &Graph, x: &TensorSet, l: &Limits) -> Result<(Graph, TensorSet)> {
+fn packed_graph(g: &Graph, x: &TensorSet, l: &Limits, fuse: bool) -> Result<(Graph, TensorSet)> {
     let validation =
         aixr_graph::validate(g, l).map_err(|e| Error::GraphValidation(e.to_string()))?;
-    let weights: std::collections::BTreeSet<&str> = g
+    let mut weights: std::collections::BTreeSet<String> = g
         .nodes
         .iter()
         .filter(|n| {
@@ -277,8 +306,14 @@ fn packed_graph(g: &Graph, x: &TensorSet, l: &Limits) -> Result<(Graph, TensorSe
                 && !validation.values[&n.inputs[0]].shape.is_empty()
                 && validation.values[&n.inputs[1]].shape.len() == 2
         })
-        .map(|n| n.inputs[1].as_str())
+        .map(|n| n.inputs[1].clone())
         .collect();
+    if fuse {
+        weights.extend(
+            aixr_execution_plan::fusion_constant_ids(g, l)
+                .map_err(|e| Error::GraphValidation(e.to_string()))?,
+        );
+    }
     let mut graph = g.clone();
     let mut inputs = x.clone();
     for i in &mut graph.inputs {

@@ -5,8 +5,8 @@ mod schema;
 mod session;
 pub use aixr_cpu_executor::{CancellationToken, PoolConfig as WorkerConfig};
 pub use session::{
-    JobReport, LogicalReservation, SessionConfig, SessionError, SessionResult, SessionStats,
-    TypedSession,
+    reservation, JobReport, LogicalReservation, SessionConfig, SessionError, SessionResult,
+    SessionStats, TypedSession,
 };
 mod validate;
 #[cfg(feature = "vulkan")]
@@ -17,7 +17,10 @@ pub use schema::*;
 use std::fmt;
 pub use validate::{validate, ValidatedGraph, ValueInfo};
 #[cfg(feature = "vulkan")]
-pub use vulkan::{execute_vulkan, execute_vulkan_validated, TypedVulkanReport, TypedVulkanStats};
+pub use vulkan::{
+    execute_vulkan, execute_vulkan_cancelled, execute_vulkan_validated, validate_vulkan,
+    TypedVulkanReport, TypedVulkanStats,
+};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphError(String);
 impl fmt::Display for GraphError {

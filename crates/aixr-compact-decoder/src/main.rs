@@ -1,12 +1,13 @@
-use aixr_compact_decoder::{load, load_llama, Limits};
+use aixr_compact_decoder::{load, load_llama, load_qwen2, Limits};
 use std::io::Read;
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let first = args
-        .next()
-        .ok_or("usage: aixr-compact-decoder [--llama-token-ids] FILE TOKEN [TOKEN...]")?;
+    let first = args.next().ok_or(
+        "usage: aixr-compact-decoder [--llama-token-ids|--qwen2-token-ids] FILE TOKEN [TOKEN...]",
+    )?;
     let standard_llama = first == "--llama-token-ids";
-    let path = if standard_llama {
+    let standard_qwen2 = first == "--qwen2-token-ids";
+    let path = if standard_llama || standard_qwen2 {
         args.next().ok_or("missing model file")?
     } else {
         first
@@ -30,7 +31,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if tokens.is_empty() {
         return Err("provide integer token IDs".into());
     }
-    let m = if standard_llama {
+    let m = if standard_qwen2 {
+        load_qwen2(&bytes, &l)?
+    } else if standard_llama {
         load_llama(&bytes, &l)?
     } else {
         load(&bytes, &l)?

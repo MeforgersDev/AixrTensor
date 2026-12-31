@@ -3,11 +3,13 @@
 //! bounded host staging and graph dispatch. The bridge does not create fake
 //! background jobs or return success for unsupported devices.
 mod bridge;
+mod cpu_abi;
 mod error;
 mod pointers;
 mod typed_abi;
 mod types;
 use aixr_graph::schema::FloatType;
+pub use cpu_abi::*;
 use error::{boundary, err, query};
 pub use error::{
     Status, ABI_MISMATCH, ALREADY_TAKEN, BOUNDS, BUSY, DTYPE, EXECUTION, FOREIGN, HANDLE, INTERNAL,

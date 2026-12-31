@@ -299,7 +299,10 @@ impl DevicePool {
     /// Bounded automatic reclaim on a cache miss. Leased allocations and
     /// staging allocations are never evicted. Unlike explicit purge, pressure
     /// reclaim does not invalidate the generation of still-live tensor handles.
-    fn evict_idle_for_pressure(&self) -> bool {
+    pub(crate) fn evict_idle_for_pressure(&self) -> bool {
+        if let Some(allocator) = &self.suballocator {
+            return allocator.evict_idle_for_pressure();
+        }
         let entries = {
             let mut s = self.lock();
             if s.entries.is_empty() {
@@ -417,6 +420,7 @@ impl DevicePool {
 ///
 /// Context::submit waits for each command's completion fence, and on error
 /// either establishes idle or marks the device terminal before returning.
+/// Async events retain their referenced leases until completion as well.
 /// Consequently dropping the last reference never releases known in-flight
 /// memory. Unknown completion follows Allocation's retain-on-error path.
 /// Recycled contents are private; every nonempty upload/output initializes
@@ -424,8 +428,8 @@ impl DevicePool {
 /// are inaccessible through logical reads.
 ///
 /// Default mode reuses whole buffers; opt-in shared-block mode destroys the
-/// buffer and returns its range to the suballocator. Neither is asynchronous
-/// native scheduling. No raw VkBuffer handle is exposed publicly.
+/// buffer and returns its range to the suballocator. The event executor retains
+/// in-flight leases. No raw VkBuffer handle is exposed publicly.
 pub(crate) struct DeviceLease {
     pool: Weak<DevicePool>,
     entry: Option<Entry>,

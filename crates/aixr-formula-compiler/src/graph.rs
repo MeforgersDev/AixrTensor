@@ -1,6 +1,6 @@
 //! Lower checked formula SSA into a real typed native graph and reusable Runtime
 //! session. The graph handles tensor arithmetic; the adapter enforces the
-//! scalar formula's domain contract with explicit checked observation outputs.
+//! scalar formula domain contract with native per-instruction finite guards.
 //! No scalar re-evaluation, artificial traces or implicit fallback.
 use crate::error::{limit, reserve};
 use crate::{
@@ -13,15 +13,24 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 fn graph_error(message: impl ToString) -> FormulaError {
+    let message = message.to_string();
+    // Runtime preserves graph execution diagnostics as strings. The guard
+    // IDs are generated here, never sourced from user identifiers.
+    if let Some((_, detail)) = message.split_once("node guard_") {
+        if let Some((node, lane)) =
+            detail.split_once(": checked native finite guard failed at lane ")
+        {
+            if let (Ok(node), Ok(lane)) = (node.parse::<usize>(), lane.parse::<usize>()) {
+                return FormulaError::Domain {
+                    node,
+                    message: format!("non-finite checked native intermediate at row {lane}"),
+                };
+            }
+        }
+    }
     FormulaError::Graph {
         node: None,
-        message: message.to_string(),
-    }
-}
-fn unsupported(i: usize, op: Operation) -> FormulaError {
-    FormulaError::Graph {
-        node: Some(i),
-        message: format!("typed native graph has no exact lowering for {op:?}"),
+        message,
     }
 }
 fn dtype(ty: Type) -> tg::DType {
@@ -47,8 +56,8 @@ fn node_id(i: usize) -> String {
     format!("v_{i}")
 }
 
-/// Typed graph outputs include additional observation ports for every live
-/// floating instruction. This is deliberate: checked-domain errors hidden
+/// Each live floating instruction is checked by a native guard before
+/// dependent work, without extra observation outputs. Checked-domain errors hidden
 /// by later operations must not turn into successful formula outputs.
 #[derive(Debug)]
 pub struct FormulaGraphPlan {
@@ -56,9 +65,10 @@ pub struct FormulaGraphPlan {
     validated: tg::ValidatedGraph,
     limits: tg::Limits,
     shape: Vec<usize>,
+    input_shapes: Vec<Vec<usize>>,
     rows: usize,
     signature: Vec<InputSpec>,
-    observations: Vec<(NodeId, String, Type)>,
+    guard_count: usize,
     result_ids: Vec<String>,
     output_types: Vec<Type>,
     result_copy_bytes: usize,
@@ -66,8 +76,8 @@ pub struct FormulaGraphPlan {
 }
 #[derive(Debug)]
 pub struct FormulaGraphExecution {
-    /// Formula output order, including repeated expressions. Other graph
-    /// observation values are dropped after domain validation.
+    /// Formula output order, including repeated expressions. No intermediate
+    /// observation payloads are materialized as outputs.
     pub outputs: Vec<tg::Literal>,
     pub device: &'static str,
     pub fallback_used: bool,
@@ -76,7 +86,7 @@ pub struct FormulaGraphExecution {
     pub validated_logical_bytes: usize,
     /// Conservative bytes in the returned formula output copy.
     pub result_copy_bytes: usize,
-    /// Conservative native graph + feeds + observation outputs + result
+    /// Conservative native graph + feeds + requested outputs + result
     /// copies; not allocator footprint or RSS.
     pub logical_admission_bytes: usize,
     /// Real native worker identity for a Runtime job; absent for direct CPU.
@@ -142,21 +152,37 @@ impl Builder {
 impl CompiledFormula {
     /// Specialize the compiled formula for one exact pointwise shape.
     ///
-    /// Checked policy only. The typed graph uses IEEE kernels, so the adapter
-    /// retains all live floating values and rejects nonfinite intermediates;
-    /// this catches eager-domain errors even when a later comparison or
+    /// Checked policy only. Native graph finite guards run immediately after each
+    /// live float instruction, before dependent work. No intermediate observation
+    /// outputs are copied. This catches eager-domain errors even when a later comparison or
     /// arithmetic masks them. Declared input intervals also apply to unused
     /// inputs. The compiler's optimized SSA is lowered, not reparsed.
     ///
-    /// Native graph does not yet implement float select, powi and several
-    /// transcendental opcodes; they fail at specialization unless folded away
-    /// by the existing formula compiler. Bool select is lowered to exact
-    /// logical gates. No alternate evaluator is silently invoked.
     pub fn lower_typed_graph(
         &self,
         shape: &[usize],
         limits: &tg::Limits,
     ) -> Result<FormulaGraphPlan> {
+        limit("graph rank", shape.len(), limits.max_rank)?;
+        limit("graph inputs", self.inputs.len(), limits.max_inputs)?;
+        let input_shapes = vec![shape.to_vec(); self.inputs.len()];
+        self.lower_broadcast_graph(shape, &input_shapes, limits)
+    }
+
+    /// Explicitly specialize one schema input shape per formula input. Each
+    /// shape must right-align and broadcast to the declared output shape.
+    /// The native graph performs expansion, with no scalar evaluator fallback.
+    /// Every provided source element remains subject to declared intervals,
+    /// even if a zero output axis means that the source is not selected.
+    pub fn lower_broadcast_graph(
+        &self,
+        shape: &[usize],
+        input_shapes: &[Vec<usize>],
+        limits: &tg::Limits,
+    ) -> Result<FormulaGraphPlan> {
+        if input_shapes.len() != self.inputs.len() {
+            return Err(graph_error("broadcast input shape count mismatch"));
+        }
         if self.options.policy != DomainPolicy::Checked {
             return Err(graph_error("typed graph bridge requires Checked policy; cannot guarantee IEEE NaN bit payload identity"));
         }
@@ -167,21 +193,52 @@ impl CompiledFormula {
         let mut builder = Builder::new(limits, self.nodes.len())?;
         limit("graph inputs", self.inputs.len(), limits.max_inputs)?;
         for (i, spec) in self.inputs.iter().enumerate() {
+            let src = &input_shapes[i];
+            limit("graph input rank", src.len(), limits.max_rank)?;
+            if src.len() > shape.len()
+                || src
+                    .iter()
+                    .rev()
+                    .zip(shape.iter().rev())
+                    .any(|(s, d)| *s != 1 && s != d)
+            {
+                return Err(FormulaError::Input {
+                    index: i,
+                    message: "input cannot broadcast to declared result shape".into(),
+                });
+            }
+            limit(
+                "graph input elements",
+                Layout::checked_numel(src)?,
+                limits.max_elements,
+            )?;
             builder.input(tg::Input {
                 id: input_id(i),
                 dtype: dtype(spec.ty),
-                shape: shape.to_vec(),
+                shape: src.clone(),
                 constant: None,
             })?;
         }
         let mut values = reserve::<String>(self.nodes.len(), "graph value mapping")?;
-        let mut observations = reserve(self.nodes.len(), "checked graph observations")?;
+        let mut guard_count = 0usize;
         for (i, n) in self.nodes.iter().enumerate() {
             // Verified and optimized formula SSA is topological.
             let name = node_id(i);
             let get = |id: NodeId| values[id.0].clone();
-            let value = match n.op {
-                Operation::Input(index) => input_id(index),
+            let mut value = match n.op {
+                Operation::Input(index) => {
+                    if input_shapes[index] == shape {
+                        input_id(index)
+                    } else {
+                        builder.node(
+                            name,
+                            vec![input_id(index)],
+                            tg::Op::Broadcast {
+                                shape: shape.to_vec(),
+                            },
+                        )?
+                    }
+                }
                 Operation::Constant(v) => {
                     let constant_id = format!("const_{i}");
                     builder.input(tg::Input {
@@ -202,6 +259,10 @@ impl CompiledFormula {
                         )?
                     }
                 }
+                Operation::Unary {
+                    kind: UnaryOp::PowI(exponent),
+                    x,
+                } => builder.node(name, vec![get(x)], tg::Op::FloatPowI { exponent })?,
                 Operation::Unary { kind, x } => {
                     let op = match kind {
                         UnaryOp::Neg => tg::FloatUnary::Neg,
@@ -210,7 +271,12 @@ impl CompiledFormula {
                         UnaryOp::Exp => tg::FloatUnary::Exp,
                         UnaryOp::Log => tg::FloatUnary::Log,
                         UnaryOp::Sqrt => tg::FloatUnary::Sqrt,
-                        _ => return Err(unsupported(i, n.op)),
+                        UnaryOp::Sin => tg::FloatUnary::Sin,
+                        UnaryOp::Cos => tg::FloatUnary::Cos,
+                        UnaryOp::Tanh => tg::FloatUnary::Tanh,
+                        UnaryOp::Sigmoid => tg::FloatUnary::Sigmoid,
+                        UnaryOp::Softplus => tg::FloatUnary::Softplus,
+                        UnaryOp::PowI(_) => unreachable!("separate native lowering"),
                     };
                     builder.node(name, vec![get(x)], tg::Op::FloatUnary { op })?
                 }
@@ -255,48 +321,25 @@ impl CompiledFormula {
                     condition,
                     when_true,
                     when_false,
-                } if n.ty == Type::Bool => {
-                    let cond = get(condition);
-                    let not =
-                        builder.node(format!("{name}_not"), vec![cond.clone()], tg::Op::Not)?;
-                    let left = builder.node(
-                        format!("{name}_left"),
-                        vec![cond, get(when_true)],
-                        tg::Op::Logical {
-                            op: tg::Logical::And,
-                        },
-                    )?;
-                    let right = builder.node(
-                        format!("{name}_right"),
-                        vec![not, get(when_false)],
-                        tg::Op::Logical {
-                            op: tg::Logical::And,
-                        },
-                    )?;
-                    builder.node(
-                        name,
-                        vec![left, right],
-                        tg::Op::Logical {
-                            op: tg::Logical::Or,
-                        },
-                    )?
-                }
-                _ => return Err(unsupported(i, n.op)),
+                } => builder.node(
+                    name,
+                    vec![get(condition), get(when_true), get(when_false)],
+                    tg::Op::Select,
+                )?,
             };
             if n.ty.is_float() {
-                observations.push((NodeId(i), value.clone(), n.ty));
+                value =
+                    builder.node(format!("guard_{i}"), vec![value], tg::Op::FloatAssertFinite)?;
+                guard_count = guard_count.checked_add(1).ok_or(FormulaError::Overflow)?;
             }
             values.push(value);
         }
         let result_ids: Vec<_> = self.outputs.iter().map(|id| values[id.0].clone()).collect();
         let output_types: Vec<_> = self.output_types().collect();
-        // Ordered first occurrence: requested outputs followed by numeric
-        // observations. Duplicate formula outputs are reconstructed later.
+        // Ordered first occurrence: only requested outputs.
+        // Duplicate formula outputs are reconstructed later.
         let mut seen = BTreeSet::new();
-        for name in result_ids
-            .iter()
-            .chain(observations.iter().map(|(_, s, _)| s))
-        {
+        for name in &result_ids {
             if seen.insert(name.clone()) {
                 limit(
                     "checked graph outputs",
@@ -326,14 +369,14 @@ impl CompiledFormula {
         }
         // Admission covers output reconstruction, including repeated formula
         // result ports. Graph's own admission separately charges native graph
-        // work and owned observation payloads. This is logical, not RSS.
+        // work and owned output payloads. This is logical, not RSS.
         let result_copy_bytes = output_types.iter().try_fold(0usize, |sum, &ty| {
             let bytes = rows
                 .checked_mul(dtype(ty).bytes())
                 .ok_or(FormulaError::Overflow)?;
             sum.checked_add(bytes).ok_or(FormulaError::Overflow)
         })?;
-        // The direct graph path also materializes literal observations and
+        // The direct graph path also materializes literal outputs and
         // retains the original external feed payload. Count both explicitly,
         // as the native Runtime session does for its own reservation. This
         // additionally charges the formula's possibly repeated result copies.
@@ -346,18 +389,18 @@ impl CompiledFormula {
                 n.checked_add(validated.values()[&i.id].logical_bytes)
                     .ok_or(FormulaError::Overflow)
             })?;
-        let observation_bytes = builder.graph.outputs.iter().try_fold(0usize, |n, id| {
+        let output_bytes = builder.graph.outputs.iter().try_fold(0usize, |n, id| {
             n.checked_add(validated.values()[id].logical_bytes)
                 .ok_or(FormulaError::Overflow)
         })?;
         let logical_admission_bytes = validated
             .total_logical_bytes()
             .checked_add(feed_bytes)
-            .and_then(|n| n.checked_add(observation_bytes))
+            .and_then(|n| n.checked_add(output_bytes))
             .and_then(|n| n.checked_add(result_copy_bytes))
             .ok_or(FormulaError::Overflow)?;
         limit(
-            "graph + inputs + observations + formula result copy bytes",
+            "graph + inputs + outputs + formula result copy bytes",
             logical_admission_bytes,
             limits.max_logical_bytes,
         )?;
@@ -366,9 +409,10 @@ impl CompiledFormula {
             validated,
             limits: limits.clone(),
             shape: shape.to_vec(),
+            input_shapes: input_shapes.to_vec(),
             rows,
             signature: self.inputs.clone(),
-            observations,
+            guard_count,
             result_ids,
             output_types,
             result_copy_bytes,
@@ -377,7 +421,7 @@ impl CompiledFormula {
     }
 }
 impl FormulaGraphPlan {
-    /// Read-only inspectable graph including checked observation outputs.
+    /// Read-only inspectable graph including checked per-instruction guard nodes.
     /// Execute via plan/session to preserve the formula's checked contract.
     pub fn graph(&self) -> &tg::Graph {
         &self.graph
@@ -388,8 +432,10 @@ impl FormulaGraphPlan {
     pub fn output_types(&self) -> &[Type] {
         &self.output_types
     }
+    /// Number of native float guards (legacy method name retained for callers).
+    /// No intermediate observation outputs are returned.
     pub fn observation_count(&self) -> usize {
-        self.observations.len()
+        self.guard_count
     }
     pub fn estimated_scalar_work(&self) -> u64 {
         self.validated.estimated_scalar_work()
@@ -402,6 +448,111 @@ impl FormulaGraphPlan {
     }
     pub fn logical_admission_bytes(&self) -> usize {
         self.logical_admission_bytes
+    }
+
+    /// Reduce a caller-supplied expanded pointwise cotangent to the original
+    /// input shape (the exact linear adjoint of the plan's broadcasting).
+    ///
+    /// This executes an independently validated native graph reduction and
+    /// reshape at the declared input dtype. It does not differentiate the
+    /// pointwise formula; obtaining its expanded cotangent remains a separate
+    /// contract. No CPU scalar formula evaluator participates.
+    pub fn reduce_broadcast_cotangent(
+        &self,
+        input_index: usize,
+        expanded: tg::Literal,
+    ) -> Result<tg::Literal> {
+        let spec = self
+            .signature
+            .get(input_index)
+            .ok_or_else(|| FormulaError::Input {
+                index: input_index,
+                message: "broadcast cotangent input index out of range".into(),
+            })?;
+        if !spec.ty.is_float()
+            || expanded.shape != self.shape
+            || expanded.data.dtype() != dtype(spec.ty)
+            || expanded.data.len() != self.rows
+        {
+            return Err(FormulaError::Input {
+                index: input_index,
+                message: "broadcast cotangent shape or dtype mismatch".into(),
+            });
+        }
+        let target = &self.input_shapes[input_index];
+        let pad = self.shape.len() - target.len();
+        let axes = (0..self.shape.len())
+            .filter(|&i| i < pad || (target[i - pad] == 1 && self.shape[i] != 1))
+            .collect::<Vec<_>>();
+        let mut builder = Builder::new(&self.limits, 3)?;
+        let id = "cotangent".to_owned();
+        builder.input(tg::Input {
+            id: id.clone(),
+            shape: self.shape.clone(),
+            dtype: dtype(spec.ty),
+            constant: None,
+        })?;
+        let guarded = builder.node(
+            "grad_input_check".into(),
+            vec![id.clone()],
+            tg::Op::FloatAssertFinite,
+        )?;
+        let reduced = if axes.is_empty() {
+            guarded
+        } else {
+            builder.node(
+                "grad_reduce".into(),
+                vec![guarded],
+                tg::Op::FloatReduceAxes {
+                    op: tg::FloatReduce::Sum,
+                    axes,
+                    keepdim: true,
+                },
+            )?
+        };
+        let reshaped = builder.node(
+            "grad_reshape".into(),
+            vec![reduced],
+            tg::Op::Reshape {
+                shape: target.clone(),
+            },
+        )?;
+        let result = builder.node(
+            "grad_output_check".into(),
+            vec![reshaped],
+            tg::Op::FloatAssertFinite,
+        )?;
+        builder.graph.outputs.push(result.clone());
+        let verified = tg::validate(&builder.graph, &self.limits).map_err(graph_error)?;
+        let feed_bytes = self
+            .rows
+            .checked_mul(dtype(spec.ty).bytes())
+            .ok_or(FormulaError::Overflow)?;
+        let returned_bytes = verified.values()[&result].logical_bytes;
+        let admission = verified
+            .total_logical_bytes()
+            .checked_add(feed_bytes)
+            .and_then(|n| n.checked_add(returned_bytes))
+            .ok_or(FormulaError::Overflow)?;
+        limit(
+            "broadcast cotangent logical bytes",
+            admission,
+            self.limits.max_logical_bytes,
+        )?;
+        let mut report = tg::execute_validated(&verified, &[(id, expanded)].into_iter().collect())
+            .map_err(graph_error)?;
+        if report.device != "cpu:typed_native"
+            || report.fallback_used
+            || report.executed_nodes != builder.graph.nodes.len()
+        {
+            return Err(graph_error(
+                "broadcast cotangent execution contract mismatch",
+            ));
+        }
+        report
+            .outputs
+            .remove(&result)
+            .ok_or_else(|| graph_error("broadcast cotangent result missing"))
     }
 
     fn feeds(&self, inputs: Vec<tg::Literal>) -> Result<tg::TensorSet> {
@@ -417,9 +568,9 @@ impl FormulaGraphPlan {
                 index: i,
                 message: message.into(),
             };
-            if x.shape != self.shape
+            if x.shape != self.input_shapes[i]
                 || x.data.dtype() != dtype(spec.ty)
-                || x.data.len() != self.rows
+                || x.data.len() != Layout::checked_numel(&self.input_shapes[i])?
             {
                 return Err(input_err("typed input shape, dtype or count mismatch"));
             }
@@ -462,28 +613,6 @@ impl FormulaGraphPlan {
                 "typed execution report does not match native verified plan",
             ));
         }
-        for &(id, ref name, ty) in &self.observations {
-            let x = report
-                .outputs
-                .get(name)
-                .ok_or_else(|| graph_error("missing checked observation"))?;
-            if x.shape != self.shape || x.data.dtype() != dtype(ty) || x.data.len() != self.rows {
-                return Err(graph_error("invalid checked observation metadata"));
-            }
-            let v = match &x.data {
-                tg::Data::F32(v) | tg::Data::F64(v) => v,
-                _ => return Err(graph_error("nonfloat observation")),
-            };
-            if let Some(row) = v.iter().position(|x| !x.value().is_finite()) {
-                // With finite operands, supported log/sqrt/div/cast and
-                // arithmetic domain violations necessarily produce Inf/NaN.
-                // Never release any successful formula output on violation.
-                return Err(FormulaError::Domain {
-                    node: id.0,
-                    message: format!("non-finite checked native intermediate at row {row}"),
-                });
-            }
-        }
         let mut outputs = reserve(self.result_ids.len(), "formula outputs")?;
         // Move unique result values instead of duplicating all graph outputs.
         // Repeated formula outputs must remain separately owned by the caller.
@@ -524,7 +653,7 @@ impl FormulaGraphPlan {
     }
     /// Open a persistent native Runtime session. Actual common dispatcher
     /// performs graph execution; its limits additionally account owned feeds
-    /// and returned graph observations. Session is closed on drop.
+    /// and returned graph outputs. Session is closed on drop.
     pub fn open<'a>(
         &'a self,
         runtime: &'a Runtime,

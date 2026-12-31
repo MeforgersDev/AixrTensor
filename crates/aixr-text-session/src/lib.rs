@@ -4,7 +4,7 @@ mod batch;
 mod scheduler;
 pub use scheduler::{Scheduler, SequenceId, Tick, Usage};
 mod sampler;
-pub use sampler::{Sampler, Sampling};
+pub use sampler::{AdvancedSampling, Sampler, Sampling};
 mod state;
 use aixr_compact_decoder::{Model, Session as Decoder};
 use aixr_tokenizer::{EncodeSpecial, Piece, TokenId, Tokenizer};
@@ -93,22 +93,67 @@ pub struct Engine<'data> {
     fingerprint: [u8; 32],
     limits: Limits,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadFamily {
+    Custom,
+    LlamaSpm,
+    LlamaBpe,
+    Qwen2Bpe,
+}
 impl<'data> Engine<'data> {
     pub fn load(bytes: &'data [u8], limits: Limits) -> Result<Self> {
+        Self::load_family(bytes, limits, LoadFamily::Custom)
+    }
+    /// Opt-in standard GGUF Llama architecture and scored SPM tokenizer.
+    pub fn load_llama(bytes: &'data [u8], limits: Limits) -> Result<Self> {
+        Self::load_family(bytes, limits, LoadFamily::LlamaSpm)
+    }
+    pub fn load_llama_bpe(bytes: &'data [u8], limits: Limits) -> Result<Self> {
+        Self::load_family(bytes, limits, LoadFamily::LlamaBpe)
+    }
+    pub fn load_qwen2(bytes: &'data [u8], limits: Limits) -> Result<Self> {
+        Self::load_family(bytes, limits, LoadFamily::Qwen2Bpe)
+    }
+    fn load_family(bytes: &'data [u8], limits: Limits, family: LoadFamily) -> Result<Self> {
         if bytes.len() > limits.runtime.decoder.loader.max_file_bytes {
             return Err(Error::Limit("file bytes"));
         }
         let g = aixr_gguf::parse(bytes, &limits.runtime.decoder.loader.container)?;
-        let tokenizer = aixr_tokenizer::from_gguf(&g, limits.runtime.tokenizer)?;
-        let eos = match g.metadata.get("aixr.generation.eos_id") {
-            Some(aixr_gguf::Value::U32(id)) => *id,
-            _ => return Err(Error::Invalid("EOS metadata")),
+        let tokenizer = match family {
+            LoadFamily::Custom => aixr_tokenizer::from_gguf(&g, limits.runtime.tokenizer)?,
+            LoadFamily::LlamaSpm => aixr_tokenizer::from_llama_gguf(&g, limits.runtime.tokenizer)?,
+            LoadFamily::LlamaBpe | LoadFamily::Qwen2Bpe => {
+                let qwen = g.metadata.get("tokenizer.ggml.pre")
+                    == Some(&aixr_gguf::Value::String("qwen2"));
+                if qwen != (family == LoadFamily::Qwen2Bpe) {
+                    return Err(Error::Invalid("pretokenizer/model family mismatch"));
+                }
+                aixr_tokenizer::from_gpt2_gguf(&g, limits.runtime.tokenizer)?
+            }
+        };
+        let eos = if let Some(ids) = tokenizer.special_ids() {
+            ids.eos
+        } else {
+            match g.metadata.get("aixr.generation.eos_id") {
+                Some(aixr_gguf::Value::U32(id)) => *id,
+                _ => return Err(Error::Invalid("EOS metadata")),
+            }
         };
         if !matches!(tokenizer.piece(eos)?, Piece::Special(_)) {
             return Err(Error::Invalid("EOS not special"));
         }
         drop(g);
-        let model = aixr_compact_decoder::load_allow_text_metadata(bytes, &limits.runtime.decoder)?;
+        let model = match family {
+            LoadFamily::Custom => {
+                aixr_compact_decoder::load_allow_text_metadata(bytes, &limits.runtime.decoder)?
+            }
+            LoadFamily::LlamaSpm | LoadFamily::LlamaBpe => {
+                aixr_compact_decoder::load_llama(bytes, &limits.runtime.decoder)?
+            }
+            LoadFamily::Qwen2Bpe => {
+                aixr_compact_decoder::load_qwen2(bytes, &limits.runtime.decoder)?
+            }
+        };
         if tokenizer.len() != model.config().vocab {
             return Err(Error::Invalid("vocabulary size"));
         }
@@ -120,6 +165,16 @@ impl<'data> Engine<'data> {
             fingerprint,
             limits,
         })
+    }
+    pub fn is_stop(&self, id: TokenId) -> bool {
+        id == self.eos
+            || self
+                .tokenizer
+                .special_ids()
+                .is_some_and(|ids| ids.is_stop(id))
+    }
+    pub fn encode_text(&self, text: &str, policy: EncodeSpecial) -> Result<Vec<TokenId>> {
+        Ok(self.tokenizer.encode_with_model_specials(text, policy)?)
     }
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
@@ -133,7 +188,7 @@ impl<'data> Engine<'data> {
         policy: EncodeSpecial,
         budget: Budget,
     ) -> Result<Session<'_, 'data>> {
-        let ids = self.tokenizer.encode(text, policy)?;
+        let ids = self.encode_text(text, policy)?;
         self.start_tokens(&ids, budget)
     }
     pub fn start_tokens(&self, prompt: &[TokenId], budget: Budget) -> Result<Session<'_, 'data>> {
@@ -146,7 +201,7 @@ impl<'data> Engine<'data> {
         budget: Budget,
         sampling: Sampling,
     ) -> Result<Session<'_, 'data>> {
-        let ids = self.tokenizer.encode(text, policy)?;
+        let ids = self.encode_text(text, policy)?;
         self.start_tokens_with_sampling(&ids, budget, sampling)
     }
     pub fn start_tokens_with_sampling(
@@ -211,7 +266,7 @@ impl<'data> Engine<'data> {
         }
         for &id in prompt {
             self.tokenizer.piece(id)?;
-            if id == self.eos {
+            if self.tokenizer.special_ids().is_none() && id == self.eos {
                 return Err(Error::Invalid("EOS in prompt"));
             }
         }
@@ -251,14 +306,25 @@ impl<'data> Engine<'data> {
             4,
         )
     }
-    fn select(&self, logits: &[f32], sampler: &mut Sampler) -> Result<TokenId> {
+    fn select(
+        &self,
+        logits: &[f32],
+        sampler: &mut Sampler,
+        prompt: &[TokenId],
+        generated: &[TokenId],
+    ) -> Result<TokenId> {
         if logits.len() != self.tokenizer.len() {
             return Err(Error::Invalid("logits"));
         }
-        sampler.select_where(logits, |i| {
-            i as TokenId == self.eos
-                || matches!(self.tokenizer.piece(i as TokenId), Ok(Piece::Bytes(_)))
-        })
+        sampler.select_where_with_history(
+            logits,
+            |i| {
+                self.is_stop(i as TokenId)
+                    || matches!(self.tokenizer.piece(i as TokenId), Ok(Piece::Bytes(_)))
+            },
+            prompt,
+            generated,
+        )
     }
 }
 pub struct Session<'engine, 'data> {
@@ -315,8 +381,13 @@ impl Session<'_, '_> {
             return Ok(None);
         }
         let mut next_sampler = self.sampler;
-        let id = self.engine.select(&self.logits, &mut next_sampler)?;
-        if id == self.engine.eos {
+        let id = self.engine.select(
+            &self.logits,
+            &mut next_sampler,
+            &self.prompt,
+            &self.generated,
+        )?;
+        if self.engine.is_stop(id) {
             self.generated
                 .try_reserve(1)
                 .map_err(|_| Error::Allocation)?;

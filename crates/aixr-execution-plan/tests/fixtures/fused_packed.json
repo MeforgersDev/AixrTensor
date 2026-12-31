@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "inputs": [
+    {"id":"A","dtype":"f32","shape":[2,3],"data":[1,2,3,-1,0,2]},
+    {"id":"B","dtype":"f32","shape":[3,2],"data":[2,-1,0,3,-2,1]},
+    {"id":"bias","dtype":"f32","shape":[2],"data":[5,-4]},
+    {"id":"scale","dtype":"f32","shape":[],"data":[-1.5]}
+  ],
+  "nodes": [
+    {"id":"P","op":"matmul","inputs":["A","B"]},
+    {"id":"Q","op":"add","inputs":["P","bias"]},
+    {"id":"S","op":"mul","inputs":["Q","scale"]},
+    {"id":"Z","op":"relu","inputs":["S"]}
+  ],
+  "outputs":["Z"]
+}

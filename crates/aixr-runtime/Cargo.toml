@@ -17,4 +17,4 @@ aixr-vulkan = { path = "../aixr-vulkan", optional = true }
 
 [features]
 default = []
-vulkan = ["dep:aixr-vulkan", "aixr-graph/vulkan"]
+vulkan = ["dep:aixr-vulkan", "aixr-graph/vulkan", "aixr-typed-graph/vulkan"]

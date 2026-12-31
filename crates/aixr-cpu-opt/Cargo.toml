@@ -7,3 +7,5 @@ description = "Native blocked CPU GEMM with runtime-selected SIMD and scoped wor
 
 [dependencies]
 aixr-core = { path = "../aixr-core" }
+aixr-precision = { path = "../aixr-precision" }
+aixr-quant = { path = "../aixr-quant" }

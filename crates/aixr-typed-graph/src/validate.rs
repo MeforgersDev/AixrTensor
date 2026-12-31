@@ -109,7 +109,8 @@ fn arity(op: &Op) -> usize {
         | IndexSelect { .. }
         | GatherAxis { .. }
         | GatherNd { .. } => 2,
-        IntegerScatterAdd { .. }
+        Select
+        | IntegerScatterAdd { .. }
         | FloatScatterAdd { .. }
         | ScatterSet { .. }
         | IntegerScatterNdAdd { .. }
@@ -118,7 +119,7 @@ fn arity(op: &Op) -> usize {
         _ => 1,
     }
 }
-fn broadcast(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+pub(crate) fn broadcast(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     let rank = a.len().max(b.len());
     let mut out = vec![1; rank];
     for (j, d) in out.iter_mut().rev().enumerate() {
@@ -208,9 +209,29 @@ fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
                 },
             )
         }
-        FloatUnary { .. } | IntegerUnary { .. } | Not => {
+        Select => {
+            let (b, c) = (args[1], args[2]);
+            if dt != DType::Bool || b.dtype != c.dtype {
+                return Err(bad(
+                    "select requires a Bool condition and identical branch dtypes",
+                ));
+            }
+            (
+                broadcast(&broadcast(&a.shape, &b.shape)?, &c.shape)?,
+                b.dtype,
+            )
+        }
+        FloatPowI { exponent } => {
+            if !dt.is_float() || !(-1024..=1024).contains(exponent) {
+                return Err(bad(
+                    "float_pow_i requires a float input and exponent in [-1024,1024]",
+                ));
+            }
+            (a.shape.clone(), dt)
+        }
+        FloatUnary { .. } | FloatAssertFinite | IntegerUnary { .. } | Not => {
             if !(match op {
-                FloatUnary { .. } => dt.is_float(),
+                FloatUnary { .. } | FloatAssertFinite => dt.is_float(),
                 IntegerUnary { .. } => dt.is_integer(),
                 Not => dt == DType::Bool,
                 _ => false,

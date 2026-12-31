@@ -1,8 +1,9 @@
 //! Typed CPU ownership records for the shared Runtime dispatch queue.
 //! Actual graph arithmetic remains in the persistent TypedSession CPU pools.
+use crate::typed_executor::TypedExecutor;
 use crate::{DeviceId, Error, SessionId};
 use aixr_memory::Reservation;
-use aixr_typed_graph::{CancellationToken, LogicalReservation, TensorSet, TypedSession};
+use aixr_typed_graph::{CancellationToken, LogicalReservation, TensorSet};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
@@ -65,6 +66,9 @@ pub struct TypedJobTrace {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedJobStatus {
+    pub device_kind: crate::DeviceKind,
+    /// Conservative per-job native resident word bytes (not allocator peak).
+    pub admitted_resident_word_bytes: Option<u64>,
     pub id: TypedJobId,
     pub device: DeviceId,
     pub phase: TypedJobPhase,
@@ -78,6 +82,7 @@ pub struct TypedJobStatus {
 }
 #[derive(Debug)]
 pub struct TypedRuntimeReport {
+    pub vulkan: Option<TypedVulkanTrace>,
     pub id: TypedJobId,
     pub device: DeviceId,
     pub report: aixr_typed_graph::JobReport,
@@ -102,7 +107,9 @@ pub struct TypedRuntimeStats {
     pub cancelled: u64,
 }
 pub(crate) struct TypedOwner {
-    pub executor: Arc<TypedSession>,
+    pub executor: Arc<TypedExecutor>,
+    pub device: DeviceId,
+    pub device_kind: crate::DeviceKind,
     pub workers: usize,
     pub external_inputs: BTreeSet<String>,
     pub output_slots: usize,
@@ -205,4 +212,20 @@ impl TypedState {
     pub fn output_slots(&self) -> usize {
         self.reserved_output_slots() + self.retained_output_slots()
     }
+}
+
+/// Per-job native measured counter deltas on an exclusive registered context.
+/// This is not a physical GPU guarantee: adapter.kind distinguishes software.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedVulkanTrace {
+    pub adapter: crate::VulkanAdapterInfo,
+    pub context_index: usize,
+    pub context_job_id: u64,
+    pub admitted_resident_word_bytes: u64,
+    pub dispatches: u64,
+    pub tensor_upload_bytes: u64,
+    pub parameter_upload_bytes: u64,
+    pub download_bytes: u64,
+    pub validation_download_bytes: u64,
+    pub submissions: u64,
 }

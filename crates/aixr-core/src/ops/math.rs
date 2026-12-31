@@ -106,6 +106,10 @@ enum Unary {
     Relu,
     Sigmoid,
     Tanh,
+    Sin,
+    Cos,
+    Softplus,
+    PowI(i32),
     Silu,
     Clamp(f64, f64),
 }
@@ -120,6 +124,10 @@ impl Unary {
             Self::Relu => max_value(x, T::ZERO),
             Self::Sigmoid => stable_sigmoid(x),
             Self::Tanh => x.tanh(),
+            Self::Sin => x.sin(),
+            Self::Cos => x.cos(),
+            Self::Softplus => max_value(x, T::ZERO) + (-x.abs()).exp().ln_1p(),
+            Self::PowI(n) => x.powi(n),
             Self::Silu => {
                 if x == T::NEG_INF {
                     -T::ZERO
@@ -176,6 +184,13 @@ unary_op!(
 unary_op!(relu, Relu, "Rectified linear activation, propagating NaNs.");
 unary_op!(sigmoid, Sigmoid, "Numerically stable logistic sigmoid.");
 unary_op!(tanh, Tanh, "Hyperbolic tangent.");
+unary_op!(sin, Sin, "Elementwise sine at storage precision.");
+unary_op!(cos, Cos, "Elementwise cosine at storage precision.");
+unary_op!(softplus, Softplus, "Stable elementwise log(1 + exp(x)).");
+/// Elementwise integer powers, with IEEE behavior for zeros and overflow.
+pub fn powi(a: &Tensor, exponent: i32) -> Result<Tensor> {
+    unary(a, Unary::PowI(exponent))
+}
 unary_op!(silu, Silu, "SiLU activation with stable sigmoid.");
 /// Clamp values to an inclusive interval, rejecting NaN or reversed bounds.
 pub fn clamp(a: &Tensor, lo: f64, hi: f64) -> Result<Tensor> {

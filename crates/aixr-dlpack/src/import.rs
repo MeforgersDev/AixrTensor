@@ -96,6 +96,13 @@ impl VersionedOwner {
             deleter,
         })
     }
+    pub(crate) unsafe fn checked_flags(&self) -> Result<u64> {
+        // Full descriptor validation is performed before reading flags.
+        unsafe {
+            self.checked_descriptor()?;
+            Ok(ptr::addr_of!((*self.ptr).flags).read())
+        }
+    }
     pub fn version(&self) -> DLPackVersion {
         self.version
     }
@@ -118,7 +125,7 @@ impl VersionedOwner {
         let (desc, convention) = unsafe { self.checked_descriptor() }?;
         unsafe { copy_native_borrowed(&desc, backing_bytes, convention, limits) }
     }
-    unsafe fn checked_descriptor(&self) -> Result<(DLTensor, StrideConvention)> {
+    pub(crate) unsafe fn checked_descriptor(&self) -> Result<(DLTensor, StrideConvention)> {
         let v = self.version;
         if v.major != DLPACK_MAJOR || v.minor > DLPACK_MINOR {
             return Err(err(K::UnsupportedVersion, "unsupported DLPack version"));

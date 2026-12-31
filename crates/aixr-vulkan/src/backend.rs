@@ -7,7 +7,12 @@ use crate::{
     Error, Result,
 };
 use ash::vk;
+mod async_native;
 mod typed_gpu;
+pub use async_native::{
+    AsyncEvent, AsyncEventInfo, AsyncEventKind, AsyncEventStatus, AsyncExecution, AsyncLimits,
+    AsyncStats,
+};
 use std::{
     collections::HashMap,
     sync::{
@@ -111,8 +116,9 @@ pub struct ExecutionStats {
     /// Explicit cross-context destination uploads (subset of tensor_upload_bytes).
     pub host_staged_upload_bytes: u64,
     pub submissions: u64,
-    /// Host wall time measured across vkQueueSubmit + fence wait, including
-    /// transfer and compute submissions. This is not a GPU timestamp.
+    /// Host wall time for synchronous vkQueueSubmit + fence wait, including
+    /// transfer and compute submissions. Async fence observations are not
+    /// credited with scheduler delay. This is not a GPU timestamp.
     pub host_submit_wait_ns: u64,
 }
 #[derive(Default)]
@@ -127,6 +133,20 @@ struct Stats {
     host_staged_upload_bytes: AtomicU64,
     submissions: AtomicU64,
     host_submit_wait_ns: AtomicU64,
+    pressure_from_device: AtomicU64,
+    pressure_from_staging: AtomicU64,
+    pressure_retries_succeeded: AtomicU64,
+    pressure_retries_failed: AtomicU64,
+}
+
+/// Opt-in coordinated reclamation accounting. Each counter records an actual
+/// idle-reclaim retry, not an estimate of freed VRAM or a CPU fallback.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PressureReclaimStats {
+    pub retries_reclaiming_device_idle: u64,
+    pub retries_reclaiming_staging_idle: u64,
+    pub retries_succeeded: u64,
+    pub retries_failed: u64,
 }
 fn add_counter(counter: &AtomicU64, n: u64) {
     let mut current = counter.load(Ordering::Relaxed);
@@ -167,8 +187,9 @@ impl Stats {
 }
 
 /// A genuine Vulkan compute executor. All operations run in the explicitly
-/// selected Vulkan device context; there is no CPU fallback. This wave uses
-/// a synchronous fence per submission and immutable contiguous F32 buffers.
+/// selected Vulkan device context; there is no CPU fallback. Default operations use
+/// a synchronous fence per submission; an opt-in AsyncExecution issues actual
+/// independent native fences and retains immutable buffer leases.
 /// A software Vulkan driver is useful for correctness, not GPU qualification.
 #[derive(Clone)]
 pub struct VulkanBackend {
@@ -177,6 +198,7 @@ pub struct VulkanBackend {
     stats: Arc<Stats>,
     staging_pool: Arc<crate::staging_pool::StagingPool>,
     device_pool: Arc<crate::device_pool::DevicePool>,
+    cross_pool_pressure: bool,
 }
 impl VulkanBackend {
     pub fn new(adapter_index: usize, policy: AdapterPolicy) -> Result<Self> {
@@ -224,6 +246,7 @@ impl VulkanBackend {
             ctx,
             pipelines: Arc::new(Mutex::new(HashMap::new())),
             stats: Arc::new(Stats::default()),
+            cross_pool_pressure: false,
         })
     }
     /// Open an opt-in native shared-memory suballocator. Every device buffer
@@ -244,7 +267,65 @@ impl VulkanBackend {
             ctx,
             pipelines: Arc::new(Mutex::new(HashMap::new())),
             stats: Arc::new(Stats::default()),
+            cross_pool_pressure: false,
         })
+    }
+    /// Opt-in host-visible shared staging blocks, persistently mapped once.
+    /// Native device allocations retain the independent whole-buffer policy.
+    /// Staging requests larger than a block or driver-dedicated requirements
+    /// use explicit transiently mapped dedicated allocations instead.
+    pub fn open_with_mapped_staging(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+        staging_config: crate::SuballocationConfig,
+        device_config: crate::DevicePoolConfig,
+    ) -> Result<Self> {
+        let ctx = Context::new(selector, policy, budget)?;
+        Ok(Self {
+            staging_pool: crate::staging_pool::StagingPool::new_mapped(
+                ctx.clone(),
+                staging_config,
+            )?,
+            device_pool: crate::device_pool::DevicePool::new(ctx.clone(), device_config),
+            ctx,
+            pipelines: Arc::new(Mutex::new(HashMap::new())),
+            stats: Arc::new(Stats::default()),
+            cross_pool_pressure: false,
+        })
+    }
+    /// Separately bounded host-mapped and device-local shared native blocks.
+    /// They share the exact context memory ledger, never a memory range.
+    pub fn open_with_mapped_shared_pools(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+        staging_config: crate::SuballocationConfig,
+        device_config: crate::SuballocationConfig,
+    ) -> Result<Self> {
+        let ctx = Context::new(selector, policy, budget)?;
+        Ok(Self {
+            staging_pool: crate::staging_pool::StagingPool::new_mapped(
+                ctx.clone(),
+                staging_config,
+            )?,
+            device_pool: crate::device_pool::DevicePool::new_suballocated(
+                ctx.clone(),
+                device_config,
+            )?,
+            ctx,
+            pipelines: Arc::new(Mutex::new(HashMap::new())),
+            stats: Arc::new(Stats::default()),
+            cross_pool_pressure: false,
+        })
+    }
+    pub fn mapped_staging_usage(&self) -> Option<crate::SuballocationUsage> {
+        self.staging_pool.mapped_usage()
+    }
+    /// Free idle mapped blocks; live ranges remain mapped and retired until
+    /// all native transfers that retained them have actually completed.
+    pub fn purge_mapped_staging(&self) -> Option<crate::SuballocationPurge> {
+        self.staging_pool.purge_mapped()
     }
     /// Shared native block/range usage, or None for the default mode.
     pub fn suballocation_usage(&self) -> Option<crate::SuballocationUsage> {
@@ -284,6 +365,15 @@ impl VulkanBackend {
     pub fn memory_usage(&self) -> crate::MemoryUsage {
         self.ctx.ledger.snapshot()
     }
+    /// Driver extension capability, independently of exact application budget.
+    pub fn supports_driver_memory_budget(&self) -> bool {
+        self.ctx.memory_budget_extension
+    }
+    /// Refresh advisory heap budget/usage from VK_EXT_memory_budget.
+    /// Unsupported adapters fail explicitly; static heap size is not a substitute.
+    pub fn driver_memory_budget(&self) -> Result<crate::DriverBudgetSnapshot> {
+        self.ctx.query_driver_budget()
+    }
     /// Real staging allocation cache and cumulative activity.
     pub fn staging_pool_usage(&self) -> crate::StagingPoolUsage {
         self.staging_pool.snapshot()
@@ -304,6 +394,90 @@ impl VulkanBackend {
     pub fn stats(&self) -> ExecutionStats {
         self.stats.snapshot()
     }
+    /// Opt in to bounded reclamation of otherwise-idle staging or device
+    /// backing when the shared total-byte/allocation-count budget is exhausted.
+    /// The default preserves legacy independent cache admission. Existing
+    /// leases, native submissions, strict placement and category ceilings are
+    /// never changed by this policy. Cloning this backend preserves its policy.
+    pub fn with_cross_pool_pressure(mut self, enabled: bool) -> Self {
+        self.cross_pool_pressure = enabled;
+        self
+    }
+    pub fn pressure_reclaim_stats(&self) -> PressureReclaimStats {
+        PressureReclaimStats {
+            retries_reclaiming_device_idle: self.stats.pressure_from_device.load(Ordering::Relaxed),
+            retries_reclaiming_staging_idle: self
+                .stats
+                .pressure_from_staging
+                .load(Ordering::Relaxed),
+            retries_succeeded: self
+                .stats
+                .pressure_retries_succeeded
+                .load(Ordering::Relaxed),
+            retries_failed: self.stats.pressure_retries_failed.load(Ordering::Relaxed),
+        }
+    }
+    fn pressure_attempt<T>(&self, result: &Result<T>, from_staging: bool) {
+        add_counter(
+            if from_staging {
+                &self.stats.pressure_from_staging
+            } else {
+                &self.stats.pressure_from_device
+            },
+            1,
+        );
+        add_counter(
+            if result.is_ok() {
+                &self.stats.pressure_retries_succeeded
+            } else {
+                &self.stats.pressure_retries_failed
+            },
+            1,
+        );
+    }
+    fn acquire_device(&self, bytes: u64, kind: DeviceKind) -> Result<DeviceLease> {
+        let mut result = self.device_pool.acquire(bytes, kind);
+        if self.cross_pool_pressure
+            && result.as_ref().is_err_and(shared_pressure)
+            && self.staging_pool.evict_idle_for_pressure()
+        {
+            // Exactly one cross-pool retry. The original allocator enforces
+            // the same real ledger/category/shape caps on the retry.
+            result = self.device_pool.acquire(bytes, kind);
+            self.pressure_attempt(&result, true);
+        }
+        result
+    }
+    fn acquire_staging(
+        &self,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<crate::staging_pool::StagingLease> {
+        let mut result = self.staging_pool.acquire(bytes, usage);
+        if self.cross_pool_pressure {
+            if result.as_ref().is_err_and(|e| {
+                shared_pressure(e)
+                    || matches!(
+                        e,
+                        Error::Limit {
+                            name: "staging memory budget",
+                            ..
+                        }
+                    )
+            }) && self.staging_pool.evict_idle_for_pressure()
+            {
+                result = self.staging_pool.acquire(bytes, usage);
+                self.pressure_attempt(&result, true);
+            }
+            if result.as_ref().is_err_and(shared_pressure)
+                && self.device_pool.evict_idle_for_pressure()
+            {
+                result = self.staging_pool.acquire(bytes, usage);
+                self.pressure_attempt(&result, false);
+            }
+        }
+        result
+    }
     fn check(&self, buffer: &GpuBuffer) -> Result<()> {
         if !Arc::ptr_eq(&buffer.allocation.ctx, &self.ctx) {
             return Err(Error::ForeignBuffer);
@@ -312,7 +486,7 @@ impl VulkanBackend {
     }
     fn empty_or_output(&self, elements: usize) -> Result<GpuBuffer> {
         let bytes = memory::f32_buffer_bytes(elements, self.info().max_storage_buffer_range)?;
-        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
+        let allocation = Arc::new(self.acquire_device(bytes, DeviceKind::Tensor)?);
         Ok(GpuBuffer {
             allocation,
             elements,
@@ -333,9 +507,7 @@ impl VulkanBackend {
         }
         if !values.is_empty() {
             let bytes = output.logical_bytes();
-            let mut staging = self
-                .staging_pool
-                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self.acquire_staging(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_f32(values)?;
             self.copy_upload(&staging, &output.allocation, bytes)?;
             staging.finish();
@@ -362,9 +534,7 @@ impl VulkanBackend {
         if region.bytes == 0 {
             return Ok(Vec::new());
         }
-        let mut staging = self
-            .staging_pool
-            .acquire(region.bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let mut staging = self.acquire_staging(region.bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
         let duration = self.ctx.submit(|command| unsafe {
             self.ctx.device.cmd_copy_buffer(
                 command,
@@ -512,10 +682,8 @@ impl VulkanBackend {
             return Err(Error::Internal("empty kernel parameters".into()));
         }
         let bytes = memory::f32_buffer_bytes(params.len(), self.info().max_storage_buffer_range)?;
-        let dest = self.device_pool.acquire(bytes, DeviceKind::Parameter)?;
-        let mut staging = self
-            .staging_pool
-            .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let dest = self.acquire_device(bytes, DeviceKind::Parameter)?;
+        let mut staging = self.acquire_staging(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
         staging.write_u32(params)?;
         self.copy_upload(&staging, &dest, bytes)?;
         staging.finish();
@@ -834,11 +1002,9 @@ impl VulkanBackend {
     pub fn upload_indices(&self, indices: &[usize]) -> Result<crate::GpuIndices> {
         let bytes = memory::f32_buffer_bytes(indices.len(), self.info().max_storage_buffer_range)?;
         let words = crate::indexing::integer_words(indices)?;
-        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
+        let allocation = Arc::new(self.acquire_device(bytes, DeviceKind::Tensor)?);
         if !words.is_empty() {
-            let mut staging = self
-                .staging_pool
-                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self.acquire_staging(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_u32(&words)?;
             self.copy_upload(&staging, &allocation, bytes)?;
             staging.finish();
@@ -1095,12 +1261,10 @@ impl VulkanBackend {
             tensor.numel().div_ceil(2),
             self.info().max_storage_buffer_range,
         )?;
-        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
+        let allocation = Arc::new(self.acquire_device(bytes, DeviceKind::Tensor)?);
         if !tensor.is_empty() {
             let words = packed_words(tensor.bits())?;
-            let mut staging = self
-                .staging_pool
-                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self.acquire_staging(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_u32(&words)?;
             self.copy_upload(&staging, &allocation, bytes)?;
             staging.finish();
@@ -1210,12 +1374,10 @@ impl VulkanBackend {
             self.info().max_storage_buffer_range,
         )?;
         memory::f32_buffer_bytes(weights.scales().len(), self.info().max_storage_buffer_range)?;
-        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
+        let allocation = Arc::new(self.acquire_device(bytes, DeviceKind::Tensor)?);
         if payload_bytes != 0 {
             let words = payload_words(weights.packed_bytes())?;
-            let mut staging = self
-                .staging_pool
-                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self.acquire_staging(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_u32(&words)?;
             self.copy_upload(&staging, &allocation, bytes)?;
             staging.finish();
@@ -1334,16 +1496,14 @@ impl VulkanBackend {
     /// does not allocate or materialize a query × key mask or score matrix.
     pub fn upload_attention_mask(&self, values: &[bool]) -> Result<GpuMask> {
         let bytes = memory::f32_buffer_bytes(values.len(), self.info().max_storage_buffer_range)?;
-        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
+        let allocation = Arc::new(self.acquire_device(bytes, DeviceKind::Tensor)?);
         if !values.is_empty() {
             let mut encoded = Vec::new();
             encoded
                 .try_reserve_exact(values.len())
                 .map_err(|e| Error::Internal(format!("host mask allocation: {e}")))?;
             encoded.extend(values.iter().map(|&v| u32::from(v)));
-            let mut staging = self
-                .staging_pool
-                .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let mut staging = self.acquire_staging(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
             staging.write_u32(&encoded)?;
             self.copy_upload(&staging, &allocation, bytes)?;
             staging.finish();
@@ -1775,6 +1935,19 @@ impl VulkanBackend {
         let output = self.unary_buffer(op, &input)?;
         self.download(&output)
     }
+}
+
+fn shared_pressure(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Limit {
+            name: "total memory budget" | "memory allocation count",
+            ..
+        } | Error::Vulkan {
+            code: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            ..
+        }
+    )
 }
 
 fn clamp_bounds(lo: f64, hi: f64) -> Result<(u32, u32)> {

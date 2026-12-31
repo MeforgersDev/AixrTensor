@@ -76,6 +76,27 @@ fn typed_job(s: &State, owner: SessionId, id: JobId) -> Result<rt::TypedJobId> {
 }
 impl Bridge {
     pub(crate) fn open_typed(&self, graph: &[u8], config: TypedSessionConfig) -> Result<SessionId> {
+        self.open_typed_device(graph, config, self.runtime.cpu_device(), 0)
+    }
+    pub(crate) fn open_typed_vulkan(
+        &self,
+        graph: &[u8],
+        config: TypedSessionConfig,
+        adapter_index: usize,
+        max_resident_word_bytes: u64,
+    ) -> Result<SessionId> {
+        let device = self
+            .runtime
+            .find_device(&format!("vulkan:{adapter_index}"))?;
+        self.open_typed_device(graph, config, device, max_resident_word_bytes)
+    }
+    fn open_typed_device(
+        &self,
+        graph: &[u8],
+        config: TypedSessionConfig,
+        device: rt::DeviceId,
+        max_resident_word_bytes: u64,
+    ) -> Result<SessionId> {
         let mut s = self.lock();
         if s.closed {
             return Err(err(SHUTDOWN, "runtime closed"));
@@ -101,11 +122,12 @@ impl Bridge {
         l.max_logical_bytes = l.max_logical_bytes.min(self.config.max_graph_logical_bytes);
         let native_config = config.native(self.config)?;
         let id = SessionId { token: token(1)? };
-        let native = self.runtime.open_typed_session(
-            self.runtime.cpu_device(),
+        let native = self.runtime.open_typed_session_with_device_budget(
+            device,
             &graph,
             &l,
             native_config,
+            max_resident_word_bytes,
         )?;
         s.sessions.insert(id, native);
         s.typed_sessions.insert(

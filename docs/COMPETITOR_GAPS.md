@@ -183,3 +183,20 @@ blocks preserve live aliases through purge. Repeated execution
 verified native reuse (66 existing-block slice placements in the
 fixture) and final purge returned block backing and live slices to zero.
 No physical device speed or asynchronous queue claim.
+
+## W16 qualification against the frozen W15 catalog
+
+The [qualification record](competitive-audit/qualification.json) fixes the
+150-entry catalog and its original relative complexity scale (S=1, M=3,
+L=8, XL=20) at W15. Nineteen bounded entries (56 points) were already
+satisfied; 131 entries (1,354 points) were conservatively open. After the
+native W16 verification, 33 additional bounded acceptance entries (206
+points) have qualifying evidence, with 98 entries / 1,148 index points
+remaining. These overlapping weights are an engineering index, not
+person-hours, feature equivalence, or a measured percentage of all
+competitor functionality. Partial implementation does not close a row.
+The interim half-index milestone is 677 qualified points (471 more after
+this milestone). Physical hardware qualifications remain separate.
+
+Evidence is linked per row in the qualification record and in
+[W16 milestone](MILESTONE_16.md); related open gates remain explicit.

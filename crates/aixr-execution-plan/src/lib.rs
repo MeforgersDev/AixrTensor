@@ -7,13 +7,16 @@ use aixr_graph::{
 };
 use aixr_memory::{Buffer, BufferPool, PoolConfig, Request};
 use serde::Serialize;
+mod fused;
 mod indexed;
 mod parallel;
 pub use aixr_cpu_executor::{CancellationToken, PoolConfig as WorkerConfig};
 pub use aixr_cpu_opt::KernelPolicy;
+pub use aixr_cpu_opt::{ResidentAlgorithm, ResidentTuneConfig};
+pub use fused::fusion_constant_ids;
 pub use parallel::{
-    ParallelConfig, ParallelEvidence, ParallelNodeTrace, ParallelReport, PreparedExecution,
-    PreparedPackedConfig, WorkerEvidence,
+    PackedExecutionOptions, ParallelConfig, ParallelEvidence, ParallelNodeTrace, ParallelReport,
+    PreparedExecution, PreparedPackedConfig, WorkerEvidence,
 };
 use std::{collections::BTreeMap, error::Error, fmt, time::Instant};
 

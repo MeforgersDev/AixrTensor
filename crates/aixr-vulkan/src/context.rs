@@ -33,6 +33,9 @@ pub(crate) struct Context {
     pub(crate) device: Device,
     pub(crate) info: DeviceInfo,
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) physical: vk::PhysicalDevice,
+    pub(crate) memory_budget_extension: bool,
+    pub(crate) non_coherent_atom_size: u64,
     pub(crate) queue: vk::Queue,
     command_pool: vk::CommandPool,
     queue_lock: Mutex<()>,
@@ -82,6 +85,13 @@ impl Context {
         let family = info
             .compute_queue_family
             .ok_or_else(|| Error::Unsupported("no compute queue".into()))?;
+        let non_coherent_atom_size =
+            unsafe { instance.instance.get_physical_device_properties(physical) }
+                .limits
+                .non_coherent_atom_size;
+        if !non_coherent_atom_size.is_power_of_two() {
+            return Err(Error::Internal("invalid nonCoherentAtomSize".into()));
+        }
         let memory = unsafe {
             instance
                 .instance
@@ -91,7 +101,26 @@ impl Context {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
-        let create_info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let extensions = unsafe {
+            instance
+                .instance
+                .enumerate_device_extension_properties(physical)
+        }
+        .map_err(|e| Error::vk("vkEnumerateDeviceExtensionProperties", e))?;
+        let memory_budget_extension = extensions.iter().any(|extension| unsafe {
+            std::ffi::CStr::from_ptr(extension.extension_name.as_ptr())
+                == ash::ext::memory_budget::NAME
+        });
+        let enabled_extensions: Vec<_> = memory_budget_extension
+            .then_some(ash::ext::memory_budget::NAME.as_ptr())
+            .into_iter()
+            .collect();
+        let enabled_features =
+            vk::PhysicalDeviceFeatures::default().shader_int64(info.shader_int64);
+        let create_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_features(&enabled_features)
+            .enabled_extension_names(&enabled_extensions);
         let device = unsafe {
             instance
                 .instance
@@ -117,6 +146,9 @@ impl Context {
             device,
             info,
             memory,
+            physical,
+            memory_budget_extension,
+            non_coherent_atom_size,
             queue,
             command_pool,
             queue_lock: Mutex::new(()),
@@ -243,10 +275,238 @@ impl Drop for Context {
             return;
         }
         unsafe {
-            // Every successful submission awaited its fence. Device-lost is
+            // Every synchronous submission awaited its fence. Async event owners
+            // retain Context until they drain. Device-lost is
             // already terminal, and in that case destruction is still possible.
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
         }
+    }
+}
+
+/// Owns one independently recorded native submission. Each asynchronous event
+/// uses a private transient command pool; recording/freeing it does not borrow
+/// the shared synchronous pool. Waiting/polling never holds the queue mutex.
+/// Callers MUST retain every resource referenced by the command until this
+/// owner has completed or been dropped (field order enforces this in the
+/// asynchronous executor).
+pub(crate) struct NativeSubmission {
+    ctx: Arc<Context>,
+    pool: vk::CommandPool,
+    fence: vk::Fence,
+    armed: bool,
+    submitted_at: Instant,
+}
+
+impl Context {
+    pub(crate) fn submit_native(
+        self: &Arc<Self>,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<NativeSubmission> {
+        self.check_health()?;
+        let family = self
+            .info
+            .compute_queue_family
+            .ok_or_else(|| Error::Internal("missing compute queue".into()))?;
+        let pool = unsafe {
+            self.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                None,
+            )
+        }
+        .map_err(|e| Error::vk("vkCreateCommandPool", e))?;
+        let mut submission = NativeSubmission {
+            ctx: self.clone(),
+            pool,
+            fence: vk::Fence::null(),
+            armed: false,
+            submitted_at: Instant::now(),
+        };
+        let command = unsafe {
+            self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }
+        .map_err(|e| Error::vk("vkAllocateCommandBuffers", e))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Internal("empty command allocation".into()))?;
+        unsafe {
+            self.device.begin_command_buffer(
+                command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+        }
+        .map_err(|e| Error::vk("vkBeginCommandBuffer", e))?;
+        record(command);
+        unsafe { self.device.end_command_buffer(command) }
+            .map_err(|e| Error::vk("vkEndCommandBuffer", e))?;
+        submission.fence = unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(|e| Error::vk("vkCreateFence", e))?;
+        let buffers = [command];
+        let submits = [vk::SubmitInfo::default().command_buffers(&buffers)];
+        let _queue_guard = self
+            .queue_lock
+            .lock()
+            .map_err(|_| Error::Internal("queue mutex poisoned".into()))?;
+        self.check_health()?;
+        submission.submitted_at = Instant::now();
+        // Do not wait after successful vkQueueSubmit. The event owns this pool
+        // and fence, independently of any subsequent submissions.
+        if let Err(err) = unsafe {
+            self.device
+                .queue_submit(self.queue, &submits, submission.fence)
+        } {
+            self.recover_submit_failure(err);
+            return Err(Error::vk("vkQueueSubmit", err));
+        }
+        submission.armed = true;
+        Ok(submission)
+    }
+
+    fn recover_native_wait_failure(&self, err: vk::Result) {
+        // device_wait_idle, if needed, must be synchronized with queue_submit.
+        // A poisoned lock does not establish completion; retain native backing.
+        match self.queue_lock.lock() {
+            Ok(_guard) => {
+                if self.may_destroy() {
+                    self.recover_submit_failure(err);
+                }
+            }
+            Err(_) => self.health.store(UNKNOWN, Ordering::Release),
+        }
+    }
+}
+
+impl NativeSubmission {
+    /// None means an actual unsignalled fence, not a host queue placeholder.
+    /// A zero-duration timeout performs vkGetFenceStatus; other durations use
+    /// vkWaitForFences with the exact (saturated) timeout.
+    pub(crate) fn observe(&mut self, timeout: Duration) -> Result<Option<Duration>> {
+        if !self.armed {
+            return Err(Error::Internal("native event already observed".into()));
+        }
+        if !self.ctx.may_destroy() {
+            self.armed = false;
+            return Err(Error::UnusableDevice);
+        }
+        let result = if timeout.is_zero() {
+            unsafe { self.ctx.device.get_fence_status(self.fence) }
+        } else {
+            match unsafe {
+                self.ctx.device.wait_for_fences(
+                    &[self.fence],
+                    true,
+                    u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX),
+                )
+            } {
+                Ok(()) => Ok(true),
+                Err(vk::Result::TIMEOUT) => Ok(false),
+                Err(err) => Err(err),
+            }
+        };
+        match result {
+            Ok(false) => Ok(None),
+            Ok(true) => {
+                self.armed = false;
+                Ok(Some(self.submitted_at.elapsed()))
+            }
+            Err(err) => {
+                self.ctx.recover_native_wait_failure(err);
+                self.armed = false;
+                Err(Error::vk(
+                    if timeout.is_zero() {
+                        "vkGetFenceStatus"
+                    } else {
+                        "vkWaitForFences"
+                    },
+                    err,
+                ))
+            }
+        }
+    }
+}
+impl Drop for NativeSubmission {
+    fn drop(&mut self) {
+        // This path covers early returns and panic unwinding as well as
+        // dropping an event before polling. It never frees in-flight handles.
+        while self.armed {
+            if !matches!(self.observe(Duration::MAX), Ok(None)) {
+                break;
+            }
+        }
+        if self.ctx.may_destroy() {
+            unsafe {
+                if self.fence != vk::Fence::null() {
+                    self.ctx.device.destroy_fence(self.fence, None);
+                }
+                self.ctx.device.destroy_command_pool(self.pool, None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_event_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires actual Vulkan ICD"]
+    fn actual_unsignalled_fence_observation_and_timeout() {
+        let index = std::env::var("AIXR_VULKAN_DEVICE").map_or(0, |v| v.parse().unwrap());
+        let ctx = Context::new(
+            AdapterSelector::Index(index),
+            AdapterPolicy::AnyVulkan,
+            crate::MemoryBudget::UNLIMITED,
+        )
+        .unwrap();
+        if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+            assert_eq!(ctx.info.kind, crate::AdapterKind::SoftwareCpu);
+        }
+        // An actual unsubmitted Vulkan fence is deterministically unsignalled.
+        // This exercises the same poll and timed-wait paths without depending
+        // on GPU kernel duration or introducing an illegal host-signalled event
+        // wait into a pending queue.
+        let pool = unsafe {
+            ctx.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(ctx.info.compute_queue_family.unwrap()),
+                None,
+            )
+        }
+        .unwrap();
+        let fence = unsafe {
+            ctx.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .unwrap();
+        let mut event = NativeSubmission {
+            ctx: ctx.clone(),
+            pool,
+            fence,
+            armed: true,
+            submitted_at: Instant::now(),
+        };
+        let polled = event.observe(Duration::ZERO);
+        let timed = event.observe(Duration::from_millis(1));
+        // This test owner was never submitted, so disarm BEFORE assertions.
+        event.armed = false;
+        assert!(matches!(polled, Ok(None)));
+        assert!(matches!(timed, Ok(None)));
+        drop(event);
+        // Then qualify a real submitted empty command list and actual fence.
+        let mut actual = ctx.submit_native(|_| {}).unwrap();
+        assert!(matches!(actual.observe(Duration::MAX), Ok(Some(_))));
+        drop(actual);
+        ctx.check_health().unwrap();
     }
 }

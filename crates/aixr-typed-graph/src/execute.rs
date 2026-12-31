@@ -328,6 +328,72 @@ fn scatter_plan(
         _ => return Err(mismatch()),
     })
 }
+fn select(cond: &BoolTensor, a: &Value, b: &Value) -> Result<Value> {
+    let shape = crate::validate::broadcast(
+        &crate::validate::broadcast(cond.shape(), a.shape())?,
+        b.shape(),
+    )?;
+    fn logical_broadcast(input: &[usize], output: &[usize]) -> Result<aixr_core::Layout> {
+        let base = aixr_core::Layout::contiguous(input)?;
+        let mut strides = vec![0; output.len()];
+        let pad = output.len() - input.len();
+        for (i, &extent) in input.iter().enumerate() {
+            if extent == output[pad + i] {
+                strides[pad + i] = base.strides()[i];
+            } else if extent != 1 {
+                return Err(bad("select broadcast mismatch"));
+            }
+        }
+        Ok(aixr_core::Layout::new(
+            output,
+            &strides,
+            0,
+            aixr_core::Layout::checked_numel(input)?,
+        )?)
+    }
+    let c = cond.to_vec()?;
+    let cl = logical_broadcast(cond.shape(), &shape)?;
+    let al = logical_broadcast(a.shape(), &shape)?;
+    let bl = logical_broadcast(b.shape(), &shape)?;
+    let count = aixr_core::Layout::checked_numel(&shape)?;
+    macro_rules! choose {
+        ($l:ident,$r:ident,$read:ident) => {{
+            let left = $l.$read()?;
+            let right = $r.$read()?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(count)
+                .map_err(|_| bad("select allocation failed"))?;
+            for (cidx, (aidx, bidx)) in cl
+                .logical_offsets()
+                .zip(al.logical_offsets().zip(bl.logical_offsets()))
+            {
+                out.push(if c[cidx] { left[aidx] } else { right[bidx] });
+            }
+            out
+        }};
+    }
+    Ok(match (a, b) {
+        (Value::Float(x), Value::Float(y)) if x.dtype() == y.dtype() => {
+            Value::Float(match x.dtype() {
+                aixr_core::DType::F32 => Tensor::from_f32(choose!(x, y, to_vec_f32), &shape)?,
+                aixr_core::DType::F64 => Tensor::from_f64(choose!(x, y, to_vec_f64), &shape)?,
+            })
+        }
+        (Value::I32(x), Value::I32(y)) => {
+            Value::I32(I32Tensor::from_vec(choose!(x, y, to_vec), &shape)?)
+        }
+        (Value::I64(x), Value::I64(y)) => {
+            Value::I64(I64Tensor::from_vec(choose!(x, y, to_vec), &shape)?)
+        }
+        (Value::U8(x), Value::U8(y)) => {
+            Value::U8(U8Tensor::from_vec(choose!(x, y, to_vec), &shape)?)
+        }
+        (Value::Bool(x), Value::Bool(y)) => {
+            Value::Bool(BoolTensor::from_vec(choose!(x, y, to_vec), &shape)?)
+        }
+        _ => return Err(mismatch()),
+    })
+}
 fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
     use Op::*;
     let a = args[0];
@@ -352,8 +418,25 @@ fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
                 crate::FloatUnary::Exp => ops::exp(a),
                 crate::FloatUnary::Log => ops::log(a),
                 crate::FloatUnary::Sqrt => ops::sqrt(a),
+                crate::FloatUnary::Sin => ops::sin(a),
+                crate::FloatUnary::Cos => ops::cos(a),
+                crate::FloatUnary::Tanh => ops::tanh(a),
+                crate::FloatUnary::Sigmoid => ops::sigmoid(a),
+                crate::FloatUnary::Softplus => ops::softplus(a),
             }?)
         }
+        FloatPowI { exponent } => Value::Float(ops::powi(floats(a)?, exponent)?),
+        FloatAssertFinite => {
+            let x = floats(a)?;
+            let invalid = x.first_non_finite();
+            if let Some(lane) = invalid {
+                return Err(bad(format!(
+                    "checked native finite guard failed at lane {lane}"
+                )));
+            }
+            a.clone()
+        }
+        Select => select(bools(a)?, args[1], args[2])?,
         FloatReduce { op, axis } => {
             let a = floats(a)?;
             let axes: Vec<_> = if let Some(i) = axis {

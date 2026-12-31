@@ -1,8 +1,8 @@
 //! Copy-only native text C ABI. C caller promises valid pointers/extents;
 //! this API cannot validate arbitrary non-null foreign pointers.
 mod worker;
-use aixr_text_session::{Budget, Limits, Sampling, Status};
-use aixr_tokenizer::EncodeSpecial;
+use aixr_text_session::{AdvancedSampling, Budget, Limits, Sampling, Status};
+use aixr_tokenizer::{DecodeSpecial, EncodeSpecial};
 use std::{
     collections::BTreeMap,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -339,13 +339,23 @@ pub unsafe extern "C" fn aixr_text_model_open(
     limits: *const TextLimits,
     out: *mut u64,
 ) -> Code {
-    boundary(|| unsafe { open_model(bytes, len, read(limits)?, TextQueueLimits::default(), out) })
+    boundary(|| unsafe {
+        open_model(
+            bytes,
+            len,
+            read(limits)?,
+            TextQueueLimits::default(),
+            0,
+            out,
+        )
+    })
 }
 unsafe fn open_model(
     bytes: *const u8,
     len: usize,
     limits: TextLimits,
     queue: TextQueueLimits,
+    family: u32,
     out: *mut u64,
 ) -> Result<()> {
     if !valid(out, 1) {
@@ -359,7 +369,7 @@ unsafe fn open_model(
     }
     let data = unsafe { copy_in(bytes, len, limits.max_model_bytes as usize) }?;
     let id = r.next()?;
-    let worker = Worker::spawn(data, limits, native)?;
+    let worker = Worker::spawn(data, limits, native, family)?;
     r.models.insert(id, worker);
     unsafe { write(out, id) }
 }
@@ -379,7 +389,7 @@ pub unsafe extern "C" fn aixr_text_model_open_scheduled(
     queue: *const TextQueueLimits,
     out: *mut u64,
 ) -> Code {
-    boundary(|| unsafe { open_model(bytes, len, read(limits)?, read(queue)?, out) })
+    boundary(|| unsafe { open_model(bytes, len, read(limits)?, read(queue)?, 0, out) })
 }
 /// # Safety
 /// Caller supplies a writable non-overlapping tick output.
@@ -603,3 +613,249 @@ getter!(aixr_text_session_tokens, u32, Tokens, Tokens);
 getter!(aixr_text_session_logits, f32, Logits, Logits);
 getter!(aixr_text_session_bytes, u8, Bytes, Bytes);
 getter!(aixr_text_session_checkpoint, u8, Checkpoint, Bytes);
+
+/// Open a model in an explicitly selected architecture/tokenizer family.
+/// Family 0 custom; 1 Llama scored SPM; 2 Llama ranked byte BPE; 3 Qwen2 ranked byte BPE.
+/// # Safety
+/// Caller supplies readable bytes, limits, queue limits and writable handle.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_model_open_family(
+    bytes: *const u8,
+    len: usize,
+    family: u32,
+    limits: *const TextLimits,
+    queue: *const TextQueueLimits,
+    out: *mut u64,
+) -> Code {
+    boundary(|| unsafe {
+        if family > 3 {
+            return Err(Code::Invalid);
+        }
+        open_model(bytes, len, read(limits)?, read(queue)?, family, out)
+    })
+}
+
+getter!(
+    aixr_text_session_checkpoint_native,
+    u8,
+    NativeCheckpoint,
+    Bytes
+);
+
+/// Explicit trusted native state (NOT legacy replay verified).
+/// # Safety
+/// Caller provides readable checkpoint bytes and writable handle output.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_session_restore_native(
+    model: u64,
+    data: *const u8,
+    len: usize,
+    out: *mut u64,
+) -> Code {
+    boundary(|| {
+        if !valid(out, 1) {
+            return Err(Code::Invalid);
+        }
+        let mut r = lock()?;
+        let w = r.admit(model)?;
+        let checkpoint = unsafe { copy_in(data, len, w.limits.max_checkpoint_bytes as usize) }?;
+        let key = r.next()?;
+        unit(
+            r.model(model)?
+                .call(Command::RestoreNative { key, checkpoint })?,
+        )?;
+        r.sessions.insert(key, model);
+        unsafe { write(out, key) }
+    })
+}
+fn bool_arg(x: u32) -> Result<bool> {
+    match x {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Code::Invalid),
+    }
+}
+/// Query native tokenizer output without creating a decoder session.
+/// # Safety
+/// Caller supplies readable UTF-8 and valid nonoverlapping output extents.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_model_tokenize(
+    model: u64,
+    text: *const u8,
+    len: usize,
+    special: u32,
+    model_specials: u32,
+    out: *mut u32,
+    cap: usize,
+    required: *mut usize,
+) -> Code {
+    boundary(|| {
+        if !valid(out, cap) || !valid(required, 1) {
+            return Err(Code::Invalid);
+        }
+        let text = String::from_utf8(unsafe { copy_in(text, len, 1024 * 1024) }?)
+            .map_err(|_| Code::Invalid)?;
+        let r = lock()?;
+        let w = r.model(model)?;
+        let Reply::Tokens(ids) = w.call(Command::Encode {
+            text,
+            policy: policy(special)?,
+            model_specials: bool_arg(model_specials)?,
+        })?
+        else {
+            return Err(Code::Internal);
+        };
+        if ids.len() > w.limits.max_prompt_tokens as usize {
+            return Err(Code::Limit);
+        }
+        unsafe { copy_out(&ids, out, cap, required) }
+    })
+}
+/// Native raw byte rendering, optionally stripping one artificial prefix.
+/// # Safety
+/// Caller supplies readable token IDs and nonoverlapping output extents.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_model_detokenize(
+    model: u64,
+    tokens: *const u32,
+    count: usize,
+    special: u32,
+    strip_prefix: u32,
+    out: *mut u8,
+    cap: usize,
+    required: *mut usize,
+) -> Code {
+    boundary(|| {
+        if !valid(out, cap) || !valid(required, 1) {
+            return Err(Code::Invalid);
+        }
+        let r = lock()?;
+        let w = r.model(model)?;
+        let tokens = unsafe { copy_in(tokens, count, w.limits.max_prompt_tokens as usize) }?;
+        let policy = match special {
+            0 => DecodeSpecial::Render,
+            1 => DecodeSpecial::Skip,
+            2 => DecodeSpecial::Reject,
+            _ => return Err(Code::Invalid),
+        };
+        let Reply::Bytes(bytes) = w.call(Command::Decode {
+            tokens,
+            policy,
+            strip_prefix: bool_arg(strip_prefix)?,
+        })?
+        else {
+            return Err(Code::Internal);
+        };
+        if bytes.len() > w.limits.max_generated_bytes as usize {
+            return Err(Code::Limit);
+        }
+        unsafe { copy_out(&bytes, out, cap, required) }
+    })
+}
+
+/// Additive ABI v3 sampler chain. No existing C struct layout changed.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TextAdvancedSampling {
+    pub temperature: f64,
+    pub top_k: u64,
+    pub top_p: f64,
+    pub min_p: f64,
+    pub min_keep: u64,
+    pub last_n: u64,
+    pub repeat_penalty: f64,
+    pub frequency_penalty: f64,
+    pub presence_penalty: f64,
+    pub seed: u64,
+}
+impl TextAdvancedSampling {
+    fn native(self) -> Result<Sampling> {
+        let size = |n: u64| usize::try_from(n).map_err(|_| Code::Limit);
+        let s = Sampling::Advanced(AdvancedSampling {
+            temperature: self.temperature,
+            top_k: if self.top_k == 0 {
+                None
+            } else {
+                Some(size(self.top_k)?)
+            },
+            top_p: self.top_p,
+            min_p: self.min_p,
+            min_keep: size(self.min_keep)?,
+            last_n: size(self.last_n)?,
+            repeat_penalty: self.repeat_penalty,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            seed: self.seed,
+        });
+        s.validate().map_err(|_| Code::Invalid)?;
+        Ok(s)
+    }
+}
+/// # Safety
+/// Caller provides readable UTF-8, sampler configuration and writable output.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_session_start_text_advanced(
+    model: u64,
+    text: *const u8,
+    len: usize,
+    special: u32,
+    max_new: u64,
+    max_bytes: u64,
+    sampling: *const TextAdvancedSampling,
+    out: *mut u64,
+) -> Code {
+    boundary(|| {
+        if !valid(out, 1) {
+            return Err(Code::Invalid);
+        }
+        let mut r = lock()?;
+        let w = r.admit(model)?;
+        let budget = budget(w, max_new, max_bytes)?;
+        let text = String::from_utf8(unsafe { copy_in(text, len, 1024 * 1024) }?)
+            .map_err(|_| Code::Invalid)?;
+        let sampling = unsafe { read(sampling) }?.native()?;
+        let policy = policy(special)?;
+        let key = r.next()?;
+        unit(r.model(model)?.call(Command::Start {
+            key,
+            text,
+            policy,
+            budget,
+            sampling,
+        })?)?;
+        r.sessions.insert(key, model);
+        unsafe { write(out, key) }
+    })
+}
+/// # Safety
+/// Caller provides readable token IDs and sampler, writable output handle.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_session_start_tokens_advanced(
+    model: u64,
+    tokens: *const u32,
+    count: usize,
+    max_new: u64,
+    max_bytes: u64,
+    sampling: *const TextAdvancedSampling,
+    out: *mut u64,
+) -> Code {
+    boundary(|| {
+        if !valid(out, 1) {
+            return Err(Code::Invalid);
+        }
+        let mut r = lock()?;
+        let w = r.admit(model)?;
+        let budget = budget(w, max_new, max_bytes)?;
+        let tokens = unsafe { copy_in(tokens, count, w.limits.max_prompt_tokens as usize) }?;
+        let sampling = unsafe { read(sampling) }?.native()?;
+        let key = r.next()?;
+        unit(r.model(model)?.call(Command::StartTokens {
+            key,
+            tokens,
+            budget,
+            sampling,
+        })?)?;
+        r.sessions.insert(key, model);
+        unsafe { write(out, key) }
+    })
+}

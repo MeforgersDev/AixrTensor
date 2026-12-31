@@ -43,7 +43,7 @@ impl<'engine, 'data> Batch<'engine, 'data> {
         policy: aixr_tokenizer::EncodeSpecial,
         budget: Budget,
     ) -> Result<usize> {
-        let ids = self.engine.tokenizer.encode(text, policy)?;
+        let ids = self.engine.encode_text(text, policy)?;
         self.start_tokens(&ids, budget)
     }
     fn admission(&self, prompt_len: usize, budget: Budget) -> Result<(usize, usize)> {

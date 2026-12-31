@@ -773,3 +773,355 @@ fn typed_descriptor_rejections_and_legacy_float_api_contract() {
     );
     once(&calls);
 }
+
+#[test]
+fn negotiated_readonly_zero_copy_foreign_identity_and_thread_lifetime() {
+    let data = [1.5f64, -2.0, 3.25, 4., -0., 6.];
+    let raw = bytes64(&data);
+    let len = raw.len();
+    let (p, calls) = versioned(
+        raw,
+        vec![2, 3],
+        Some(vec![3, -1]),
+        f64type(),
+        16,
+        4,
+        FLAG_READ_ONLY,
+    );
+    let original = unsafe { (*p).dl_tensor };
+    let view = unsafe {
+        import_versioned_native(p, len, ImportLimits::default(), CopyMode::RequireNoCopy)
+    }
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let InteropTensor::Borrowed(b) = view.clone() else {
+        panic!("copied")
+    };
+    assert_eq!(b.plan().byte_offset, 16);
+    assert_eq!(b.plan().strides, [3, -1]);
+    assert_eq!(b.backing_bytes(), 48);
+    assert_eq!(b.logical_bytes(), 48);
+    assert_eq!(b.numel(), 6);
+    let expected = [3.25f64, -2., 1.5, 6., -0., 4.];
+    assert_eq!(
+        b.read_f64()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        expected.map(f64::to_bits)
+    );
+    let sum = (0..6)
+        .map(|i| b.get_f64(i).unwrap() * b.get_f64(i).unwrap())
+        .sum::<f64>();
+    assert_eq!(sum, expected.iter().map(|x| x * x).sum());
+    assert!(b.get_f64(6).is_err());
+    assert_eq!(b.get_f32(0).unwrap_err().kind, ErrorKind::UnsupportedDType);
+    let exported =
+        export_versioned_native(&view, ImportLimits::default(), CopyMode::RequireNoCopy).unwrap();
+    let p2 = exported.as_ptr();
+    unsafe {
+        assert_eq!((*p2).flags, FLAG_READ_ONLY);
+        assert_eq!((*p2).dl_tensor.data, original.data);
+        assert_eq!((*p2).dl_tensor.byte_offset, original.byte_offset);
+        assert_ne!((*p2).dl_tensor.shape, original.shape);
+        assert_ne!((*p2).dl_tensor.strides, original.strides);
+    }
+    let copy = export_versioned_native(&view, ImportLimits::default(), CopyMode::Copy).unwrap();
+    unsafe {
+        assert_eq!((*copy.as_ptr()).flags, FLAG_IS_COPIED);
+        assert_ne!((*copy.as_ptr()).dl_tensor.data, original.data);
+        (*copy.as_ptr()).dl_tensor.data.cast::<f64>().write(99.);
+    }
+    assert_eq!(b.get_f64(0).unwrap(), 3.25);
+    drop(copy);
+    let b2 = b.clone();
+    let thread = std::thread::spawn(move || {
+        assert_eq!(b2.read_f64().unwrap().len(), 6);
+        b2.get_f64(5).unwrap()
+    });
+    assert_eq!(thread.join().unwrap(), 4.);
+    drop(b);
+    drop(view);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let raw = exported.into_raw();
+    let rebound = unsafe {
+        import_versioned_native(raw, len, ImportLimits::default(), CopyMode::RequireNoCopy)
+    }
+    .unwrap();
+    assert!(rebound.is_borrowed());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // Last view released on a different thread; exactly one original callback.
+    std::thread::spawn(move || drop(rebound)).join().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+#[test]
+fn negotiation_strictness_and_exact_borrowed_dtypes() {
+    let lim = ImportLimits::default();
+    for (flags, mode, borrowed) in [
+        (0, CopyMode::PreferNoCopy, false),
+        (FLAG_READ_ONLY, CopyMode::Copy, false),
+        (FLAG_READ_ONLY, CopyMode::PreferNoCopy, true),
+        (
+            FLAG_READ_ONLY | FLAG_IS_COPIED,
+            CopyMode::PreferNoCopy,
+            true,
+        ),
+    ] {
+        let (p, calls) = versioned(
+            bytes32(&[1., 2.]),
+            vec![2],
+            Some(vec![1]),
+            f32type(),
+            0,
+            4,
+            flags,
+        );
+        let t = unsafe { import_versioned_native(p, 8, lim, mode) }.unwrap();
+        assert_eq!(t.is_borrowed(), borrowed);
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(!borrowed));
+        if !borrowed {
+            assert!(
+                matches!(export_versioned_native(&t,lim,CopyMode::RequireNoCopy),Err(e) if e.kind==ErrorKind::CopyRequired)
+            );
+        }
+        drop(t);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    for flags in [0, FLAG_IS_COPIED, FLAG_READ_ONLY | FLAG_IS_COPIED] {
+        let (p, calls) = versioned(
+            bytes32(&[1.]),
+            vec![1],
+            Some(vec![1]),
+            f32type(),
+            0,
+            4,
+            flags,
+        );
+        assert!(
+            matches!(unsafe{import_versioned_native(p,4,lim,CopyMode::RequireNoCopy)},Err(e) if e.kind==ErrorKind::CopyRequired)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    let vals = [
+        i64::MIN,
+        i64::MAX,
+        9_007_199_254_740_993,
+        -9_007_199_254_740_993,
+    ];
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let (p, calls) = versioned(
+        bytes,
+        vec![2, 2],
+        Some(vec![2, -1]),
+        DLPackDType::I64.abi(),
+        8,
+        4,
+        FLAG_READ_ONLY,
+    );
+    let t = unsafe { import_versioned_native(p, 32, lim, CopyMode::RequireNoCopy) }.unwrap();
+    let InteropTensor::Borrowed(v) = t else {
+        panic!("copied")
+    };
+    assert_eq!(v.read_i64().unwrap(), [vals[1], vals[0], vals[3], vals[2]]);
+    assert_eq!(v.get_i64(3).unwrap(), vals[2]);
+    drop(v);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for (dtype, bytes, shape, strides, offset, extent) in [
+        (DLPackDType::Bool, vec![1, 0, 2], vec![3], vec![1], 0, 3),
+        (DLPackDType::U8, vec![1, 2], vec![2], vec![-1], 0, 2),
+    ] {
+        let (p, calls) = versioned(
+            bytes,
+            shape,
+            Some(strides),
+            dtype.abi(),
+            offset,
+            4,
+            FLAG_READ_ONLY,
+        );
+        assert!(
+            unsafe { import_versioned_native(p, extent, lim, CopyMode::RequireNoCopy) }.is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    for (dtype, bytes) in [
+        (DLPackDType::Bool, vec![0, 1]),
+        (DLPackDType::U8, vec![0, 255]),
+    ] {
+        let (p, calls) = versioned(
+            bytes,
+            vec![3, 2],
+            Some(vec![0, 1]),
+            dtype.abi(),
+            0,
+            4,
+            FLAG_READ_ONLY,
+        );
+        let t = unsafe { import_versioned_native(p, 2, lim, CopyMode::RequireNoCopy) }.unwrap();
+        let InteropTensor::Borrowed(v) = t else {
+            panic!("copy")
+        };
+        if dtype == DLPackDType::Bool {
+            assert_eq!(v.read_bool8().unwrap(), [0, 1, 0, 1, 0, 1]);
+            assert!(v.get_bool(5).unwrap());
+        } else {
+            assert_eq!(v.read_u8().unwrap(), [0, 255, 0, 255, 0, 255]);
+        }
+        drop(v);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+#[test]
+fn borrowed_empty_scalar_unaligned_and_export_limits() {
+    let lim = ImportLimits::default();
+    let (p, calls) = versioned(
+        vec![],
+        vec![0, 3],
+        Some(vec![0, -1]),
+        f32type(),
+        0,
+        4,
+        FLAG_READ_ONLY,
+    );
+    let t = unsafe { import_versioned_native(p, 0, lim, CopyMode::RequireNoCopy) }.unwrap();
+    let e = export_versioned_native(&t, lim, CopyMode::RequireNoCopy).unwrap();
+    unsafe {
+        assert!((*e.as_ptr()).dl_tensor.data.is_null());
+    }
+    drop(t);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(e);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut raw = vec![0u8];
+    raw.extend_from_slice(&(-0f64).to_ne_bytes());
+    let (p, calls) = versioned(raw, vec![], None, f64type(), 1, 4, FLAG_READ_ONLY);
+    let t = unsafe { import_versioned_native(p, 9, lim, CopyMode::RequireNoCopy) }.unwrap();
+    let InteropTensor::Borrowed(v) = t.clone() else {
+        panic!("copy")
+    };
+    assert_eq!(v.get_f64(0).unwrap().to_bits(), (-0f64).to_bits());
+    assert!(export_versioned_native(
+        &t,
+        ImportLimits {
+            max_logical_bytes: 7,
+            ..lim
+        },
+        CopyMode::RequireNoCopy
+    )
+    .is_err());
+    drop(t);
+    drop(v);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+unsafe extern "C" fn reentrant_deleter(this: *mut DLManagedTensorVersioned) {
+    let mut out = 0;
+    // Acquire the same registry from inside producer callback; a retained
+    // registry lock would deadlock this actual native callback.
+    let code = unsafe { aixr_dlpack_tensor_is_borrowed(DlHandle { token: 0 }, &mut out) };
+    assert_eq!(code, ErrorKind::InvalidHandle as i32);
+    unsafe { delete_versioned(this) };
+}
+#[test]
+fn c_borrowed_registry_release_is_threadsafe_and_callback_reentrant() {
+    let n = 4096usize;
+    let data: Vec<f32> = (0..n).map(|i| i as f32).collect();
+    let (mut p, calls) = versioned(
+        bytes32(&data),
+        vec![n as i64],
+        Some(vec![1]),
+        f32type(),
+        0,
+        4,
+        FLAG_READ_ONLY,
+    );
+    unsafe {
+        (*p).deleter = Some(reentrant_deleter);
+    }
+    let mut id = DlHandle::default();
+    assert_eq!(
+        unsafe {
+            aixr_dlpack_import_versioned(&mut p, n * 4, CopyMode::RequireNoCopy as i32, &mut id)
+        },
+        0
+    );
+    assert!(p.is_null());
+    let blocker = Arc::new(std::sync::Barrier::new(2));
+    let gate = blocker.clone();
+    let worker = std::thread::spawn(move || {
+        let mut out = vec![0f32; n];
+        let mut len = 0;
+        gate.wait();
+        let status = unsafe { aixr_dlpack_tensor_read_f32(id, out.as_mut_ptr(), n, &mut len) };
+        if status == 0 {
+            assert_eq!(len, n);
+            assert_eq!(out[0], 0.);
+            assert_eq!(out[n - 1], (n - 1) as f32);
+        } else {
+            assert_eq!(status, ErrorKind::InvalidHandle as i32);
+        }
+    });
+    blocker.wait();
+    assert_eq!(aixr_dlpack_tensor_release(id), 0);
+    worker.join().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut out = 1;
+    assert_eq!(
+        unsafe { aixr_dlpack_tensor_is_borrowed(id, &mut out) },
+        ErrorKind::InvalidHandle as i32
+    );
+    assert_eq!(out, 1); // no mutation on stale handle
+}
+
+#[test]
+fn borrowed_native_i32_and_f32_direct_scalar_exactness() {
+    let lim = ImportLimits::default();
+    let ints = [i32::MIN, 16_777_217, i32::MAX];
+    let payload = ints.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let (p, calls) = versioned(
+        payload,
+        vec![3],
+        Some(vec![-1]),
+        DLPackDType::I32.abi(),
+        8,
+        4,
+        FLAG_READ_ONLY,
+    );
+    let t = unsafe { import_versioned_native(p, 12, lim, CopyMode::RequireNoCopy) }.unwrap();
+    let InteropTensor::Borrowed(b) = t else {
+        panic!("copy")
+    };
+    assert_eq!(b.read_i32().unwrap(), [ints[2], ints[1], ints[0]]);
+    assert_eq!(b.get_i32(1).unwrap(), 16_777_217);
+    let NativeTensor::I32(native) = b.materialize().unwrap() else {
+        panic!("wrong dtype")
+    };
+    drop(b);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(native.to_vec().unwrap(), [ints[2], ints[1], ints[0]]);
+    let f = [
+        -0f32,
+        f32::INFINITY,
+        f32::from_bits(0x7fc0_1234),
+        f32::NEG_INFINITY,
+    ];
+    let (p, calls) = versioned(
+        bytes32(&f),
+        vec![4],
+        Some(vec![1]),
+        f32type(),
+        0,
+        4,
+        FLAG_READ_ONLY,
+    );
+    let t = unsafe { import_versioned_native(p, 16, lim, CopyMode::RequireNoCopy) }.unwrap();
+    let InteropTensor::Borrowed(b) = t else {
+        panic!("copy")
+    };
+    for (i, v) in f.iter().enumerate() {
+        assert_eq!(b.get_f32(i).unwrap().to_bits(), v.to_bits());
+    }
+    drop(b);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

@@ -27,3 +27,9 @@ cargo run --locked --release -p aixr-model-loader --example create_llama_fixture
 for file in "$tmp/untied.gguf" "$tmp/tied.gguf"; do
     cargo run --locked --release -p aixr-compact-decoder --example compare_llama_reference -- "$tmp/llama-token-ids" "$file" 1 3 4 3 5 7
 done
+cargo run --locked --release -p aixr-model-loader --example create_qwen2_fixture -- "$tmp/qwen2-untied.gguf"
+cargo run --locked --release -p aixr-model-loader --example create_qwen2_fixture -- "$tmp/qwen2-tied.gguf" tied
+for file in "$tmp/qwen2-untied.gguf" "$tmp/qwen2-tied.gguf"; do
+    cargo run --locked --release -p aixr-compact-decoder --example compare_llama_reference -- "$tmp/llama-token-ids" --qwen2 "$file" 1 3 4 3 5 7
+    cargo run --locked --release -p aixr-compact-decoder -- --qwen2-token-ids "$file" 1 3 4 3 5 7
+done

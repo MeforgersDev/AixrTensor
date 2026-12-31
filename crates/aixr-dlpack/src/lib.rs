@@ -1,9 +1,15 @@
 #![deny(unsafe_op_in_unsafe_fn)]
-//! Native CPU F32/F64/I32/I64/U8/Bool DLPack interop. All import/export operations are explicit
-//! independent copies; no mutable pointer to immutable AixrTensor storage escapes.
+//! Native CPU F32/F64/I32/I64/U8/Bool DLPack interop. Copy is the default.
+//! Opt-in read-only foreign backing is retained under an explicit unsafe contract. Independent
+//! copies never expose writable pointers to immutable AixrTensor storage.
 //! DLPack has no allocation-length field: the caller must supply a truthful
 //! readable backing extent and valid descriptor/data lifetimes.
 pub mod abi;
+mod borrowed;
+pub use borrowed::{
+    export_versioned_native, import_versioned_native, BorrowedTensor, BorrowedVersionedExport,
+    CopyMode, InteropTensor, NegotiatedVersionedExport,
+};
 mod c_api;
 mod error;
 mod export;

@@ -1,0 +1,8 @@
+[package]
+name = "aixr-collective"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded native CPU rank collectives with explicit lifetime and failure"
+[dependencies]
+aixr-core = { path = "../aixr-core" }

@@ -110,3 +110,23 @@ by the conformance test. tiktoken ranks concatenated byte payloads,
 whereas this crate requires explicit pair rules; alternative derivations
 can therefore differ outside these fixtures. No general tiktoken model
 or tokenizer compatibility claim. No external crate dependency in runtime.
+
+## Strict standard GGUF tokenizers (native)
+The explicit `from_llama_gguf` path implements scored Llama/SentencePiece-BPE
+merges over UTF-8 symbols, metaspace, complete 256-byte fallback, and typed
+BOS/EOS/UNK/PAD/EOT/EOM metadata. `from_gpt2_gguf` implements the reversible
+GPT-2 byte alphabet, ranked native heap merges and Unicode-category lexeme
+scanning for named GPT-2 (`gpt-2`), Llama3 and Qwen2 pretokenizers. It uses the
+pinned Rust Unicode category table (1.1.0), not another tensor/tokenizer runtime.
+Llama3's whole-lexeme token lookup is explicit. These paths use strict bounded
+metadata, vocabulary and work limits. The custom BPE constructor remains
+unchanged in behavior. `encode` never injects tokens; explicit
+`encode_with_model_specials` applies metadata flags. `DecodeSpecial` governs
+raw rendering, skipping or rejection. `detokenize` can strip the artificial
+initial SPM prefix. Split UTF-8 is returned as bytes, not silently replaced.
+Unknown normalization, user-defined/unused token types, unsupported pretokenizer
+patterns, malformed maps/ranks and missing byte fallback are rejected.
+Chat templates are metadata only, never executed. This is a strict supported
+subset, not production vocabulary compatibility in general. The optional
+`tests/reference/run_llama_spm.sh` uses actual pinned llama.cpp with five
+independently generated GGUF fixtures; no upstream implementation is embedded.

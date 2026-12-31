@@ -54,8 +54,9 @@ fn eligible(node: &Node, constants: &ConstantLookup<'_>) -> bool {
     use Operation::*;
     match node.op {
         Add | Sub | Mul | Div | Matmul | Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Tanh
-        | Softmax => true,
-        Sum | Mean | Max | Min => node
+        | Softmax | Maximum | Minimum | Equal | Greater | Silu | Clamp | LogSoftmax | Concat
+        | Stack => true,
+        Sum | Mean | Max | Min | LogSumExp => node
             .attrs
             .axes
             .as_ref()

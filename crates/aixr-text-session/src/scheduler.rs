@@ -124,7 +124,7 @@ impl<'e, 'd> Scheduler<'e, 'd> {
         budget: Budget,
         sampling: Sampling,
     ) -> Result<SequenceId> {
-        let ids = self.engine.tokenizer().encode(text, policy)?;
+        let ids = self.engine.encode_text(text, policy)?;
         self.start_tokens(&ids, budget, sampling)
     }
     /// Validate aggregate reservation before deterministic checkpoint replay.
@@ -133,6 +133,15 @@ impl<'e, 'd> Scheduler<'e, 'd> {
         let session = self.engine.restore_checked(checkpoint, |np, budget| {
             self.admission(np, budget).map(|_| ())
         })?;
+        let reservation = self.admission(session.prompt().len(), session.budget())?;
+        self.insert(session, reservation)
+    }
+    pub fn restore_native(&mut self, checkpoint: &[u8]) -> Result<SequenceId> {
+        let session = self
+            .engine
+            .restore_native_checked(checkpoint, |np, budget| {
+                self.admission(np, budget).map(|_| ())
+            })?;
         let reservation = self.admission(session.prompt().len(), session.budget())?;
         self.insert(session, reservation)
     }

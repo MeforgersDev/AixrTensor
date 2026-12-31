@@ -6,17 +6,17 @@ use aixr_core::DType;
 use std::ops::Range;
 
 #[derive(Debug)]
-enum Storage {
+pub(super) enum Storage {
     F32(Vec<f32>),
     F64(Vec<f64>),
 }
 #[derive(Debug)]
 pub struct ResidentRhs {
-    k: usize,
-    n: usize,
-    width: usize,
-    kernel: ResolvedKernel,
-    storage: Storage,
+    pub(super) k: usize,
+    pub(super) n: usize,
+    pub(super) width: usize,
+    pub(super) kernel: ResolvedKernel,
+    pub(super) storage: Storage,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResidentTileStats {
@@ -24,8 +24,10 @@ pub struct ResidentTileStats {
     /// Number of actual four-row vector microtiles (counts one B panel load per K).
     pub multirow_blocks: usize,
     pub scalar_elements: usize,
+    /// Number of actual row-group K panels executed in the blocked path.
+    pub k_panels: usize,
 }
-fn mul(a: usize, b: usize) -> Result<usize> {
+pub(super) fn mul(a: usize, b: usize) -> Result<usize> {
     a.checked_mul(b).ok_or(CpuError::Overflow)
 }
 fn pack<T: Copy + Default>(
@@ -171,7 +173,7 @@ impl ResidentRhs {
         }
     }
 }
-fn check(cancelled: &mut impl FnMut() -> bool) -> Result<()> {
+pub(super) fn check(cancelled: &mut impl FnMut() -> bool) -> Result<()> {
     if cancelled() {
         Err(CpuError::Cancelled)
     } else {

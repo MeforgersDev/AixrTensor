@@ -1,0 +1,147 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "typed_i64_arithmetic.glsl"
+// Int64 is optional. This distinct SPIR-V module is never constructed by a
+// device that did not advertise and enable shaderInt64. Storage remains
+// explicitly two native u32 words per logical I64, low word then high word.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X {uint words[];} x;
+layout(set=0,binding=1,std430) readonly buffer Y {uint words[];} y;
+layout(set=0,binding=2,std430) writeonly buffer Z {uint words[];} z;
+layout(set=0,binding=3,std430) buffer Status {uint flags;} status;
+layout(set=0,binding=4,std430) readonly buffer Params {uint words[];} params;
+uint64_t x64(uint i) {return uint64_t(x.words[2u*i])|(uint64_t(x.words[2u*i+1u])<<32);}
+uint64_t y64(uint i) {return uint64_t(y.words[2u*i])|(uint64_t(y.words[2u*i+1u])<<32);}
+void write64(uint i,uint64_t v) {z.words[2u*i]=uint(v);z.words[2u*i+1u]=uint(v>>32);}
+void fail(uint failure) {if(failure!=0u) atomicOr(status.flags,failure);}
+
+void matrix(uint i,uint policy,uint rank) {
+    uint m=params.words[5],n=params.words[6],k=params.words[7];
+    uint col=i%n,row=(i/n)%m,batch=i/n/m;
+    uint ai=0u,bi=0u;
+    for(uint axis=0u;axis<rank;axis++) {
+        uint base=8u+3u*axis,dim=params.words[base],coord=batch%dim;
+        batch/=dim;
+        ai+=coord*params.words[base+1u];
+        bi+=coord*params.words[base+2u];
+    }
+    uint64_t sum=ZERO64;
+    uint failure=0u;
+    for(uint p=0u;p<k;p++) {
+        uint64_t product=signed_math64(2u,x64(ai+row*k+p),y64(bi+p*n+col),policy,failure);
+        sum=signed_math64(0u,sum,product,policy,failure);
+    }
+    write64(i,sum); fail(failure);
+}
+
+void reduce64(uint i) {
+    uint width=params.words[2],op=params.words[3],policy=params.words[4],rank=params.words[5];
+    uint offset_base=0u,position=i;
+    for(uint axis=0;axis<rank;axis++) {
+        uint p=6u+3u*axis;
+        if(params.words[p+2u]==0u) {
+            uint dim=params.words[p];
+            offset_base+=(position%dim)*params.words[p+1u];
+            position/=dim;
+        }
+    }
+    uint64_t acc=op==0u?ZERO64:op==1u?ONE64:op==2u?MAX64:MIN64;
+    uint math_op=op==0u?0u:op==1u?2u:op==2u?5u:6u;
+    uint failure=0u;
+    for(uint term=0;term<width;term++) {
+        uint offset=offset_base,selected=term;
+        for(uint axis=0;axis<rank;axis++) {
+            uint p=6u+3u*axis;
+            if(params.words[p+2u]!=0u) {
+                uint dim=params.words[p];
+                offset+=(selected%dim)*params.words[p+1u];
+                selected/=dim;
+            }
+        }
+        acc=signed_math64(math_op,acc,x64(offset),policy,failure);
+    }
+    write64(i,acc);fail(failure);
+}
+bool valid_id(uint64_t id,uint width) {return id<uint64_t(width);}
+void gather_value(uint out_index,uint address,uint dtype) {
+    if(dtype==3u) write64(out_index,x64(address));
+    else z.words[out_index]=x.words[address];
+}
+// Same-rank gather (op 30): output shape = index shape. The actual I64
+// index replaces a single axis; every other output coordinate is unchanged.
+void gather_same(uint i,uint rank,uint dtype) {
+    uint axis=params.words[5],offset=0u,position=i;
+    for(uint k=0u;k<rank;k++){
+        uint p=6u+3u*k,dim=params.words[p],coord=position%dim;
+        position/=dim;
+        if(rank-1u-k==axis){
+            uint64_t id=y64(i);
+            if(!valid_id(id,params.words[p+2u])) {fail(4u);return;}
+            offset+=uint(id)*params.words[p+1u];
+        } else offset+=coord*params.words[p+1u];
+    }
+    gather_value(i,offset,dtype);
+}
+// Axis gather (op 31): output prefix + full index tensor shape + suffix.
+// If the output is empty but indices are supplied, validation-only lanes
+// still check every index exactly as the native CPU contract requires.
+void gather_axis(uint i,uint dtype) {
+    uint index_count=params.words[5],width=params.words[6],block=params.words[7],validate_only=params.words[8];
+    uint query=validate_only!=0u?i:(i/block)%index_count;
+    uint64_t id=y64(query);
+    if(!valid_id(id,width)){fail(4u);return;}
+    if(validate_only!=0u){z.words[i]=0u;return;}
+    uint prefix=(i/block)/index_count;
+    gather_value(i,(prefix*width+uint(id))*block+i%block,dtype);
+}
+// Coordinate gather (op 32): batch prefix + tuple dimensions + suffix.
+void gather_nd(uint i,uint dtype) {
+    uint tuple=params.words[5],batch_rank=params.words[6],block=params.words[7],validate_only=params.words[8];
+    uint query=validate_only!=0u?i:i/block;
+    uint offset=0u;
+    for(uint t=0u;t<tuple;t++) {
+        uint p=9u+2u*t,width=params.words[p];
+        uint64_t id=y64(query*tuple+t);
+        if(!valid_id(id,width)){fail(4u);return;}
+        if(validate_only==0u) offset+=uint(id)*params.words[p+1u];
+    }
+    if(validate_only!=0u){z.words[i]=0u;return;}
+    uint p=9u+2u*tuple;
+    for(uint k=0;k<batch_rank;k++) {
+        uint dim=params.words[p+3u*k],query_stride=params.words[p+3u*k+1u];
+        uint coord=(query/query_stride)%dim;
+        offset+=coord*params.words[p+3u*k+2u];
+    }
+    gather_value(i,offset+i%block,dtype);
+}
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=params.words[0]) return;
+    uint op=params.words[1],policy=params.words[2],dtype=params.words[3],rank=params.words[4];
+    if(op==20u) {matrix(i,policy,rank);return;}
+    if(op==26u) {reduce64(i);return;}
+    if(op==30u) {gather_same(i,rank,dtype);return;}
+    if(op==31u) {gather_axis(i,dtype);return;}
+    if(op==32u) {gather_nd(i,dtype);return;}
+    uint ai=op==25u?params.words[5u+3u*rank]:0u,bi=0u,position=i;
+    for(uint k=0u;k<rank;k++) {
+        uint base=5u+3u*k,dim=params.words[base],coord=position%dim;
+        position/=dim;
+        ai+=coord*params.words[base+1u];
+        bi+=coord*params.words[base+2u];
+    }
+    // Widen from canonical Bool/U8 or I32 with explicit sign extension.
+    if(op==27u) {
+        uint a=x.words[ai];
+        write64(i,dtype==0u?uint64_t(int64_t(int(a))):uint64_t(a));
+        return;
+    }
+    uint64_t a=x64(ai),b=y64(bi);uint failure=0u;
+    if(op<=8u) write64(i,signed_math64(op,a,b,policy,failure));
+    else if(op<=14u) z.words[i]=uint(compare64(op,a,b));
+    else if(op==23u) z.words[i]=uint(a!=ZERO64);
+    else if(op==28u || op==29u) z.words[i]=uint(narrow64(a,op==28u?0u:1u,policy,failure));
+    else if(op==19u || op==25u) write64(i,a);
+    fail(failure);
+}

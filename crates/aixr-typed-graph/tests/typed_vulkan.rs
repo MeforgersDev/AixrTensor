@@ -106,7 +106,7 @@ fn typed_graph_exact_cpu_and_independent_oracles_and_real_resident_counters() {
 
 #[test]
 #[ignore = "requires real Vulkan ICD"]
-fn reject_unsupported_dead_nodes_i64_and_widening_budget_before_device_traffic() {
+fn reject_unsupported_dead_nodes_i64_capability_and_widening_budget_before_device_traffic() {
     let gpu = backend();
     let (mut g, external) = fixture();
     let l = Limits::default();
@@ -123,7 +123,7 @@ fn reject_unsupported_dead_nodes_i64_and_widening_budget_before_device_traffic()
     // Even a dead unsupported node cannot silently execute CPU code.
     g.nodes.push(
         serde_json::from_value(
-            json!({"id":"dead_permute","inputs":["a"],"op":{"kind":"permute","axes":[0,2,1]}}),
+            json!({"id":"dead_concat","inputs":["a","a"],"op":{"kind":"concat","axis":0}}),
         )
         .unwrap(),
     );
@@ -138,10 +138,15 @@ fn reject_unsupported_dead_nodes_i64_and_widening_budget_before_device_traffic()
         "inputs":[{"id":"x","dtype":"i64","shape":[1],"constant":{"dtype":"i64","values":[9007199254740993i64]}}],
         "nodes":[],"outputs":["x"]
     }));
-    assert!(execute_vulkan(&i64_g, &TensorSet::new(), &l, &gpu, 4096)
+    let cap = if gpu.info().shader_int64 { 7 } else { 4096 };
+    let error = execute_vulkan(&i64_g, &TensorSet::new(), &l, &gpu, cap)
         .unwrap_err()
-        .to_string()
-        .contains("I64"));
+        .to_string();
+    assert!(error.contains(if gpu.info().shader_int64 {
+        "resident word admission"
+    } else {
+        "I64"
+    }));
     assert_eq!(gpu.stats(), before);
     let f64_g = graph(json!({
         "version":1,

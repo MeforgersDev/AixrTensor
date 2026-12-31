@@ -59,6 +59,24 @@ pub(crate) trait GraphBackend: Send + Sync {
     fn preserves_inline(&self) -> bool {
         false
     }
+    #[cfg(feature = "vulkan")]
+    fn typed_preflight(
+        &self,
+        _graph: &aixr_typed_graph::ValidatedGraph,
+        _max_resident_bytes: u64,
+    ) -> Result<u64> {
+        Err(Error::UnsupportedDevice("not a typed Vulkan device".into()))
+    }
+    #[cfg(feature = "vulkan")]
+    fn dispatch_typed(
+        &self,
+        _graph: &aixr_typed_graph::ValidatedGraph,
+        _external: &aixr_typed_graph::TensorSet,
+        _max_resident_bytes: u64,
+        _cancel: &aixr_typed_graph::CancellationToken,
+    ) -> Result<(aixr_typed_graph::ExecutionReport, crate::TypedVulkanTrace)> {
+        Err(Error::UnsupportedDevice("not a typed Vulkan device".into()))
+    }
     fn vulkan_statistics(&self) -> Result<Vec<VulkanContextStats>> {
         Err(Error::UnsupportedDevice("not a Vulkan device".into()))
     }
@@ -103,6 +121,7 @@ fn adapter_info(i: aixr_vulkan::DeviceInfo) -> VulkanAdapterInfo {
         physical_gpu: i.kind.is_physical_gpu(),
         software_cpu: i.kind == aixr_vulkan::AdapterKind::SoftwareCpu,
         compute_queue: i.compute_queue_family.is_some(),
+        shader_int64: i.shader_int64,
         memory_heaps: i
             .memory_heaps
             .iter()
@@ -292,13 +311,13 @@ impl NativeVulkan {
             wake: std::sync::Condvar::new(),
         })
     }
-    fn acquire(&self, cancel: &JobCancellation) -> Result<Option<ContextLease<'_>>> {
+    fn acquire(&self, cancelled: impl Fn() -> bool) -> Result<Option<ContextLease<'_>>> {
         let mut free = self
             .available
             .lock()
             .map_err(|_| Error::Internal("Vulkan context lease lock poisoned"))?;
         loop {
-            if cancel.requested() {
+            if cancelled() {
                 return Ok(None);
             }
             if let Some(index) = free.pop() {
@@ -368,7 +387,7 @@ impl GraphBackend for NativeVulkan {
         cancel: &JobCancellation,
     ) -> Result<DispatchOutcome> {
         use aixr_graph::vulkan::{JobStatus, SessionState};
-        let Some(lease) = self.acquire(cancel)? else {
+        let Some(lease) = self.acquire(|| cancel.requested())? else {
             return Ok(DispatchOutcome {
                 cpu_arena: None,
                 report: None,
@@ -437,6 +456,73 @@ impl GraphBackend for NativeVulkan {
             failure,
             cancelled: job.status == JobStatus::Cancelled,
         })
+    }
+    fn typed_preflight(
+        &self,
+        graph: &aixr_typed_graph::ValidatedGraph,
+        max_resident_bytes: u64,
+    ) -> Result<u64> {
+        // Every registered context shares adapter identity and device
+        // capabilities. Validate each, so a terminal context cannot be
+        // silently treated as ready during new session admission.
+        let mut estimate = None;
+        for context in &self.contexts {
+            let n = context
+                .validate_typed(graph, max_resident_bytes)
+                .map_err(graph_error)?;
+            if estimate.is_some_and(|v| v != n) {
+                return Err(Error::Internal(
+                    "registered typed contexts disagree on preflight",
+                ));
+            }
+            estimate = Some(n);
+        }
+        estimate.ok_or(Error::Internal("registered Vulkan context pool empty"))
+    }
+    fn dispatch_typed(
+        &self,
+        graph: &aixr_typed_graph::ValidatedGraph,
+        external: &aixr_typed_graph::TensorSet,
+        max_resident_bytes: u64,
+        cancel: &aixr_typed_graph::CancellationToken,
+    ) -> Result<(aixr_typed_graph::ExecutionReport, crate::TypedVulkanTrace)> {
+        let lease = self
+            .acquire(|| cancel.is_cancelled())?
+            .ok_or_else(|| Error::GraphExecution("typed Vulkan cancelled".into()))?;
+        let (id, report) = self.contexts[lease.index]
+            .run_typed(graph, external, max_resident_bytes, cancel)
+            .map_err(graph_error)?;
+        if report.fallback_used
+            || report.device != "vulkan:typed_native"
+            || report.adapter_name != self.adapter.name
+            || report.adapter_kind != self.adapter.kind
+            || report.adapter_uuid != uuid_bytes(&self.adapter.uuid)?
+        {
+            return Err(Error::Internal(
+                "typed Vulkan returned unexpected backend identity",
+            ));
+        }
+        let trace = crate::TypedVulkanTrace {
+            adapter: self.adapter.clone(),
+            context_index: lease.index,
+            context_job_id: id,
+            admitted_resident_word_bytes: report.admitted_resident_word_bytes,
+            dispatches: report.stats.dispatches,
+            tensor_upload_bytes: report.stats.tensor_upload_bytes,
+            parameter_upload_bytes: report.stats.parameter_upload_bytes,
+            download_bytes: report.stats.download_bytes,
+            validation_download_bytes: report.stats.validation_download_bytes,
+            submissions: report.stats.submissions,
+        };
+        let execution = aixr_typed_graph::ExecutionReport {
+            device: report.device,
+            fallback_used: report.fallback_used,
+            executed_nodes: report.executed_nodes,
+            validated_logical_bytes: report.validated_logical_bytes,
+            validated_scalar_work: report.validated_scalar_work,
+            outputs: report.outputs,
+        };
+        Ok((execution, trace))
     }
     fn clear_vulkan_cache(&self) -> Result<()> {
         for context in &self.contexts {

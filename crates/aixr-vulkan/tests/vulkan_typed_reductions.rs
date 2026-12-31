@@ -120,6 +120,7 @@ fn oracle(
 fn unpack(gpu: &VulkanBackend, t: &GpuTypedTensor) -> Vec<i128> {
     match gpu.download_typed(t).unwrap() {
         V::I32(v) => v.into_iter().map(i128::from).collect(),
+        V::I64(v) => v.into_iter().map(i128::from).collect(),
         V::U8(v) => v.into_iter().map(i128::from).collect(),
         V::Bool(v) => v.into_iter().map(i128::from).collect(),
     }

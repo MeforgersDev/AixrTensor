@@ -20,6 +20,7 @@ pub enum ErrorKind {
     Native = 16,
     Panic = 17,
     InvalidData = 18,
+    CopyRequired = 19,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {

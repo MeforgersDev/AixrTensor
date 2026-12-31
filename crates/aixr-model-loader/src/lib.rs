@@ -5,7 +5,7 @@ use aixr_gguf::{Gguf, Type, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
 mod llama;
-pub use llama::{llama_layout, LlamaLayout};
+pub use llama::{llama_layout, qwen2_layout, LlamaLayout};
 
 #[derive(Debug)]
 pub enum Error {

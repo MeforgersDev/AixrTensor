@@ -114,3 +114,17 @@ decoder replay. Sessions still have scoped IDs and can be stepped explicitly,
 cancelled, checkpointed or released with the original ABI functions. Terminal
 sequences retain their reservation until release. Calls remain synchronous
 on the model worker; this is not fused device batching.
+
+## Additive ABI v3
+Existing v1/v2 struct layouts and functions remain compatible. Explicit
+`aixr_text_model_open_family`: custom (0), Llama scored SPM (1), Llama ranked
+BPE (2), Qwen2 ranked BPE (3). Model tokenize/detokenize return copied query-sized
+IDs/raw bytes and never create a native decoder session. Advanced sampling has
+its own struct and text/token start symbols; no existing sampling struct changed.
+`aixr_text_session_checkpoint_native` and
+`aixr_text_session_restore_native` explicitly select a trusted native KV/logit
+snapshot, not replay verification; data source trust remains caller responsibility.
+Existing `run_c_harness.sh` also generates original standard GGUF fixtures and
+drives all standard families via real compiled C callers. Optional
+`run_llama_reference.sh` compares those same C API logits against the actual
+independently built pinned llama.cpp native CPU implementation.

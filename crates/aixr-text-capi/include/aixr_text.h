@@ -1,12 +1,12 @@
 #ifndef AIXR_TEXT_H
 #define AIXR_TEXT_H
-#define AIXR_TEXT_ABI_VERSION 2
+#define AIXR_TEXT_ABI_VERSION 3
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* ABI v2 (v1 entry points remain ABI compatible). Caller promises valid aligned readable/writable extents,
+/* ABI v3 (v1 and v2 entry points remain ABI compatible). Caller promises valid aligned readable/writable extents,
  * nonoverlapping outputs, and no concurrent mutation. No returned borrowed
  * pointers. All model/input data is copied before the call returns. */
 typedef uint64_t aixr_text_handle;
@@ -32,6 +32,15 @@ typedef struct {
     double top_p;
     uint64_t seed;
 } aixr_text_sampling;
+typedef struct {
+    double temperature; uint64_t top_k; double top_p, min_p;
+    uint64_t min_keep, last_n;
+    double repeat_penalty, frequency_penalty, presence_penalty; uint64_t seed;
+} aixr_text_advanced_sampling;
+/* Chain: recent prompt+generated penalties then temperature, top-k, min-p,
+ * top-p, native PRNG draw. Additive v3 APIs; zero top_k disables it. */
+aixr_text_code aixr_text_session_start_text_advanced(aixr_text_handle model,const uint8_t *text,size_t len,uint32_t special,uint64_t max_new,uint64_t max_bytes,const aixr_text_advanced_sampling *sampling,aixr_text_handle *out);
+aixr_text_code aixr_text_session_start_tokens_advanced(aixr_text_handle model,const uint32_t *tokens,size_t count,uint64_t max_new,uint64_t max_bytes,const aixr_text_advanced_sampling *sampling,aixr_text_handle *out);
 /* Explicit per-model aggregate reservations. Defaults remain bounded. */
 typedef struct {
     uint64_t max_reserved_cache_bytes, max_reserved_dot_terms;
@@ -47,6 +56,9 @@ typedef struct {
 } aixr_text_usage;
 aixr_text_code aixr_text_default_queue_limits(aixr_text_queue_limits *out);
 aixr_text_code aixr_text_model_open_scheduled(const uint8_t *bytes,size_t len,const aixr_text_limits *limits,const aixr_text_queue_limits *queue,aixr_text_handle *out);
+enum { AIXR_TEXT_FAMILY_CUSTOM=0, AIXR_TEXT_FAMILY_LLAMA_SPM=1, AIXR_TEXT_FAMILY_LLAMA_BPE=2, AIXR_TEXT_FAMILY_QWEN2_BPE=3 };
+/* Explicit family selection; no fallback to another model/tokenizer dialect. */
+aixr_text_code aixr_text_model_open_family(const uint8_t *bytes,size_t len,uint32_t family,const aixr_text_limits *limits,const aixr_text_queue_limits *queue,aixr_text_handle *out);
 /* One native generation step from the FIFO runnable queue. Empty queue:
  * has_sequence=0. Per-sequence errors appear in result (session cancelled);
  * other sessions remain runnable. Cancel takes effect between calls.
@@ -72,6 +84,14 @@ aixr_text_code aixr_text_session_tokens(aixr_text_handle session,uint32_t *out,s
 aixr_text_code aixr_text_session_logits(aixr_text_handle session,float *out,size_t cap,size_t *required);
 aixr_text_code aixr_text_session_bytes(aixr_text_handle session,uint8_t *out,size_t cap,size_t *required);
 aixr_text_code aixr_text_session_checkpoint(aixr_text_handle session,uint8_t *out,size_t cap,size_t *required);
+/* Native snapshots: trust/authenticate the source independently. Legacy restore
+ * still replays and verifies history. Native restore does not execute prefill. */
+aixr_text_code aixr_text_session_checkpoint_native(aixr_text_handle session,uint8_t *out,size_t cap,size_t *required);
+aixr_text_code aixr_text_session_restore_native(aixr_text_handle model,const uint8_t *data,size_t len,aixr_text_handle *out);
+/* Native tokenizer without a decoder session. model_specials and strip_prefix: 0/1.
+ * Decode policy: 0 render, 1 skip, 2 reject. Returns raw bytes, not NUL-terminated. */
+aixr_text_code aixr_text_model_tokenize(aixr_text_handle model,const uint8_t *text,size_t len,uint32_t special,uint32_t model_specials,uint32_t *out,size_t cap,size_t *required);
+aixr_text_code aixr_text_model_detokenize(aixr_text_handle model,const uint32_t *tokens,size_t count,uint32_t special,uint32_t strip_prefix,uint8_t *out,size_t cap,size_t *required);
 #ifdef __cplusplus
 }
 #endif

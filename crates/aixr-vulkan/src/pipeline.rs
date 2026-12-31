@@ -23,6 +23,7 @@ pub(crate) enum Kernel {
     Pool2d,
     NormRowsAffine,
     TypedWords,
+    TypedI64,
     TypedReduce,
 }
 impl Kernel {
@@ -47,6 +48,7 @@ impl Kernel {
             Self::Pool2d => include_bytes!("../shaders/spv/pool2d.comp.spv"),
             Self::NormRowsAffine => include_bytes!("../shaders/spv/norm_rows_affine.comp.spv"),
             Self::TypedWords => include_bytes!("../shaders/spv/typed_words.comp.spv"),
+            Self::TypedI64 => include_bytes!("../shaders/spv/typed_i64.comp.spv"),
             Self::TypedReduce => include_bytes!("../shaders/spv/typed_reduce.comp.spv"),
         }
     }
@@ -56,7 +58,7 @@ impl Kernel {
             Self::QuantizedMatmul => 5,
             Self::ScatterAdd => 5,
             Self::Conv2d => 5,
-            Self::NormRowsAffine | Self::TypedWords | Self::TypedReduce => 5,
+            Self::NormRowsAffine | Self::TypedWords | Self::TypedReduce | Self::TypedI64 => 5,
             _ => 4,
         }
     }
@@ -197,10 +199,7 @@ impl Pipeline {
         Ok(result)
     }
 
-    pub(crate) fn descriptors<'a>(
-        &'a self,
-        allocations: &[&'a Allocation],
-    ) -> Result<Descriptors<'a>> {
+    pub(crate) fn descriptors(&self, allocations: &[&Allocation]) -> Result<Descriptors> {
         self.ctx.check_health()?;
         if allocations.len() != self.binding_count as usize {
             return Err(Error::Internal("kernel descriptor count mismatch".into()));
@@ -218,7 +217,7 @@ impl Pipeline {
         }
         .map_err(|e| Error::vk("vkCreateDescriptorPool", e))?;
         let mut desc = Descriptors {
-            ctx: &self.ctx,
+            ctx: self.ctx.clone(),
             pool,
             set: vk::DescriptorSet::null(),
         };
@@ -286,12 +285,12 @@ impl Drop for Pipeline {
         }
     }
 }
-pub(crate) struct Descriptors<'a> {
-    ctx: &'a Context,
+pub(crate) struct Descriptors {
+    ctx: Arc<Context>,
     pool: vk::DescriptorPool,
     pub(crate) set: vk::DescriptorSet,
 }
-impl Drop for Descriptors<'_> {
+impl Drop for Descriptors {
     fn drop(&mut self) {
         if self.ctx.may_destroy() {
             unsafe { self.ctx.device.destroy_descriptor_pool(self.pool, None) }

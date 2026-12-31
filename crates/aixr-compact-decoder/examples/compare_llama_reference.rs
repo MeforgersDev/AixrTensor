@@ -72,7 +72,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let binary = args
         .next()
         .ok_or("usage: compare_llama_reference REFERENCE_EXE MODEL TOKEN [TOKEN...]")?;
-    let path = args.next().ok_or("model path")?;
+    let first = args.next().ok_or("model path")?;
+    let qwen2 = first == "--qwen2";
+    let path = if qwen2 {
+        args.next().ok_or("model path")?
+    } else {
+        first
+    };
     let tokens = args
         .take(129)
         .map(|s| {
@@ -87,15 +93,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let limits = aixr_compact_decoder::Limits::default();
     let bytes = read_model(Path::new(&path), limits.loader.max_file_bytes)?;
-    let dense = aixr_model_loader::load_llama(&bytes, &limits.loader)?;
-    let native = aixr_compact_decoder::load_llama(&bytes, &limits)?;
+    let dense = if qwen2 {
+        None
+    } else {
+        Some(aixr_model_loader::load_llama(&bytes, &limits.loader)?)
+    };
+    let native = if qwen2 {
+        aixr_compact_decoder::load_qwen2(&bytes, &limits)?
+    } else {
+        aixr_compact_decoder::load_llama(&bytes, &limits)?
+    };
     // Keep this independent fixture checker bounded even though the native
     // loader can accept larger models. Upstream output is materialized below.
-    let vocab = dense.model.config().vocab;
+    let vocab = native.config().vocab;
     if vocab > 4096 {
         return Err("reference comparison vocabulary bound".into());
     }
-    let full = dense.model.prefill(&tokens)?;
+    let full = if let Some(dense) = dense {
+        Some(dense.model.prefill(&tokens)?)
+    } else {
+        None
+    };
     let step = native.session()?.append(&tokens)?;
     let output = std::process::Command::new(binary)
         .arg(path)
@@ -119,12 +137,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &ref_full,
         &ref_step,
     )?;
-    close("Aixr dense full vs actual llama.cpp full", &full, &ref_full)?;
+    if let Some(full) = &full {
+        close("Aixr dense full vs actual llama.cpp full", full, &ref_full)?;
+    }
     close(
         "Aixr compact incremental vs actual llama.cpp incremental",
         &step,
         &ref_step,
     )?;
-    close("Aixr dense full vs Aixr compact incremental", &full, &step)?;
+    if let Some(full) = &full {
+        close("Aixr dense full vs Aixr compact incremental", full, &step)?;
+    }
+    if qwen2 {
+        close(
+            "Aixr Qwen2 compact incremental vs actual llama.cpp full",
+            &step,
+            &ref_full,
+        )?;
+    }
     Ok(())
 }

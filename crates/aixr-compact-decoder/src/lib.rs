@@ -3,7 +3,9 @@
 mod execution;
 mod load;
 pub use execution::Session;
-pub use load::{load, load_allow_text_metadata, load_llama, Limits, Model, WeightReport};
+pub use load::{
+    load, load_allow_text_metadata, load_llama, load_qwen2, Limits, Model, WeightReport,
+};
 
 #[derive(Debug)]
 pub enum Error {
@@ -20,6 +22,7 @@ pub enum Error {
     InvalidToken(usize),
     Nonfinite,
     Rewind,
+    Snapshot(&'static str),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

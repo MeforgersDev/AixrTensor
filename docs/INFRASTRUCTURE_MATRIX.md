@@ -50,3 +50,21 @@ The detailed [W15 competitive gap audit](COMPETITOR_GAPS.md) and
 remaining scopes into ranked individual acceptance requirements. Scope
 overlaps are deliberate; source names and effort estimates are not
 counts of production-complete functions or performance equivalence.
+
+## W16 verified extensions and still-open boundaries
+
+W16 advances the paths above with actual single-queue native F32 event DAG
+and graph CLI, mapped staging/driver budget/cross-pool reclaim, strict
+capability-selective signed I64 and typed Runtime/C Vulkan routing, prepared
+CPU tuning and post-ops, direct compact Q/half execution, checked formula
+kernels/pass management, expanded static ONNX, standard Llama/Qwen2
+tokenizer/model paths and native KV snapshots, transactional F32 master
+training with loss scaling and compact projections, bounded indexed data
+streaming, local CPU rank collectives, SVD/pivot QR/min-norm least squares
+and explicit read-only foreign CPU DLPack no-copy. The older rows above are
+historical W15 baselines; current results and remaining acceptance gates
+are in [W16 milestone](MILESTONE_16.md) and
+[qualification record](competitive-audit/qualification.json).
+Device-wide typed async, general backend/IR integration, real half graph
+training, production model coverage, distributed physical rank traffic,
+writable/GPU zero-copy and Windows native C qualification are still open.
