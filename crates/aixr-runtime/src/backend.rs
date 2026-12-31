@@ -1,6 +1,8 @@
 //! Internal strict native dispatch boundary. Each registered Vulkan job uses its
 //! own synchronous graph context because the graph executor owns that context.
-use crate::{Error, Result, VulkanAdapterInfo, VulkanDeviceConfig, VulkanExecutionTrace};
+#[cfg(feature = "vulkan")]
+use crate::VulkanDeviceConfig;
+use crate::{Error, Result, VulkanAdapterInfo, VulkanExecutionTrace};
 use aixr_graph::schema::TensorSet;
 use aixr_graph::{Graph, Limits, RunReport};
 
@@ -61,6 +63,7 @@ pub fn enumerate_vulkan_adapters() -> Result<Vec<VulkanAdapterInfo>> {
         ))
     }
 }
+#[cfg(feature = "vulkan")]
 pub(crate) fn select_vulkan(
     config: &VulkanDeviceConfig,
     adapters: &[VulkanAdapterInfo],

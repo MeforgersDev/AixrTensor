@@ -1,5 +1,7 @@
+#[cfg(feature = "vulkan")]
+use crate::backend::{enumerate_vulkan_adapters, select_vulkan};
 use crate::{
-    backend::{enumerate_vulkan_adapters, select_vulkan, GraphBackend, NativeCpu},
+    backend::{GraphBackend, NativeCpu},
     data::PooledTensor,
     types::*,
 };
@@ -169,17 +171,21 @@ fn register_devices(
     if config.vulkan_devices.is_empty() {
         return Ok(devices);
     }
-    let adapters = enumerate_vulkan_adapters()?;
-    for (slot, v) in config.vulkan_devices.iter().enumerate() {
-        let adapter = select_vulkan(v, &adapters)?;
-        let ordinal = u32::try_from(slot.checked_add(1).ok_or(Error::Overflow)?)
-            .map_err(|_| Error::Overflow)?;
-        let dev = DeviceId {
-            runtime: id,
-            ordinal,
-        };
-        #[cfg(feature = "vulkan")]
-        {
+    #[cfg(not(feature = "vulkan"))]
+    return Err(Error::UnsupportedDevice(
+        "Vulkan support requires the vulkan Cargo feature".into(),
+    ));
+    #[cfg(feature = "vulkan")]
+    {
+        let adapters = enumerate_vulkan_adapters()?;
+        for (slot, v) in config.vulkan_devices.iter().enumerate() {
+            let adapter = select_vulkan(v, &adapters)?;
+            let ordinal = u32::try_from(slot.checked_add(1).ok_or(Error::Overflow)?)
+                .map_err(|_| Error::Overflow)?;
+            let dev = DeviceId {
+                runtime: id,
+                ordinal,
+            };
             let backend = Arc::new(crate::backend::NativeVulkan {
                 config: v.clone(),
                 adapter: adapter.clone(),
@@ -207,13 +213,8 @@ fn register_devices(
                 },
             );
         }
-        #[cfg(not(feature = "vulkan"))]
-        {
-            let _ = (adapter, dev);
-            return Err(Error::UnsupportedDevice("vulkan feature disabled".into()));
-        }
+        Ok(devices)
     }
-    Ok(devices)
 }
 fn device_queue_count(s: &State, d: DeviceId) -> (usize, usize) {
     let mut queued = 0;
