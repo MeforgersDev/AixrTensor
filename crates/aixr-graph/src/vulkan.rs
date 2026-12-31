@@ -356,6 +356,37 @@ pub fn execute_vulkan(
     adapter_index: usize,
     allow_software: bool,
 ) -> Result<RunReport> {
+    execute_vulkan_inner(graph, external, limits, adapter_index, allow_software, None)
+}
+
+/// Strict execution with adapter identity atomically checked on the physical
+/// handle used for logical-device creation. A reordered adapter fails closed.
+pub fn execute_vulkan_expected(
+    graph: &Graph,
+    external: &TensorSet,
+    limits: &Limits,
+    adapter_index: usize,
+    allow_software: bool,
+    expected_uuid: [u8; 16],
+) -> Result<RunReport> {
+    execute_vulkan_inner(
+        graph,
+        external,
+        limits,
+        adapter_index,
+        allow_software,
+        Some(expected_uuid),
+    )
+}
+
+fn execute_vulkan_inner(
+    graph: &Graph,
+    external: &TensorSet,
+    limits: &Limits,
+    adapter_index: usize,
+    allow_software: bool,
+    expected_uuid: Option<[u8; 16]>,
+) -> Result<RunReport> {
     let validation = validate(graph, limits)?;
     let commands = commands(graph, &validation, limits)?;
     let resolved = resolve_inputs(graph, external, limits)?;
@@ -366,9 +397,19 @@ pub fn execute_vulkan(
     } else {
         AdapterPolicy::PhysicalGpuOnly
     };
-    let backend = VulkanBackend::new(adapter_index, policy).map_err(|e| E::Execution {
-        node: "device initialization".into(),
-        detail: e.to_string(),
+    let backend = match expected_uuid {
+        Some(uuid) => VulkanBackend::new_expected_uuid(adapter_index, uuid, policy),
+        None => VulkanBackend::new(adapter_index, policy),
+    }
+    .map_err(|e| match e {
+        aixr_vulkan::Error::InvalidAdapterUuid
+        | aixr_vulkan::Error::AdapterUuidNotFound(_)
+        | aixr_vulkan::Error::AmbiguousAdapterUuid(_)
+        | aixr_vulkan::Error::AdapterUuidMismatch { .. } => E::AdapterIdentity(e.to_string()),
+        _ => E::Execution {
+            node: "device initialization".into(),
+            detail: e.to_string(),
+        },
     })?;
     let keep: BTreeSet<_> = graph.outputs.iter().map(String::as_str).collect();
     let mut pending: BTreeMap<String, usize> = BTreeMap::new();

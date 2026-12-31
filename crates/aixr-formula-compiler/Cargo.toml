@@ -1,0 +1,10 @@
+[package]
+name = "aixr-formula-compiler"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MeforgersDev/AixrTensor"
+description = "Native checked typed formula compiler, evaluator and first-order differentiation"
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }

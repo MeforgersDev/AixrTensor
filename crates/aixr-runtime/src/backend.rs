@@ -101,6 +101,21 @@ pub(crate) fn select_vulkan(
     Ok(a.clone())
 }
 #[cfg(feature = "vulkan")]
+fn uuid_bytes(text: &str) -> Result<[u8; 16]> {
+    if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::AdapterChanged("invalid registered UUID".into()));
+    }
+    let mut uuid = [0; 16];
+    for (i, slot) in uuid.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
+            .map_err(|_| Error::AdapterChanged("invalid registered UUID".into()))?;
+    }
+    if uuid == [0; 16] {
+        return Err(Error::AdapterChanged("zero registered UUID".into()));
+    }
+    Ok(uuid)
+}
+#[cfg(feature = "vulkan")]
 pub(crate) struct NativeVulkan {
     pub config: VulkanDeviceConfig,
     pub adapter: VulkanAdapterInfo,
@@ -150,15 +165,17 @@ impl NativeVulkan {
 impl GraphBackend for NativeVulkan {
     fn dispatch(&self, graph: &Graph, inputs: &TensorSet, limits: &Limits) -> Result<RunReport> {
         self.confirm_identity()?;
-        let report = aixr_graph::vulkan::execute_vulkan(
+        let report = aixr_graph::vulkan::execute_vulkan_expected(
             graph,
             inputs,
             limits,
             self.adapter.adapter_index,
             self.config.allow_software,
+            uuid_bytes(&self.adapter.uuid)?,
         )
         .map_err(|e| match e {
             aixr_graph::GraphError::Unsupported(s) => Error::GraphUnsupported(s),
+            aixr_graph::GraphError::AdapterIdentity(s) => Error::AdapterChanged(s),
             e => Error::GraphExecution(e.to_string()),
         })?;
         self.verify_report(&report)?;

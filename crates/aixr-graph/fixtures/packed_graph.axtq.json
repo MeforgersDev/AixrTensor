@@ -1,0 +1,10 @@
+{
+ "version":1,
+ "inputs":[{"id":"A","tensor":{"shape":[2,3],"dtype":"f32","data":[1,2,3,-1,0,2]}}],
+ "constants":[
+  {"id":"W","shape":[2,3],"format":"q4","block_size":null,"scales":[0.5,1.0],"payload":[33,3,15,2]},
+  {"id":"V","shape":[2,2],"format":"q8","block_size":null,"scales":[1.0,0.5],"payload":[1,1,2,254]}
+ ],
+ "nodes":[{"op":"packed_matmul","id":"H","input":"A","weights":"W"},{"op":"relu","id":"R","input":"H"},{"op":"packed_matmul","id":"O","input":"R","weights":"V"},{"op":"add","id":"Y","left":"O","right":"O"}],
+ "outputs":["Y"]
+}

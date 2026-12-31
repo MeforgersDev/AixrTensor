@@ -27,6 +27,9 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Release build
         run: cargo build --locked --release
+      - name: Native C caller (Linux)
+        if: runner.os == 'Linux'
+        run: sh crates/aixr-capi/tests/run_c_harness.sh release
 
   vulkan-build:
     runs-on: ubuntu-latest
@@ -67,6 +70,15 @@ jobs:
         run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_cli --test vulkan_attention_edges -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan compact Q4 and Q8
         run: cargo test --locked -p aixr-vulkan --test vulkan_quantized -- --ignored --test-threads=1 --nocapture
+      - name: Actual software Vulkan adapter identity and reusable sessions
+        run: cargo test --locked -p aixr-vulkan --test vulkan_session -- --ignored --test-threads=1 --nocapture
+      - name: Strict graph adapter identity
+        run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_identity -- --ignored --test-threads=1 --nocapture
+      - name: Actual compact quantized graph execution
+        env:
+          AIXR_VULKAN_TEST_DEVICE: "0"
+          AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
+        run: cargo test --locked -p aixr-graph --features vulkan --test quant_graph -- --include-ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan runtime session
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"

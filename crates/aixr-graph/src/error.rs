@@ -9,6 +9,7 @@ pub enum GraphError {
     Execution { node: String, detail: String },
     Verification(String),
     Unsupported(String),
+    AdapterIdentity(String),
 }
 
 pub type Result<T> = std::result::Result<T, GraphError>;
@@ -23,6 +24,7 @@ impl fmt::Display for GraphError {
             Self::Execution { node, detail } => write!(f, "node {node}: {detail}"),
             Self::Verification(s) => write!(f, "verification: {s}"),
             Self::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Self::AdapterIdentity(s) => write!(f, "adapter identity: {s}"),
         }
     }
 }

@@ -9,6 +9,7 @@ pub use error::{GraphError, Result};
 pub use execute::{execute, RunReport};
 pub use schema::{Graph, Limits, TensorData};
 pub use validate::{validate, ValidatedGraph};
+pub mod quant_graph;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 #[cfg(feature = "vulkan")]

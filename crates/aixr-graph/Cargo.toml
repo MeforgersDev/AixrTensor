@@ -1,10 +1,12 @@
 [package]
 name = "aixr-graph"
+default-run = "aixr"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aixr-quant = { path = "../aixr-quant" }
 aixr-core = { path = "../aixr-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -17,3 +19,7 @@ vulkan = ["dep:aixr-vulkan"]
 [[bin]]
 name = "aixr"
 path = "src/main.rs"
+
+[[bin]]
+name = "aixr-quant-graph"
+path = "src/quant_main.rs"

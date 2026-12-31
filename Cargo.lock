@@ -19,6 +19,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-capi"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
+
+[[package]]
 name = "aixr-core"
 version = "0.1.0"
 
@@ -38,13 +45,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-formula-compiler"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
+
+[[package]]
+name = "aixr-gguf"
+version = "0.1.0"
+dependencies = [
+ "aixr-precision",
+]
+
+[[package]]
 name = "aixr-graph"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-quant",
  "aixr-vulkan",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "aixr-iterative"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+ "aixr-sparse",
 ]
 
 [[package]]

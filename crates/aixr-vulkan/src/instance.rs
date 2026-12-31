@@ -55,6 +55,66 @@ pub struct MemoryHeap {
     pub device_local: bool,
 }
 
+/// Selection is evaluated against native physical handles from a single
+/// enumeration in the instance which will create the logical device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterSelector {
+    /// An explicitly requested current enumeration ordinal.
+    Index(usize),
+    /// Find the unique device reporting this nonzero Vulkan 1.1 deviceUUID.
+    Uuid([u8; vk::UUID_SIZE]),
+    /// Require the current ordinal and expected nonzero UUID to agree.
+    ExpectedUuid {
+        index: usize,
+        uuid: [u8; vk::UUID_SIZE],
+    },
+}
+
+pub(crate) fn select_index(selector: AdapterSelector, devices: &[DeviceInfo]) -> Result<usize> {
+    let get = |index| {
+        devices.get(index).ok_or(Error::DeviceNotFound {
+            requested: index,
+            available: devices.len(),
+        })
+    };
+    match selector {
+        AdapterSelector::Index(index) => {
+            get(index)?;
+            Ok(index)
+        }
+        AdapterSelector::ExpectedUuid { index, uuid } => {
+            // A zero UUID means identity is unavailable, not a valid match.
+            if uuid == [0; vk::UUID_SIZE] {
+                return Err(Error::InvalidAdapterUuid);
+            }
+            let actual = get(index)?.uuid;
+            if actual != uuid {
+                return Err(Error::AdapterUuidMismatch {
+                    index,
+                    expected: uuid,
+                    actual,
+                });
+            }
+            // Even at the expected ordinal, duplicate UUIDs do not establish
+            // identity. Fail closed rather than selecting by ambiguous ID.
+            select_index(AdapterSelector::Uuid(uuid), devices)
+        }
+        AdapterSelector::Uuid(uuid) => {
+            if uuid == [0; vk::UUID_SIZE] {
+                return Err(Error::InvalidAdapterUuid);
+            }
+            let mut matches = devices
+                .iter()
+                .enumerate()
+                .filter(|(_, dev)| dev.uuid == uuid);
+            let (index, _) = matches.next().ok_or(Error::AdapterUuidNotFound(uuid))?;
+            if matches.next().is_some() {
+                return Err(Error::AmbiguousAdapterUuid(uuid));
+            }
+            Ok(index)
+        }
+    }
+}
 pub(crate) struct InstanceState {
     // Entry must outlive the instance and every dispatch table derived from it.
     _entry: Entry,
@@ -176,4 +236,96 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {
         .enumerate()
         .map(|(index, physical)| instance.info(index, physical))
         .collect())
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    fn info(index: usize, uuid: [u8; 16]) -> DeviceInfo {
+        DeviceInfo {
+            index,
+            name: format!("synthetic-{index}"),
+            uuid,
+            kind: AdapterKind::Other,
+            vendor_id: 0,
+            device_id: 0,
+            api_version: vk::API_VERSION_1_1,
+            driver_version: 0,
+            compute_queue_family: None,
+            max_storage_buffer_range: 0,
+            max_per_stage_descriptor_storage_buffers: 0,
+            max_descriptor_set_storage_buffers: 0,
+            max_compute_work_group_count: [0; 3],
+            max_compute_work_group_size: [0; 3],
+            max_compute_work_group_invocations: 0,
+            max_compute_shared_memory_size: 0,
+            shader_float64: false,
+            memory_heaps: vec![],
+        }
+    }
+    #[test]
+    fn uuid_selection_survives_reorder_but_expected_index_fails_closed() {
+        let a = [1; 16];
+        let b = [2; 16];
+        let initial = [info(0, a), info(1, b)];
+        let reordered = [info(0, b), info(1, a)];
+        assert_eq!(select_index(AdapterSelector::Uuid(a), &initial).unwrap(), 0);
+        assert_eq!(
+            select_index(AdapterSelector::Uuid(a), &reordered).unwrap(),
+            1
+        );
+        assert!(
+            matches!(select_index(AdapterSelector::ExpectedUuid{index:0,uuid:a}, &reordered),
+            Err(Error::AdapterUuidMismatch{index:0,expected,actual}) if expected==a && actual==b)
+        );
+        assert_eq!(
+            select_index(
+                AdapterSelector::ExpectedUuid { index: 1, uuid: a },
+                &reordered
+            )
+            .unwrap(),
+            1
+        );
+    }
+    #[test]
+    fn absent_duplicate_zero_and_bad_ordinals_are_rejected() {
+        let a = [1; 16];
+        let devices = [info(0, a), info(1, a), info(2, [0; 16])];
+        assert!(matches!(
+            select_index(AdapterSelector::Uuid(a), &devices),
+            Err(Error::AmbiguousAdapterUuid(_))
+        ));
+        assert!(matches!(
+            select_index(
+                AdapterSelector::ExpectedUuid { index: 0, uuid: a },
+                &devices
+            ),
+            Err(Error::AmbiguousAdapterUuid(_))
+        ));
+        assert!(matches!(
+            select_index(AdapterSelector::Uuid([2; 16]), &devices),
+            Err(Error::AdapterUuidNotFound(_))
+        ));
+        assert!(matches!(
+            select_index(
+                AdapterSelector::ExpectedUuid {
+                    index: 2,
+                    uuid: [0; 16]
+                },
+                &devices
+            ),
+            Err(Error::InvalidAdapterUuid)
+        ));
+        assert!(matches!(
+            select_index(AdapterSelector::Uuid([0; 16]), &devices),
+            Err(Error::InvalidAdapterUuid)
+        ));
+        assert!(matches!(
+            select_index(AdapterSelector::Index(3), &devices),
+            Err(Error::DeviceNotFound {
+                requested: 3,
+                available: 3
+            })
+        ));
+    }
 }

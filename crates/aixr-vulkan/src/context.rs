@@ -1,5 +1,5 @@
 use crate::{
-    instance::{AdapterPolicy, DeviceInfo, InstanceState},
+    instance::{select_index, AdapterPolicy, AdapterSelector, DeviceInfo, InstanceState},
     Error, Result,
 };
 use ash::{vk, Device};
@@ -25,14 +25,20 @@ pub(crate) struct Context {
     health: AtomicU8,
 }
 impl Context {
-    pub(crate) fn new(index: usize, policy: AdapterPolicy) -> Result<Arc<Self>> {
+    pub(crate) fn new(selector: AdapterSelector, policy: AdapterPolicy) -> Result<Arc<Self>> {
         let instance = InstanceState::new()?;
         let devices = instance.enumerate()?;
-        let physical = *devices.get(index).ok_or(Error::DeviceNotFound {
-            requested: index,
-            available: devices.len(),
-        })?;
-        let info = instance.info(index, physical);
+        let infos: Vec<_> = devices
+            .iter()
+            .enumerate()
+            .map(|(index, &physical)| instance.info(index, physical))
+            .collect();
+        let index = select_index(selector, &infos)?;
+        let physical = devices[index];
+        let info = infos
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::Internal("selected device missing".into()))?;
         if policy == AdapterPolicy::PhysicalGpuOnly && !info.kind.is_physical_gpu() {
             return Err(Error::DeviceKindMismatch(format!(
                 "{} ({:?})",

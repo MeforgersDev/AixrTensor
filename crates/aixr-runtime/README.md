@@ -53,11 +53,11 @@ let device = rt.find_device(&format!("vulkan:{}", chosen.adapter_index))?;
   adapter selection or fallback.
 - The registered identity is re-enumerated immediately before a job's strict
   graph dispatch. The returned report must match the adapter UUID, name, kind,
-  vendor, device, driver and API identity. The current graph API accepts an
-  adapter index only: a driver reordering the adapters between the check and
-  context creation could perform work before post-dispatch mismatch is detected;
-  a mismatched result is never published. An atomic UUID-checked backend
-  context constructor would be needed to eliminate that narrow race.
+  vendor, device, driver and API identity. Graph dispatch additionally passes
+  the registered UUID into native context creation, which checks ordinal and
+  UUID against the physical handle used to create the logical device in the
+  same instance. Enumeration reordering fails closed before compute dispatch.
+  The post-dispatch identity check remains in place.
 - The graph executor owns a separate Vulkan context per job, with synchronous
   fences and requested output download. Context creation/teardown is therefore
   bounded by per-adapter host worker concurrency. There is no persistent

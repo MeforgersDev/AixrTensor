@@ -1,0 +1,8 @@
+[package]
+name="aixr-iterative"
+version="0.1.0"
+edition="2021"
+description="Native symmetric eigensolver and iterative SPD linear solver"
+[dependencies]
+aixr-core={path="../aixr-core"}
+aixr-sparse={path="../aixr-sparse"}

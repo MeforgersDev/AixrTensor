@@ -1,6 +1,6 @@
 use crate::{
     context::Context,
-    instance::{AdapterPolicy, DeviceInfo},
+    instance::{AdapterPolicy, AdapterSelector, DeviceInfo},
     memory::{self, Allocation, GpuBuffer, GpuMask},
     pipeline::{Kernel, Pipeline},
     Error, Result,
@@ -146,18 +146,40 @@ impl Stats {
 /// selected Vulkan device context; there is no CPU fallback. This wave uses
 /// a synchronous fence per submission and immutable contiguous F32 buffers.
 /// A software Vulkan driver is useful for correctness, not GPU qualification.
+#[derive(Clone)]
 pub struct VulkanBackend {
     ctx: Arc<Context>,
-    pipelines: Mutex<HashMap<Kernel, Arc<Pipeline>>>,
-    stats: Stats,
+    pipelines: Arc<Mutex<HashMap<Kernel, Arc<Pipeline>>>>,
+    stats: Arc<Stats>,
 }
 impl VulkanBackend {
     pub fn new(adapter_index: usize, policy: AdapterPolicy) -> Result<Self> {
+        Self::open(AdapterSelector::Index(adapter_index), policy)
+    }
+    pub fn open(selector: AdapterSelector, policy: AdapterPolicy) -> Result<Self> {
         Ok(Self {
-            ctx: Context::new(adapter_index, policy)?,
-            pipelines: Mutex::new(HashMap::new()),
-            stats: Stats::default(),
+            ctx: Context::new(selector, policy)?,
+            pipelines: Arc::new(Mutex::new(HashMap::new())),
+            stats: Arc::new(Stats::default()),
         })
+    }
+    pub fn new_by_uuid(uuid: [u8; vk::UUID_SIZE], policy: AdapterPolicy) -> Result<Self> {
+        Self::open(AdapterSelector::Uuid(uuid), policy)
+    }
+    pub fn new_expected_uuid(
+        index: usize,
+        uuid: [u8; vk::UUID_SIZE],
+        policy: AdapterPolicy,
+    ) -> Result<Self> {
+        Self::open(AdapterSelector::ExpectedUuid { index, uuid }, policy)
+    }
+    /// Clones share the same native device, queue, cache and cumulative counters.
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ctx, &other.ctx)
+    }
+    /// Reports terminal failures already observed by this session; not a probe.
+    pub fn check_health(&self) -> Result<()> {
+        self.ctx.check_health()
     }
     pub fn info(&self) -> &DeviceInfo {
         &self.ctx.info

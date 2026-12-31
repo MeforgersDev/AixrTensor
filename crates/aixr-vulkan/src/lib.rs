@@ -19,6 +19,8 @@ pub use backend::{
     RowReduction, UnaryOp, VulkanBackend,
 };
 pub use error::{Error, Result};
-pub use instance::{enumerate_devices, AdapterKind, AdapterPolicy, DeviceInfo, MemoryHeap};
+pub use instance::{
+    enumerate_devices, AdapterKind, AdapterPolicy, AdapterSelector, DeviceInfo, MemoryHeap,
+};
 pub use memory::{GpuBuffer, GpuMask};
 pub use quantized::GpuQuantizedWeights;

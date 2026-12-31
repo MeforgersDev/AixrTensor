@@ -50,6 +50,13 @@ Python, NumPy, PyTorch or another tensor execution framework.
   with explicit work bounds and first-order CPU gradients.
 - Resident Vulkan Q4/Q8 weight products with compact storage, finite-value
   validation and explicit transfer accounting; no dense decompression buffer.
+- Bounded native GGUF metadata/tensor reader with F32/F16/BF16 and Q4_0/Q8_0 decoding.
+- Native symmetric F64 Jacobi eigensolver and dense/CSR conjugate gradient.
+- Native packed graph dialect with actual CPU and optional Vulkan execution.
+- Atomic Vulkan expected-UUID selection and reusable resident backend sessions.
+- Native typed formula compiler with ordered CSE, bounded domains, pointwise
+  execution and first-order JVP/VJP; independent numerical conformance.
+- Native C ABI with 41 exports, checked handle namespaces and independent C caller tests.
 - Deterministic input benchmarks, numerical checks and measured timing.
 
 The project is in early development. In particular, a physical Intel Arc or
@@ -57,6 +64,8 @@ NVIDIA qualification, full model training/inference coverage, fused graphs,
 general accelerator operator coverage and distributed execution should not be inferred
 from this list. See [architecture](docs/ARCHITECTURE.md) and
 [validation](docs/VALIDATION.md).
+nSee [source-level comparison and actual external execution evidence](docs/REFERENCE_PARITY.md).
+The optional [Candle comparator](comparisons/candle/README.md) is not a runtime dependency.
 
 ## Build and verify
 
@@ -84,6 +93,7 @@ cargo run -p aixr-memory --example host_pool
 cargo run --release -p aixr-nn --example train_xor -- ./xor.axnn
 cargo run --release -p aixr-transformer --example train_context
 cargo run --release -p aixr-spatial-sequence --example train_spatial_sequence
+cargo run -p aixr-graph --bin aixr-quant-graph -- verify crates/aixr-graph/fixtures/packed_graph.axtq.json
 cargo run -p aixr-opt-cli --bin aixr-optimize -- crates/aixr-graph/fixtures/matmul_bias_relu.axt.json --output optimized.axt.json
 ```
 
