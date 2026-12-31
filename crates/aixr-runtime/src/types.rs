@@ -59,6 +59,65 @@ impl OutputId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
     NativeCpu,
+    VulkanPhysical,
+    VulkanSoftware,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanAdapterInfo {
+    pub adapter_index: usize,
+    pub name: String,
+    pub kind: String,
+    pub uuid: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub api_version: u32,
+    pub driver_version: u32,
+    pub physical_gpu: bool,
+    pub software_cpu: bool,
+    pub compute_queue: bool,
+    /// Driver-reported heap size, never a measured free-memory budget.
+    pub memory_heaps: Vec<(u64, bool)>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanDeviceConfig {
+    pub adapter_index: usize,
+    pub expected_uuid: Option<String>,
+    pub allow_software: bool,
+    /// Outstanding queued + running jobs for this registered adapter.
+    pub max_inflight: usize,
+    /// Maximum simultaneous per-job Vulkan contexts, not GPU hardware queues.
+    pub max_contexts: usize,
+}
+impl VulkanDeviceConfig {
+    pub fn new(adapter_index: usize, allow_software: bool) -> Self {
+        Self {
+            adapter_index,
+            expected_uuid: None,
+            allow_software,
+            max_inflight: 2,
+            max_contexts: 1,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanExecutionTrace {
+    pub adapter: VulkanAdapterInfo,
+    pub dispatches: u64,
+    pub tensor_upload_bytes: u64,
+    pub parameter_upload_bytes: u64,
+    pub download_bytes: u64,
+    pub submissions: u64,
+    pub host_submit_wait_ns: u64,
+    pub fallback_used: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceQueueStats {
+    pub id: DeviceId,
+    pub queued: usize,
+    pub running: usize,
+    pub inflight: usize,
+    pub max_inflight: usize,
+    pub max_contexts: usize,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -67,7 +126,11 @@ pub struct DeviceInfo {
     pub backend: &'static str,
     pub workers: usize,
     pub host_pool_budget_bytes: usize,
-    pub supported_dtypes: [FloatType; 2],
+    pub supported_dtypes: Vec<FloatType>,
+    pub selector: String,
+    pub adapter: Option<VulkanAdapterInfo>,
+    pub max_inflight: usize,
+    pub max_contexts: usize,
 }
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -79,6 +142,8 @@ pub struct RuntimeConfig {
     pub max_events: usize,
     pub max_output_handles: usize,
     pub graph_limits: Limits,
+    /// Optional explicitly selected Vulkan adapters. Empty by default.
+    pub vulkan_devices: Vec<VulkanDeviceConfig>,
     /// Conservative cumulative graph value bytes. Actual W1 core temporaries
     /// are not allocated from the host pool; this is admission, not RSS.
     pub max_graph_logical_bytes: usize,
@@ -94,6 +159,7 @@ impl RuntimeConfig {
             max_events: 1024,
             max_output_handles: 2048,
             graph_limits: Limits::default(),
+            vulkan_devices: Vec::new(),
             max_graph_logical_bytes: host_bytes,
         }
     }
@@ -111,6 +177,20 @@ impl RuntimeConfig {
             return Err(Error::InvalidConfig(
                 "invalid worker, queue, session or record limit",
             ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for v in &self.vulkan_devices {
+            if !seen.insert(v.adapter_index)
+                || v.max_inflight == 0
+                || v.max_contexts == 0
+                || v.max_contexts > v.max_inflight
+                || v.max_contexts > self.workers
+                || v.max_inflight > self.max_inflight
+            {
+                return Err(Error::InvalidConfig(
+                    "duplicate adapter or invalid per-device queue/context limit",
+                ));
+            }
         }
         Ok(())
     }
@@ -131,6 +211,8 @@ pub enum Error {
     Overflow,
     GraphValidation(String),
     GraphExecution(String),
+    GraphUnsupported(String),
+    AdapterChanged(String),
     Memory(aixr_memory::Error),
     Timeout,
     EventNotTerminal,
@@ -152,11 +234,13 @@ impl fmt::Display for Error {
             Self::Overflow => write!(f, "runtime arithmetic overflow"),
             Self::GraphValidation(s) => write!(f, "graph validation: {s}"),
             Self::GraphExecution(s) => write!(f, "graph execution: {s}"),
+            Self::GraphUnsupported(s) => write!(f, "graph unsupported: {s}"),
+            Self::AdapterChanged(s) => write!(f, "Vulkan adapter identity changed: {s}"),
             Self::Memory(e) => write!(f, "memory: {e}"),
             Self::Timeout => write!(f, "event wait timed out"),
             Self::EventNotTerminal => write!(f, "event still running or queued"),
             Self::WorkerSpawn(s) => write!(f, "worker creation failed: {s}"),
-            Self::WorkerPanicked => write!(f, "CPU worker panicked"),
+            Self::WorkerPanicked => write!(f, "execution worker panicked"),
             Self::Internal(s) => write!(f, "runtime invariant: {s}"),
         }
     }
@@ -191,27 +275,34 @@ impl JobPhase {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CpuNodeTrace {
+pub struct NodeTrace {
+    pub backend: &'static str,
+    pub device: String,
     pub id: String,
     pub operation: &'static str,
     pub timing_scope: &'static str,
     pub actual_host_wall_ns: u128,
 }
+/// Backward compatible name for CPU callers.
+pub type CpuNodeTrace = NodeTrace;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventTrace {
+    pub requested_backend: &'static str,
+    pub requested_adapter: Option<VulkanAdapterInfo>,
+    pub vulkan: Option<VulkanExecutionTrace>,
     pub submitted_ns: u128,
     pub admitted_ns: u128,
     pub started_ns: Option<u128>,
     pub finished_ns: Option<u128>,
     pub worker: Option<usize>,
-    /// Actual native graph CPU wall measurement returned by aixr-graph.
+    /// Actual backend graph host-wall measurement returned by aixr-graph (not GPU timestamps).
     pub graph_wall_ns: Option<u128>,
     pub input_capacity_bytes: usize,
     pub output_capacity_bytes: usize,
     /// Reservation charge for cumulative graph value bytes; not physically backed.
     pub admission_charge_bytes: usize,
     pub logical_graph_bytes: usize,
-    pub nodes: Vec<CpuNodeTrace>,
+    pub nodes: Vec<NodeTrace>,
 }
 impl EventTrace {
     pub fn queue_wait_ns(&self) -> Option<u128> {

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/aixr-core", "crates/aixr-graph", "crates/aixr-autograd", "crates/aixr-plan", "crates/aixr-vulkan", "crates/aixr-formula", "crates/aixr-bench", "crates/aixr-quant", "crates/aixr-memory", "crates/aixr-opt", "crates/aixr-nn", "crates/aixr-cpu-opt", "crates/aixr-runtime", "crates/aixr-opt-cli", "crates/aixr-precision", "crates/aixr-onnx", "crates/aixr-transformer"]
-default-members = ["crates/aixr-core", "crates/aixr-graph", "crates/aixr-autograd", "crates/aixr-plan", "crates/aixr-formula", "crates/aixr-bench", "crates/aixr-quant", "crates/aixr-memory", "crates/aixr-opt", "crates/aixr-nn", "crates/aixr-cpu-opt", "crates/aixr-runtime", "crates/aixr-opt-cli", "crates/aixr-precision", "crates/aixr-onnx", "crates/aixr-transformer"]
+members = ["crates/aixr-core", "crates/aixr-graph", "crates/aixr-autograd", "crates/aixr-plan", "crates/aixr-vulkan", "crates/aixr-formula", "crates/aixr-bench", "crates/aixr-quant", "crates/aixr-memory", "crates/aixr-opt", "crates/aixr-nn", "crates/aixr-cpu-opt", "crates/aixr-runtime", "crates/aixr-opt-cli", "crates/aixr-precision", "crates/aixr-onnx", "crates/aixr-transformer", "crates/aixr-sparse", "crates/aixr-signal", "crates/aixr-linalg", "crates/aixr-spatial-sequence"]
+default-members = ["crates/aixr-core", "crates/aixr-graph", "crates/aixr-autograd", "crates/aixr-plan", "crates/aixr-formula", "crates/aixr-bench", "crates/aixr-quant", "crates/aixr-memory", "crates/aixr-opt", "crates/aixr-nn", "crates/aixr-cpu-opt", "crates/aixr-runtime", "crates/aixr-opt-cli", "crates/aixr-precision", "crates/aixr-onnx", "crates/aixr-transformer", "crates/aixr-sparse", "crates/aixr-signal", "crates/aixr-linalg", "crates/aixr-spatial-sequence"]
 
 [workspace.package]
 version = "0.1.0"

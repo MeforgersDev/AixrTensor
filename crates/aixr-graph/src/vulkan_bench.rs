@@ -263,7 +263,7 @@ pub fn benchmark_resident_matmul(
         repeated_operator_wall,final_readback_ns,measured_dispatches,measured_tensor_upload_bytes,measured_download_bytes,
         physical_adapter_host_wall_gflops,
         vulkan:VulkanReport{
-            adapter,dispatches:stats.dispatches,tensor_upload_bytes:stats.tensor_upload_bytes,
+            adapter,dispatches:stats.dispatches,tensor_upload_bytes:stats.tensor_upload_bytes,mask_upload_bytes:0,
             parameter_upload_bytes:stats.parameter_upload_bytes,download_bytes:stats.download_bytes,
             submissions:stats.submissions,host_submit_wait_ns:stats.host_submit_wait_ns,
         },

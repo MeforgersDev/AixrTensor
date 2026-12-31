@@ -1,0 +1,47 @@
+#version 450
+// A[M,K] x transpose(packed W[N,K]) -> C[M,N]. Only 64 decoded
+// weights live in each tile's workgroup scratch (no dense global tensor).
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer X { float values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Packed { uint words[]; } packed;
+layout(set=0,binding=2,std430) readonly buffer Scales { float values[]; } scales;
+layout(set=0,binding=3,std430) writeonly buffer Z { float values[]; } z;
+layout(set=0,binding=4,std430) readonly buffer Params { uint values[]; } params;
+shared float tile_a[8][8];
+shared float tile_w[8][8];
+
+float decode(uint row, uint k) {
+    uint block = k / params.values[3];
+    uint local = k % params.values[3];
+    uint bits = params.values[7];
+    uint offset = row * params.values[5] + block * params.values[6];
+    offset += bits == 4u ? local / 2u : local;
+    uint byte_value = (packed.words[offset / 4u] >> (8u * (offset % 4u))) & 255u;
+    uint raw = bits == 4u ? (byte_value >> (4u * (local % 2u))) & 15u : byte_value;
+    uint sign = 1u << (bits - 1u);
+    int code = int(raw) - (raw >= sign ? int(sign * 2u) : 0);
+    precise float decoded = scales.values[row * params.values[4] + block] * float(code);
+    return decoded;
+}
+
+void main() {
+    uint m = params.values[0], k = params.values[1], n = params.values[2];
+    uint row = gl_GlobalInvocationID.y, col = gl_GlobalInvocationID.x;
+    uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
+    precise float acc = 0.0;
+    uint tiles = k / 8u + uint(k % 8u != 0u);
+    for (uint t = 0u; t < tiles; ++t) {
+        uint ka = t * 8u + lx, kw = t * 8u + ly;
+        tile_a[ly][lx] = row < m && ka < k ? x.values[row*k+ka] : 0.0;
+        tile_w[ly][lx] = col < n && kw < k ? decode(col, kw) : 0.0;
+        barrier();
+        for (uint j = 0u; j < 8u; ++j) {
+            if (t * 8u + j < k) {
+                precise float term = tile_a[ly][j] * tile_w[j][lx];
+                acc += term;
+            }
+        }
+        barrier();
+    }
+    if (row < m && col < n) z.values[row*n+col] = acc;
+}

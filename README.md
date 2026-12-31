@@ -29,7 +29,8 @@ Python, NumPy, PyTorch or another tensor execution framework.
   execution policies and reference-tested numerical behavior.
 - F16/BF16 compact storage, native decoding and FP32-accumulating products,
   with local tolerance calibration rather than model-wide accuracy guarantees.
-- Bounded native CPU graph execution sessions, queue and actual host staging.
+- Bounded native CPU and optional Vulkan graph execution sessions, device
+  admission, context limits, job queue and actual pooled host staging.
 - Static ONNX subset import into the validated native graph (not ONNX
   Runtime), with explicitly unsupported model features rejected.
 - Native differentiable CPU attention, multi-head projections, embeddings,
@@ -42,11 +43,18 @@ Python, NumPy, PyTorch or another tensor execution framework.
   explicit staging, shader dispatch, stable row reductions/normalization,
   batched matmul, streaming scaled-dot-product attention, and readback;
   driver support is checked.
+- Canonical native CSR/COO sparse matrices and sparse-dense/sparse-sparse products.
+- Native complex F64 radix-2 FFT, direct arbitrary-size DFT and convolution.
+- Native F64 LU, Cholesky, Householder QR, linear solves and least squares.
+- Native differentiable grouped/dilated convolution, pooling, GRU and LSTM
+  with explicit work bounds and first-order CPU gradients.
+- Resident Vulkan Q4/Q8 weight products with compact storage, finite-value
+  validation and explicit transfer accounting; no dense decompression buffer.
 - Deterministic input benchmarks, numerical checks and measured timing.
 
 The project is in early development. In particular, a physical Intel Arc or
 NVIDIA qualification, full model training/inference coverage, fused graphs,
-general accelerator quantized kernels and distributed execution should not be inferred
+general accelerator operator coverage and distributed execution should not be inferred
 from this list. See [architecture](docs/ARCHITECTURE.md) and
 [validation](docs/VALIDATION.md).
 
@@ -75,6 +83,7 @@ cargo run --release -p aixr-quant --example quant_audit
 cargo run -p aixr-memory --example host_pool
 cargo run --release -p aixr-nn --example train_xor -- ./xor.axnn
 cargo run --release -p aixr-transformer --example train_context
+cargo run --release -p aixr-spatial-sequence --example train_spatial_sequence
 cargo run -p aixr-opt-cli --bin aixr-optimize -- crates/aixr-graph/fixtures/matmul_bias_relu.axt.json --output optimized.axt.json
 ```
 

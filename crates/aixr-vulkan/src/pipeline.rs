@@ -13,6 +13,8 @@ pub(crate) enum Kernel {
     NormRows,
     BatchedMatmul,
     Attention,
+    QuantizedMatmul,
+    CheckFinite,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -26,11 +28,14 @@ impl Kernel {
             Self::NormRows => include_bytes!("../shaders/spv/norm_rows.comp.spv"),
             Self::BatchedMatmul => include_bytes!("../shaders/spv/batched_matmul.comp.spv"),
             Self::Attention => include_bytes!("../shaders/spv/attention.comp.spv"),
+            Self::QuantizedMatmul => include_bytes!("../shaders/spv/quantized_matmul.comp.spv"),
+            Self::CheckFinite => include_bytes!("../shaders/spv/check_finite.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {
         match self {
             Self::Attention => 6,
+            Self::QuantizedMatmul => 5,
             _ => 4,
         }
     }
@@ -287,6 +292,8 @@ mod tests {
             Kernel::NormRows,
             Kernel::BatchedMatmul,
             Kernel::Attention,
+            Kernel::QuantizedMatmul,
+            Kernel::CheckFinite,
         ] {
             assert!(parse_spirv(kernel.code()).unwrap().len() > 5);
         }

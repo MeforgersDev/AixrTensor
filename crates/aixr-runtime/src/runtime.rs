@@ -1,5 +1,5 @@
 use crate::{
-    backend::{GraphBackend, NativeCpu},
+    backend::{enumerate_vulkan_adapters, select_vulkan, GraphBackend, NativeCpu},
     data::PooledTensor,
     types::*,
 };
@@ -41,6 +41,7 @@ struct OutputRecord {
 struct Job {
     session: SessionId,
     event: EventId,
+    device: DeviceId,
     graph: Graph,
     inputs: BTreeMap<String, PooledTensor>,
     outputs: BTreeMap<String, PooledTensor>,
@@ -52,7 +53,8 @@ struct Job {
 struct JobResult {
     outputs: BTreeMap<String, PooledTensor>,
     wall_ns: u128,
-    nodes: Vec<CpuNodeTrace>,
+    nodes: Vec<NodeTrace>,
+    vulkan: Option<VulkanExecutionTrace>,
 }
 impl Job {
     fn run(
@@ -73,25 +75,28 @@ impl Job {
             return Ok(None);
         }
         let report = backend.dispatch(&self.graph, &input, limits)?;
-        if self.cancel.load(Ordering::Acquire) {
-            return Ok(None);
+        let vulkan = backend.vulkan_trace(&report)?;
+        if report.fallback_used {
+            return Err(Error::Internal("backend fallback forbidden"));
         }
-        if report.device != "cpu" || report.fallback_used || report.vulkan.is_some() {
-            return Err(Error::Internal("CPU dispatch returned another backend"));
-        }
-        if report.outputs.len() != self.outputs.len() {
-            return Err(Error::Internal("graph output count mismatch"));
-        }
-        for (name, data) in &report.outputs {
-            self.outputs
-                .get_mut(name)
-                .ok_or(Error::Internal("unknown graph output"))?
-                .encode(data)?;
+        let cancelled = self.cancel.load(Ordering::Acquire);
+        if !cancelled {
+            if report.outputs.len() != self.outputs.len() {
+                return Err(Error::Internal("graph output count mismatch"));
+            }
+            for (name, data) in &report.outputs {
+                self.outputs
+                    .get_mut(name)
+                    .ok_or(Error::Internal("unknown graph output"))?
+                    .encode(data)?;
+            }
         }
         let nodes = report
             .trace
             .into_iter()
-            .map(|n| CpuNodeTrace {
+            .map(|n| NodeTrace {
+                backend: n.backend,
+                device: n.device,
                 id: n.id,
                 operation: n.operation,
                 timing_scope: n.timing_scope,
@@ -99,7 +104,12 @@ impl Job {
             })
             .collect();
         Ok(Some(JobResult {
-            outputs: std::mem::take(&mut self.outputs),
+            outputs: if cancelled {
+                BTreeMap::new()
+            } else {
+                std::mem::take(&mut self.outputs)
+            },
+            vulkan,
             wall_ns: report.elapsed_ns,
             nodes,
         }))
@@ -124,11 +134,104 @@ struct State {
     cancelled: u64,
     rejected: u64,
 }
+struct RegisteredDevice {
+    info: DeviceInfo,
+    backend: Arc<dyn GraphBackend>,
+}
+fn register_devices(
+    id: u64,
+    config: &RuntimeConfig,
+    cpu: Arc<dyn GraphBackend>,
+) -> Result<BTreeMap<DeviceId, RegisteredDevice>> {
+    let cpu_id = DeviceId {
+        runtime: id,
+        ordinal: 0,
+    };
+    #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
+    let mut devices = BTreeMap::from([(
+        cpu_id,
+        RegisteredDevice {
+            info: DeviceInfo {
+                id: cpu_id,
+                kind: DeviceKind::NativeCpu,
+                backend: "aixr-core native CPU",
+                workers: config.workers,
+                host_pool_budget_bytes: config.host_pool.budget_bytes,
+                supported_dtypes: vec![FloatType::F32, FloatType::F64],
+                selector: "cpu".into(),
+                adapter: None,
+                max_inflight: config.max_inflight,
+                max_contexts: config.workers,
+            },
+            backend: cpu,
+        },
+    )]);
+    if config.vulkan_devices.is_empty() {
+        return Ok(devices);
+    }
+    let adapters = enumerate_vulkan_adapters()?;
+    for (slot, v) in config.vulkan_devices.iter().enumerate() {
+        let adapter = select_vulkan(v, &adapters)?;
+        let ordinal = u32::try_from(slot.checked_add(1).ok_or(Error::Overflow)?)
+            .map_err(|_| Error::Overflow)?;
+        let dev = DeviceId {
+            runtime: id,
+            ordinal,
+        };
+        #[cfg(feature = "vulkan")]
+        {
+            let backend = Arc::new(crate::backend::NativeVulkan {
+                config: v.clone(),
+                adapter: adapter.clone(),
+            });
+            devices.insert(
+                dev,
+                RegisteredDevice {
+                    info: DeviceInfo {
+                        id: dev,
+                        kind: if adapter.physical_gpu {
+                            DeviceKind::VulkanPhysical
+                        } else {
+                            DeviceKind::VulkanSoftware
+                        },
+                        backend: "aixr-vulkan native Vulkan",
+                        workers: v.max_contexts,
+                        host_pool_budget_bytes: config.host_pool.budget_bytes,
+                        supported_dtypes: vec![FloatType::F32],
+                        selector: format!("vulkan:{}", v.adapter_index),
+                        adapter: Some(adapter),
+                        max_inflight: v.max_inflight,
+                        max_contexts: v.max_contexts,
+                    },
+                    backend,
+                },
+            );
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (adapter, dev);
+            return Err(Error::UnsupportedDevice("vulkan feature disabled".into()));
+        }
+    }
+    Ok(devices)
+}
+fn device_queue_count(s: &State, d: DeviceId) -> (usize, usize) {
+    let mut queued = 0;
+    let mut running = 0;
+    for event in s.events.values().filter(|r| r.status.device == d) {
+        match event.status.phase {
+            JobPhase::Queued => queued += 1,
+            JobPhase::Running => running += 1,
+            _ => {}
+        }
+    }
+    (queued, running)
+}
 struct Shared {
     id: u64,
     config: RuntimeConfig,
     pool: BufferPool,
-    backend: Arc<dyn GraphBackend>,
+    devices: BTreeMap<DeviceId, RegisteredDevice>,
     start: Instant,
     state: Mutex<State>,
     wake: Condvar,
@@ -190,11 +293,12 @@ impl Runtime {
         config.validate()?;
         let pool = BufferPool::new(config.host_pool.clone())?;
         let id = runtime_id()?;
+        let devices = register_devices(id, &config, backend)?;
         let shared = Arc::new(Shared {
             id,
             config,
             pool,
-            backend,
+            devices,
             start: Instant::now(),
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
@@ -203,7 +307,7 @@ impl Runtime {
         for ordinal in 0..shared.config.workers {
             let worker_shared = shared.clone();
             match thread::Builder::new()
-                .name(format!("aixr-cpu-{ordinal}"))
+                .name(format!("aixr-dispatch-{ordinal}"))
                 .spawn(move || worker(worker_shared, ordinal))
             {
                 Ok(thread) => workers.push(thread),
@@ -229,21 +333,37 @@ impl Runtime {
         self.shared.cpu()
     }
     pub fn devices(&self) -> Vec<DeviceInfo> {
-        vec![DeviceInfo {
-            id: self.cpu_device(),
-            kind: DeviceKind::NativeCpu,
-            backend: "aixr-core native CPU",
-            workers: self.shared.config.workers,
-            host_pool_budget_bytes: self.shared.config.host_pool.budget_bytes,
-            supported_dtypes: [FloatType::F32, FloatType::F64],
-        }]
+        self.shared
+            .devices
+            .values()
+            .map(|d| d.info.clone())
+            .collect()
     }
     pub fn find_device(&self, name: &str) -> Result<DeviceId> {
-        if name == "cpu" {
-            Ok(self.cpu_device())
-        } else {
-            Err(Error::UnsupportedDevice(name.into()))
-        }
+        self.shared
+            .devices
+            .values()
+            .find(|d| d.info.selector == name)
+            .map(|d| d.info.id)
+            .ok_or_else(|| Error::UnsupportedDevice(name.into()))
+    }
+    pub fn device_queue_stats(&self) -> Vec<DeviceQueueStats> {
+        let s = self.shared.lock();
+        self.shared
+            .devices
+            .values()
+            .map(|d| {
+                let (queued, running) = device_queue_count(&s, d.info.id);
+                DeviceQueueStats {
+                    id: d.info.id,
+                    queued,
+                    running,
+                    inflight: queued + running,
+                    max_inflight: d.info.max_inflight,
+                    max_contexts: d.info.max_contexts,
+                }
+            })
+            .collect()
     }
     pub fn open_session(&self) -> Result<SessionId> {
         let mut s = self.shared.lock();
@@ -290,17 +410,23 @@ impl Runtime {
             if device.runtime != self.id() {
                 return Err(Error::ForeignHandle);
             }
-            if device != self.cpu_device() {
-                return Err(Error::UnsupportedDevice(format!(
-                    "ordinal {}",
-                    device.ordinal
-                )));
-            }
+            let registered =
+                self.shared.devices.get(&device).ok_or_else(|| {
+                    Error::UnsupportedDevice(format!("ordinal {}", device.ordinal))
+                })?;
+
             let c = &self.shared.config;
             if s.inflight >= c.max_inflight {
                 return Err(Error::Busy {
                     resource: "global inflight",
                     limit: c.max_inflight,
+                });
+            }
+            let (queued, running) = device_queue_count(&s, device);
+            if queued + running >= registered.info.max_inflight {
+                return Err(Error::Busy {
+                    resource: "device inflight",
+                    limit: registered.info.max_inflight,
                 });
             }
             if s.sessions[&session].inflight >= c.max_session_inflight {
@@ -384,6 +510,9 @@ impl Runtime {
             s.next_event = s.next_event.checked_add(1).ok_or(Error::Overflow)?;
             let cancel = Arc::new(AtomicBool::new(false));
             let trace = EventTrace {
+                requested_backend: registered.info.backend,
+                requested_adapter: registered.info.adapter.clone(),
+                vulkan: None,
                 submitted_ns: submitted,
                 admitted_ns: self.shared.now(),
                 started_ns: None,
@@ -416,6 +545,7 @@ impl Runtime {
             s.queue.push_back(Job {
                 session,
                 event,
+                device,
                 graph,
                 inputs,
                 outputs,
@@ -605,6 +735,12 @@ impl Runtime {
                 return Err(Error::Internal("session inflight count mismatch"));
             }
         }
+        for d in self.shared.devices.values() {
+            let (queued, running) = device_queue_count(&s, d.info.id);
+            if queued + running > d.info.max_inflight || running > d.info.max_contexts {
+                return Err(Error::Internal("per-device queue bound"));
+            }
+        }
         for job in &s.queue {
             if s.events
                 .get(&job.event)
@@ -690,13 +826,23 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
     loop {
         let job = {
             let mut s = shared.lock();
-            while (s.queue.is_empty() || s.paused) && !s.shutdown {
+            let job = loop {
+                if s.queue.is_empty() && s.shutdown {
+                    return;
+                }
+                let position = if s.paused {
+                    None
+                } else {
+                    s.queue.iter().position(|j| {
+                        device_queue_count(&s, j.device).1
+                            < shared.devices[&j.device].info.max_contexts
+                    })
+                };
+                if let Some(pos) = position {
+                    break s.queue.remove(pos).expect("registered queued job");
+                }
                 s = shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
-            }
-            if s.queue.is_empty() && s.shutdown {
-                return;
-            }
-            let job = s.queue.pop_front().expect("nonempty queue");
+            };
             let r = s.events.get_mut(&job.event).expect("queued event");
             r.status.phase = JobPhase::Running;
             r.status.trace.started_ns = Some(shared.now());
@@ -708,7 +854,8 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
         let session = job.session;
         let event = job.event;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.run(&shared.config.graph_limits, shared.backend.as_ref())
+            let backend = shared.devices[&job.device].backend.as_ref();
+            job.run(&shared.config.graph_limits, backend)
         }))
         .unwrap_or(Err(Error::WorkerPanicked));
         let mut s = shared.lock();
@@ -720,8 +867,14 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
         release_slots(&mut s, session, event);
         let mut wall = None;
         let mut nodes = Vec::new();
+        let mut vulkan = None;
         let phase = if cancelled {
-            drop(result);
+            if let Ok(Some(result)) = result {
+                wall = Some(result.wall_ns);
+                nodes = result.nodes;
+                vulkan = result.vulkan;
+                drop(result.outputs);
+            }
             s.cancelled = s.cancelled.saturating_add(1);
             JobPhase::Cancelled
         } else {
@@ -729,6 +882,7 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
                 Ok(Some(result)) => {
                     wall = Some(result.wall_ns);
                     nodes = result.nodes;
+                    vulkan = result.vulkan;
                     let count = u64::try_from(result.outputs.len()).ok();
                     if count.and_then(|n| s.next_output.checked_add(n)).is_none() {
                         s.failed = s.failed.saturating_add(1);
@@ -782,6 +936,7 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
             r.status.trace.finished_ns = Some(shared.now());
             r.status.trace.graph_wall_ns = wall;
             r.status.trace.nodes = nodes;
+            r.status.trace.vulkan = vulkan;
         }
         drop(s);
         shared.wake.notify_all();

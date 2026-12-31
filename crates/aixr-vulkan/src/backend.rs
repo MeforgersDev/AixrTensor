@@ -90,6 +90,8 @@ pub struct ExecutionStats {
     pub tensor_upload_bytes: u64,
     pub parameter_upload_bytes: u64,
     pub download_bytes: u64,
+    /// Scalar validation readbacks, included in download_bytes.
+    pub validation_download_bytes: u64,
     pub submissions: u64,
     /// Host wall time measured across vkQueueSubmit + fence wait, including
     /// transfer and compute submissions. This is not a GPU timestamp.
@@ -101,6 +103,7 @@ struct Stats {
     tensor_upload_bytes: AtomicU64,
     parameter_upload_bytes: AtomicU64,
     download_bytes: AtomicU64,
+    validation_download_bytes: AtomicU64,
     submissions: AtomicU64,
     host_submit_wait_ns: AtomicU64,
 }
@@ -132,6 +135,7 @@ impl Stats {
             tensor_upload_bytes: self.tensor_upload_bytes.load(Ordering::Relaxed),
             parameter_upload_bytes: self.parameter_upload_bytes.load(Ordering::Relaxed),
             download_bytes: self.download_bytes.load(Ordering::Relaxed),
+            validation_download_bytes: self.validation_download_bytes.load(Ordering::Relaxed),
             submissions: self.submissions.load(Ordering::Relaxed),
             host_submit_wait_ns: self.host_submit_wait_ns.load(Ordering::Relaxed),
         }
@@ -467,6 +471,137 @@ impl VulkanBackend {
             groups,
         )?;
         Ok(out)
+    }
+
+    /// Upload canonical packed [N,K] weights once into compact device storage.
+    /// This accepts only already validated aixr-quant::PackedWeights.
+    pub fn upload_quantized_weights(
+        &self,
+        weights: &aixr_quant::PackedWeights,
+    ) -> Result<crate::GpuQuantizedWeights> {
+        use crate::quantized::{payload_words, QuantLayout};
+        let layout = QuantLayout::new(weights)?;
+        let payload_bytes = weights.packed_bytes().len();
+        let bytes = memory::f32_buffer_bytes(
+            payload_bytes.div_ceil(4),
+            self.info().max_storage_buffer_range,
+        )?;
+        memory::f32_buffer_bytes(weights.scales().len(), self.info().max_storage_buffer_range)?;
+        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        if payload_bytes != 0 {
+            let words = payload_words(weights.packed_bytes())?;
+            let mut staging =
+                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            staging.write_u32(&words)?;
+            self.copy_upload(&staging, &allocation, bytes)?;
+            add_counter(&self.stats.tensor_upload_bytes, bytes);
+        }
+        let scales = self.upload(weights.scales())?;
+        Ok(crate::GpuQuantizedWeights {
+            payload: allocation,
+            scales,
+            layout,
+            payload_bytes,
+        })
+    }
+
+    /// Strict finite check of a resident F32 tensor. Only a 4-byte flag
+    /// is read back; no tensor data is copied to host for validation.
+    fn require_finite_quantized(&self, input: &GpuBuffer, operation: &'static str) -> Result<()> {
+        self.check(input)?;
+        if input.is_empty() {
+            return Ok(());
+        }
+        let flag = self.empty_or_output(1)?;
+        self.dispatch(
+            Kernel::CheckFinite,
+            input,
+            input,
+            &flag,
+            [
+                u32::try_from(input.len()).map_err(|_| Error::Overflow)?,
+                0,
+                0,
+                0,
+            ],
+            [1, 1, 1],
+        )?;
+        let value = self.download(&flag)?;
+        add_counter(&self.stats.validation_download_bytes, 4);
+        if value == [0.0] {
+            Ok(())
+        } else if value == [1.0] {
+            Err(Error::NonFinite { operation })
+        } else {
+            Err(Error::Internal("invalid finite-check flag".into()))
+        }
+    }
+
+    /// Packed F32 matrix multiplication: activation [M,K], weights [N,K],
+    /// output [M,N]. A vector is M=1. Input and output finiteness are
+    /// validated with native GPU scans, each transferring only a scalar
+    /// flag. No full dequantized matrix or activation readback is used.
+    pub fn quantized_matmul_buffers(
+        &self,
+        input: &GpuBuffer,
+        weights: &crate::GpuQuantizedWeights,
+        rows: usize,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        self.check(&weights.scales)?;
+        if !Arc::ptr_eq(&weights.payload.ctx, &self.ctx) {
+            return Err(Error::ForeignBuffer);
+        }
+        let m = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        let l = weights.layout;
+        let expected_input = checked_count(m, l.columns)?;
+        if input.len() != expected_input {
+            return Err(Error::InvalidShape(format!(
+                "quantized activation len {}, expected {expected_input}",
+                input.len()
+            )));
+        }
+        let out_count = checked_count(m, l.rows)?;
+        let groups = [groups_for(l.rows, 8), groups_for(m, 8), 1];
+        memory::f32_buffer_bytes(out_count, self.info().max_storage_buffer_range)?;
+        if out_count != 0 {
+            Kernel::QuantizedMatmul.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        // Even if N=0, the CPU strict contract rejects nonfinite inputs.
+        self.require_finite_quantized(input, "quantized activation")?;
+        let result = self.empty_or_output(out_count)?;
+        self.dispatch_allocations(
+            Kernel::QuantizedMatmul,
+            &[
+                &input.allocation,
+                &weights.payload,
+                &weights.scales.allocation,
+            ],
+            &result,
+            &[
+                m,
+                l.columns,
+                l.rows,
+                l.block_size,
+                l.blocks_per_row,
+                l.row_bytes,
+                l.full_block_bytes,
+                l.bits,
+            ],
+            groups,
+        )?;
+        self.require_finite_quantized(&result, "quantized accumulation")?;
+        Ok(result)
+    }
+
+    /// Strict vector variant: input length K, output length N.
+    pub fn quantized_matvec_buffer(
+        &self,
+        input: &GpuBuffer,
+        weights: &crate::GpuQuantizedWeights,
+    ) -> Result<GpuBuffer> {
+        self.quantized_matmul_buffers(input, weights, 1)
     }
 
     /// Upload a dense boolean allow-mask as device-resident u32 words.

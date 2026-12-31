@@ -78,9 +78,10 @@ Use the adapter index reported by devices. By default, only physical integrated
 or discrete GPU adapters are allowed. For Mesa Lavapipe or another software
 Vulkan adapter, append --allow-software-vulkan explicitly. A software adapter
 is NOT physical GPU qualification or performance evidence. Vulkan supports
-F32 contiguous values, rank-2 matmul, equal-shape binary ops, matrix+bias add,
-unary ops, last-axis reductions and softmax, and unweighted trailing-axis
-normalization. Other graphs fail before device creation; no CPU fallback.
+F32 contiguous values, rank-2 and equal-batch matmul, equal-shape binary ops,
+matrix+bias add, unary ops, last-axis reductions and softmax, unweighted
+trailing-axis normalization, and exact-batch streaming attention. Other graph
+operations fail before device creation; no CPU fallback.
 
 The run report includes actual adapter identity/type/UUID, dispatch count,
 tensor/parameter upload and output download bytes, submissions, host queue
@@ -155,3 +156,33 @@ and zero download bytes; backend parameter uploads remain separately accounted.
 Host operator wall time includes allocation, queue submission and fence,
 not GPU timestamps. A software Vulkan adapter is explicitly marked correctness
 only and receives no physical GPU throughput figure.
+
+### Native batched matmul and streaming attention
+
+With the Vulkan feature, matmul supports contiguous F32 operands of rank 2
+or higher with *identical* leading dimensions. Rank-1 vector cases and batch
+broadcast remain CPU-only. Equal batch/head dimensions flatten to the native
+batched shader without host reconstruction.
+
+Attention requires contiguous F32 Q/K/V with equal leading batch/head
+dimensions, positive query/key head width, matching key/value sequence
+length, and nonnegative normal F32 scale or zero (omitted defaults to
+1/sqrt(head width)). The GPU supports top-left causal masking and exact
+shared `[query_rows,key_rows]` or exact full
+`[...batch_dimensions,query_rows,key_rows]` boolean masks. Other mask
+broadcasting and batch broadcasting remain CPU-only and are rejected
+before device initialization. All-masked rows and empty key sequences
+yield zeros. The native streaming kernel avoids allocating a dense
+score/probability matrix; it recomputes scores per 64-column output tile,
+and the graph preflight includes additional score work in its budget.
+
+Explicit masks are uploaded as u32 words. The report's
+`vulkan.mask_upload_bytes` is a **subset** of `tensor_upload_bytes`,
+not extra traffic to be summed with it. Unmasked causal attention does
+not upload a dense mask. Device buffers produced by batched matmul stay
+resident for downstream attention. Software Vulkan correctness tests
+do not certify physical GPU performance.
+
+~~~sh
+cargo run -p aixr-graph --features vulkan -- verify crates/aixr-graph/fixtures/batched_attention.axt.json --candidate vulkan:0 --reference cpu-f64 --allow-software-vulkan
+~~~

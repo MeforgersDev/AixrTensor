@@ -37,6 +37,8 @@ pub struct VulkanReport {
     pub adapter: VulkanAdapterReport,
     pub dispatches: u64,
     pub tensor_upload_bytes: u64,
+    /// Subset of tensor_upload_bytes: explicit device boolean masks encoded as u32.
+    pub mask_upload_bytes: u64,
     pub parameter_upload_bytes: u64,
     pub download_bytes: u64,
     pub submissions: u64,

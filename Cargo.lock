@@ -48,6 +48,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-linalg"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
+
+[[package]]
 name = "aixr-memory"
 version = "0.1.0"
 
@@ -115,6 +122,30 @@ dependencies = [
  "aixr-core",
  "aixr-graph",
  "aixr-memory",
+ "aixr-vulkan",
+]
+
+[[package]]
+name = "aixr-signal"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
+
+[[package]]
+name = "aixr-sparse"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
+
+[[package]]
+name = "aixr-spatial-sequence"
+version = "0.1.0"
+dependencies = [
+ "aixr-autograd",
+ "aixr-core",
+ "aixr-nn",
 ]
 
 [[package]]
@@ -130,6 +161,8 @@ dependencies = [
 name = "aixr-vulkan"
 version = "0.1.0"
 dependencies = [
+ "aixr-core",
+ "aixr-quant",
  "ash",
 ]
 

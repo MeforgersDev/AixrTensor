@@ -204,3 +204,84 @@ fn actual_resident_matmul_benchmark_no_intermediate_transfers() {
     }
     eprintln!("resident benchmark: 3 measured native dispatches, 0 measured tensor upload/readback bytes, both verifications passed");
 }
+
+#[test]
+#[ignore = "requires explicit Vulkan adapter"]
+fn actual_batched_matmul_and_streaming_attention_with_resident_queries() {
+    let adapter: usize = env::var("AIXR_VULKAN_TEST_DEVICE")
+        .expect("set AIXR_VULKAN_TEST_DEVICE")
+        .parse()
+        .unwrap();
+    let software = env::var("AIXR_VULKAN_TEST_ALLOW_SOFTWARE").as_deref() == Ok("1");
+    let device = format!("vulkan:{adapter}");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/batched_attention.axt.json");
+    let mut run = executable();
+    run.arg("run")
+        .arg(&path)
+        .args(["--device", &device, "--strict-device"]);
+    if software {
+        run.arg("--allow-software-vulkan");
+    }
+    let result = run.output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["fallback_used"], false);
+    assert_eq!(report["vulkan"]["dispatches"], 6);
+    assert_eq!(report["vulkan"]["tensor_upload_bytes"], 440);
+    assert_eq!(report["vulkan"]["mask_upload_bytes"], 120);
+    assert_eq!(report["vulkan"]["download_bytes"], 256);
+    assert_eq!(report["vulkan"]["parameter_upload_bytes"], 144);
+    assert_eq!(report["outputs"]["shared"]["shape"], json!([2, 2, 2, 2]));
+    // With zero score scale, every allowed key carries equal weight. The
+    // second row of the shared mask permits no keys and must be exactly zero.
+    assert_eq!(
+        report["outputs"]["shared"]["data"],
+        json!([6., 8., 0., 0., 2., 6., 0., 0., 5., 7., 0., 0., 4., -6., 0., 0.])
+    );
+    let trace = report["trace"].as_array().unwrap();
+    assert_eq!(
+        trace
+            .iter()
+            .map(|r| r["operation"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            "matmul",
+            "attention",
+            "attention",
+            "attention",
+            "add",
+            "relu"
+        ]
+    );
+    for row in trace {
+        assert_eq!(row["device"], device);
+        assert_eq!(row["backend"], "aixr-vulkan native Vulkan");
+    }
+    // Q is produced by native batched matmul and consumed three times on
+    // device; no host readback or intermediate upload is reflected in stats.
+    let mut verify = executable();
+    verify
+        .arg("verify")
+        .arg(&path)
+        .args(["--candidate", &device, "--reference", "cpu-f64"]);
+    if software {
+        verify.arg("--allow-software-vulkan");
+    }
+    let result = verify.output().unwrap();
+    assert!(
+        result.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&result.stderr),
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["passed"],
+        true
+    );
+    eprintln!("batch/head attention graph: 6 native dispatches, 320 input bytes + 120 mask bytes, 256 requested output bytes; independent F64 oracle passes");
+}

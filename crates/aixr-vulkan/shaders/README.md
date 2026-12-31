@@ -1,6 +1,6 @@
 # Reproducible native Vulkan kernels
 
-The nine SPIR-V modules in spv/ are generated directly from the GLSL
+The eleven SPIR-V modules in spv/ are generated directly from the GLSL
 compute sources in this directory. The runtime embeds these modules; Cargo
 does not require Python, GLSL tooling, an external tensor engine, or a driver
 just to compile the crate.
@@ -27,7 +27,7 @@ storage bindings use set 0, bindings 0/1/2 for inputs/output, binding 3 for
 four u32 parameters in a device-local storage buffer. For the bias transform,
 parameter 2 enables ReLU; setting it to zero produces only the row bias sum.
 
-These kernels are contiguous F32, not a full strided/batched/quantized tensor
+The initial W1 kernels are contiguous F32, not a full strided tensor
 implementation. Transcendental functions use Vulkan GLSL floating arithmetic.
 The tested numeric domain currently consists of finite ordinary values
 (including negative values for the ReLU path and positive inputs for log/sqrt).
@@ -81,3 +81,16 @@ The raw-bit classification of exceptional score/value cases does not claim
 full IEEE conformance for arbitrary drivers. Dot products use native F32
 tree reduction with overflow classification. No physical GPU performance
 or hardware-specific precision path has been qualified by software Vulkan.
+
+## Quantized linear products (Wave 4)
+
+quantized_matmul.comp uses the 8×8 shared-tile geometry and canonical
+byte-aligned packed Q4/Q8 output rows. Its five storage descriptors are
+activations, u32 payload words, F32 scales, output, and eight u32 parameters
+[M,K,N,block_size,blocks_per_row,row_bytes,full_block_bytes,bits].
+No dense global dequantization is performed; the workgroup scratch is
+512 bytes. check_finite.comp scans raw F32 bits in a 64-lane workgroup and
+reduces one scalar flag used for strict input/output validation. It uses
+four bindings (the second input is an unused alias), four parameter words
+[count,0,0,0], and 256 bytes of shared scratch. See QUANTIZED_OPERATIONS.md
+for transfer accounting and limitations.

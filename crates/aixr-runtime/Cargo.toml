@@ -10,3 +10,8 @@ description = "Native CPU graph queue, resource sessions and bounded host stagin
 aixr-core = { path = "../aixr-core" }
 aixr-graph = { path = "../aixr-graph" }
 aixr-memory = { path = "../aixr-memory" }
+aixr-vulkan = { path = "../aixr-vulkan", optional = true }
+
+[features]
+default = []
+vulkan = ["dep:aixr-vulkan", "aixr-graph/vulkan"]

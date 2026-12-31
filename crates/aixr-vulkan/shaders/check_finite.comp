@@ -1,0 +1,26 @@
+#version 450
+// One workgroup scans raw F32 bit patterns and emits a single F32 flag.
+// No tensor is copied to host to validate its finiteness.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X { uint values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Unused { uint values[]; } unused_input;
+layout(set=0,binding=2,std430) writeonly buffer Z { float values[]; } z;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
+shared uint partial[64];
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint count = params.values[0];
+    uint bad = 0u;
+    // The maximum storage buffer range bounds the F32 element count below
+    // 2^30: incrementing by 64 cannot overflow a shader u32 index.
+    for (uint i = lane; i < count; i += 64u) {
+        bad |= uint((x.values[i] & 0x7f800000u) == 0x7f800000u);
+    }
+    partial[lane] = bad;
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (lane < step) partial[lane] |= partial[lane + step];
+        barrier();
+    }
+    if (lane == 0u) z.values[0] = float(partial[0]);
+}

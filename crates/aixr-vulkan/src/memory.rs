@@ -8,7 +8,7 @@ pub(crate) struct Allocation {
     memory: vk::DeviceMemory,
     /// Descriptor range and buffer size, not the allocator's padded size.
     pub(crate) bytes: vk::DeviceSize,
-    allocation_bytes: vk::DeviceSize,
+    pub(crate) allocation_bytes: vk::DeviceSize,
     flags: vk::MemoryPropertyFlags,
 }
 

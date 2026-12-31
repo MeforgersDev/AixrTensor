@@ -3,7 +3,8 @@
 //! F32 device buffers, elementwise arithmetic, tiled rank-2 matmul and fused
 //! row bias/ReLU. Row reductions, stable softmax/log-softmax, and unweighted
 //! layer/RMS normalization run via native workgroup reductions. Device
-//! capabilities are enumerated from the Vulkan driver.
+//! capabilities are enumerated from the Vulkan driver. Native batched matmul,
+//! streaming attention and compact Q4/Q8 linear products are also available.
 
 mod backend;
 mod context;
@@ -11,6 +12,7 @@ mod error;
 mod instance;
 mod memory;
 mod pipeline;
+mod quantized;
 
 pub use backend::{
     AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp, ExecutionStats,
@@ -19,3 +21,4 @@ pub use backend::{
 pub use error::{Error, Result};
 pub use instance::{enumerate_devices, AdapterKind, AdapterPolicy, DeviceInfo, MemoryHeap};
 pub use memory::{GpuBuffer, GpuMask};
+pub use quantized::GpuQuantizedWeights;

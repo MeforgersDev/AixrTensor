@@ -9,6 +9,7 @@ mod runtime;
 mod types;
 pub use aixr_graph::schema::TensorSet;
 pub use aixr_graph::{Graph, Limits, TensorData};
+pub use backend::enumerate_vulkan_adapters;
 pub use data::PooledTensor;
 pub use runtime::Runtime;
 pub use types::*;

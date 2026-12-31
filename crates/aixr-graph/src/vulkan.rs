@@ -8,7 +8,8 @@ use crate::{
     validate::{validate, ValidatedGraph},
 };
 use aixr_vulkan::{
-    AdapterPolicy, BinaryOp, DeviceInfo, GpuBuffer, RowReduction, UnaryOp, VulkanBackend,
+    AdapterPolicy, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp,
+    DeviceInfo, GpuBuffer, RowReduction, UnaryOp, VulkanBackend,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +24,18 @@ enum Command {
         rows: usize,
         inner: usize,
         cols: usize,
+    },
+    BatchedMatmul {
+        batches: usize,
+        rows: usize,
+        inner: usize,
+        cols: usize,
+    },
+    Attention {
+        shape: AttentionShape,
+        causal: bool,
+        scale: Option<f32>,
+        mask_layout: Option<AttentionMaskLayout>,
     },
     Bias {
         matrix: usize,
@@ -62,10 +75,38 @@ fn dims_product(shape: &[usize]) -> Result<usize> {
         .ok_or_else(|| E::Limit("Vulkan row shape overflow".into()))
 }
 
+fn check_shader_dimensions(node: &str, dims: &[usize]) -> Result<()> {
+    if dims.iter().any(|&d| u32::try_from(d).is_err()) {
+        return Err(unsupported(node, "shader dimensions exceed u32 indexing"));
+    }
+    Ok(())
+}
+
+// The native graph estimates one score evaluation per query and key. The
+// streaming Vulkan shader repeats score work for each extra 64-value tile.
+// Account for that additional algorithmic work, not machine instruction count.
+fn attention_extra_work(s: AttentionShape) -> Result<u64> {
+    let tiles = s.value_width.div_ceil(64).saturating_sub(1);
+    let dot_work = s
+        .head_width
+        .checked_mul(2)
+        .and_then(|d| d.checked_add(16))
+        .ok_or_else(|| E::Limit("Vulkan attention work overflow".into()))?;
+    if tiles == 0 || s.batches == 0 || s.query_rows == 0 || s.key_rows == 0 {
+        return Ok(0);
+    }
+    [s.batches, s.query_rows, s.key_rows, tiles, dot_work]
+        .into_iter()
+        .try_fold(1u64, |work, d| {
+            work.checked_mul(d as u64)
+                .ok_or_else(|| E::Limit("Vulkan attention work overflow".into()))
+        })
+}
+
 /// Preflight all graph operations before touching a device or uploading data.
-/// This first Vulkan subset is contiguous F32, rank-2 matmul, same-shaped
-/// binary operations, a true matrix + rank-1 bias shader, and unary ops.
-fn commands(graph: &Graph, plan: &ValidatedGraph) -> Result<Vec<Command>> {
+/// Vulkan subset requires contiguous F32. Batched matmul and attention strictly
+/// require matching leading dimensions and attention mask layouts.
+fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec<Command>> {
     if plan
         .values
         .values()
@@ -81,6 +122,7 @@ fn commands(graph: &Graph, plan: &ValidatedGraph) -> Result<Vec<Command>> {
         ));
     }
     let mut result = Vec::with_capacity(plan.node_order.len());
+    let mut estimated_work = plan.estimated_scalar_work;
     for &i in &plan.node_order {
         let node = &graph.nodes[i];
         let meta = |arg: usize| {
@@ -92,13 +134,90 @@ fn commands(graph: &Graph, plan: &ValidatedGraph) -> Result<Vec<Command>> {
         let command = match node.op {
             Operation::Matmul => {
                 let b = meta(1)?;
-                if a.shape.len() != 2 || b.shape.len() != 2 {
-                    return Err(unsupported(&node.id, "matmul requires two rank-2 inputs"));
+                let rank = a.shape.len();
+                if rank < 2 || b.shape.len() != rank || a.shape[..rank - 2] != b.shape[..rank - 2] {
+                    return Err(unsupported(&node.id, "matmul supports rank >= 2 and exactly matching leading dimensions (no vectors or batch broadcasting)"));
                 }
-                Command::Matmul {
-                    rows: a.shape[0],
-                    inner: a.shape[1],
-                    cols: b.shape[1],
+                let (rows, inner, cols) = (a.shape[rank - 2], a.shape[rank - 1], b.shape[rank - 1]);
+                if rank == 2 {
+                    Command::Matmul { rows, inner, cols }
+                } else {
+                    let batches = dims_product(&a.shape[..rank - 2])?;
+                    check_shader_dimensions(&node.id, &[batches, rows, inner, cols])?;
+                    Command::BatchedMatmul {
+                        batches,
+                        rows,
+                        inner,
+                        cols,
+                    }
+                }
+            }
+            Operation::Attention => {
+                let k = meta(1)?;
+                let v = meta(2)?;
+                let rank = a.shape.len();
+                if rank < 2
+                    || k.shape.len() != rank
+                    || v.shape.len() != rank
+                    || a.shape[..rank - 2] != k.shape[..rank - 2]
+                    || a.shape[..rank - 2] != v.shape[..rank - 2]
+                {
+                    return Err(unsupported(&node.id, "attention requires identical leading batch/head dimensions (no batch broadcasting)"));
+                }
+                let leading = &a.shape[..rank - 2];
+                let shape = AttentionShape {
+                    batches: dims_product(leading)?,
+                    query_rows: a.shape[rank - 2],
+                    key_rows: k.shape[rank - 2],
+                    head_width: a.shape[rank - 1],
+                    value_width: v.shape[rank - 1],
+                };
+                check_shader_dimensions(
+                    &node.id,
+                    &[
+                        shape.batches,
+                        shape.query_rows,
+                        shape.key_rows,
+                        shape.head_width,
+                        shape.value_width,
+                    ],
+                )?;
+                let scale = node.attrs.scale.map(|s| s as f32);
+                if scale.is_some_and(|s| !s.is_finite() || s < 0.0 || (s != 0.0 && !s.is_normal()))
+                {
+                    return Err(unsupported(
+                        &node.id,
+                        "attention scale must be zero or positive normal F32",
+                    ));
+                }
+                let mask_layout = if let Some(mask) = &node.attrs.mask {
+                    let shared = [shape.query_rows, shape.key_rows];
+                    let mut full = leading.to_vec();
+                    full.extend(shared);
+                    if mask.shape == shared {
+                        Some(AttentionMaskLayout::Shared)
+                    } else if mask.shape == full {
+                        Some(AttentionMaskLayout::PerBatch)
+                    } else {
+                        return Err(unsupported(&node.id, "attention mask must be exact [query,key] or full batch dimensions + [query,key]"));
+                    }
+                } else {
+                    None
+                };
+                estimated_work = estimated_work
+                    .checked_add(attention_extra_work(shape)?)
+                    .ok_or_else(|| E::Limit("Vulkan work overflow".into()))?;
+                if estimated_work > limits.max_scalar_work {
+                    return Err(E::Limit(
+                        "Vulkan attention value-tile score recomputation exceeds work budget"
+                            .into(),
+                    ));
+                }
+                Command::Attention {
+                    shape,
+                    causal: node.attrs.causal.unwrap_or(false),
+                    scale,
+                    mask_layout,
                 }
             }
             Operation::Add | Operation::Sub | Operation::Mul | Operation::Div => {
@@ -238,7 +357,7 @@ pub fn execute_vulkan(
     allow_software: bool,
 ) -> Result<RunReport> {
     let validation = validate(graph, limits)?;
-    let commands = commands(graph, &validation)?;
+    let commands = commands(graph, &validation, limits)?;
     let resolved = resolve_inputs(graph, external, limits)?;
     let device = format!("vulkan:{adapter_index}");
     let start = Instant::now();
@@ -270,6 +389,7 @@ pub fn execute_vulkan(
         }
     }
     let mut trace = Vec::with_capacity(commands.len());
+    let mut mask_upload_bytes = 0u64;
     for (&index, command) in validation.node_order.iter().zip(commands) {
         let node = &graph.nodes[index];
         let args: Vec<_> = node
@@ -288,6 +408,58 @@ pub fn execute_vulkan(
             Command::Unary(op) => backend.unary_buffer(op, args[0]),
             Command::Matmul { rows, inner, cols } => {
                 backend.matmul_buffers(args[0], args[1], rows, inner, cols)
+            }
+            Command::BatchedMatmul {
+                batches,
+                rows,
+                inner,
+                cols,
+            } => backend.batched_matmul_buffers(args[0], args[1], batches, rows, inner, cols),
+            Command::Attention {
+                shape,
+                causal,
+                scale,
+                mask_layout,
+            } => {
+                let mask = if mask_layout.is_some() {
+                    let spec = node
+                        .attrs
+                        .mask
+                        .as_ref()
+                        .ok_or_else(|| E::Validation("missing Vulkan attention mask".into()))?;
+                    let before = backend.stats().tensor_upload_bytes;
+                    let resident =
+                        backend
+                            .upload_attention_mask(&spec.values)
+                            .map_err(|e| E::Execution {
+                                node: node.id.clone(),
+                                detail: e.to_string(),
+                            })?;
+                    let after = backend.stats().tensor_upload_bytes;
+                    mask_upload_bytes = mask_upload_bytes
+                        .checked_add(after.checked_sub(before).ok_or_else(|| {
+                            E::Validation("Vulkan upload counter underflow".into())
+                        })?)
+                        .ok_or_else(|| E::Limit("Vulkan mask transfer counter overflow".into()))?;
+                    Some(resident)
+                } else {
+                    None
+                };
+                let mask = mask
+                    .as_ref()
+                    .zip(mask_layout)
+                    .map(|(buffer, layout)| AttentionMask { buffer, layout });
+                backend.scaled_dot_product_attention_buffers(
+                    args[0],
+                    args[1],
+                    args[2],
+                    shape,
+                    AttentionOptions {
+                        causal,
+                        scale,
+                        mask,
+                    },
+                )
             }
             Command::Bias {
                 matrix,
@@ -401,6 +573,7 @@ pub fn execute_vulkan(
             adapter: adapter_report(backend.info()),
             dispatches: stats.dispatches,
             tensor_upload_bytes: stats.tensor_upload_bytes,
+            mask_upload_bytes,
             parameter_upload_bytes: stats.parameter_upload_bytes,
             download_bytes: stats.download_bytes,
             submissions: stats.submissions,
@@ -467,7 +640,7 @@ mod tests {
     fn preflight_selects_matmul_real_bias_and_relu() {
         let g = test_graph();
         let p = validate(&g, &Limits::default()).unwrap();
-        let c = commands(&g, &p).unwrap();
+        let c = commands(&g, &p, &Limits::default()).unwrap();
         assert!(matches!(
             c[0],
             Command::Matmul {
@@ -501,5 +674,168 @@ mod tests {
         let err = execute_vulkan(&g, &TensorSet::new(), &Limits::default(), usize::MAX, false)
             .unwrap_err();
         assert!(matches!(err, E::Unsupported(_)));
+    }
+}
+
+#[cfg(test)]
+mod batched_attention_tests {
+    use super::*;
+    use crate::schema::{AttentionMaskSpec, Attributes, Input, Node};
+
+    fn input(id: &str, shape: Vec<usize>) -> Input {
+        Input {
+            id: id.into(),
+            shape,
+            dtype: FloatType::F32,
+            data: None,
+        }
+    }
+    fn attention_graph(q: Vec<usize>, k: Vec<usize>, v: Vec<usize>, attrs: Attributes) -> Graph {
+        Graph {
+            version: 1,
+            inputs: vec![input("Q", q), input("K", k), input("V", v)],
+            nodes: vec![Node {
+                id: "O".into(),
+                op: Operation::Attention,
+                inputs: vec!["Q".into(), "K".into(), "V".into()],
+                attrs,
+            }],
+            outputs: vec!["O".into()],
+        }
+    }
+    fn reject_before_device(g: &Graph) {
+        let l = Limits::default();
+        validate(g, &l).expect("CPU schema must support case");
+        let err = execute_vulkan(g, &TensorSet::new(), &l, usize::MAX, false).unwrap_err();
+        assert!(matches!(err, E::Unsupported(_)), "{err}");
+    }
+
+    #[test]
+    fn batch_and_mask_preflight_select_exact_kernel_layouts() {
+        let l = Limits::default();
+        let g: Graph =
+            serde_json::from_str(include_str!("../fixtures/batched_attention.axt.json")).unwrap();
+        let plan = validate(&g, &l).unwrap();
+        let c = commands(&g, &plan, &l).unwrap();
+        assert!(matches!(
+            c[0],
+            Command::BatchedMatmul {
+                batches: 4,
+                rows: 2,
+                inner: 2,
+                cols: 2
+            }
+        ));
+        assert!(matches!(
+            c[1],
+            Command::Attention {
+                shape: AttentionShape {
+                    batches: 4,
+                    query_rows: 2,
+                    key_rows: 3,
+                    head_width: 2,
+                    value_width: 2
+                },
+                causal: true,
+                scale: None,
+                mask_layout: None
+            }
+        ));
+        assert!(matches!(
+            c[2],
+            Command::Attention {
+                mask_layout: Some(AttentionMaskLayout::Shared),
+                scale: Some(0.0),
+                ..
+            }
+        ));
+        assert!(matches!(
+            c[3],
+            Command::Attention {
+                mask_layout: Some(AttentionMaskLayout::PerBatch),
+                scale: Some(1.0),
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn strict_gpu_rejects_native_cpu_batch_broadcast_and_vectors() {
+        for (a, b) in [
+            (vec![2, 2, 3], vec![1, 3, 2]),
+            (vec![2, 3], vec![2, 3, 2]),
+            (vec![3], vec![3, 2]),
+        ] {
+            let g = Graph {
+                version: 1,
+                inputs: vec![input("A", a), input("B", b)],
+                nodes: vec![Node {
+                    id: "O".into(),
+                    op: Operation::Matmul,
+                    inputs: vec!["A".into(), "B".into()],
+                    attrs: Attributes::default(),
+                }],
+                outputs: vec!["O".into()],
+            };
+            reject_before_device(&g);
+        }
+        let g = attention_graph(
+            vec![2, 2, 3],
+            vec![1, 4, 3],
+            vec![2, 4, 5],
+            Attributes::default(),
+        );
+        reject_before_device(&g);
+    }
+    #[test]
+    fn strict_gpu_rejects_partial_mask_broadcast_and_subnormal_scale() {
+        for mask_shape in [vec![1, 2, 4], vec![2, 1, 4], vec![4]] {
+            let len = mask_shape.iter().product();
+            let attrs = Attributes {
+                mask: Some(AttentionMaskSpec {
+                    shape: mask_shape,
+                    values: vec![true; len],
+                }),
+                ..Attributes::default()
+            };
+            reject_before_device(&attention_graph(
+                vec![2, 2, 3],
+                vec![2, 4, 3],
+                vec![2, 4, 5],
+                attrs,
+            ));
+        }
+        let attrs = Attributes {
+            scale: Some(f64::from(f32::from_bits(1))),
+            ..Attributes::default()
+        };
+        reject_before_device(&attention_graph(
+            vec![2, 2, 3],
+            vec![2, 4, 3],
+            vec![2, 4, 5],
+            attrs,
+        ));
+    }
+    #[test]
+    fn tiled_score_recomputation_increases_preflight_work_budget() {
+        let g = attention_graph(vec![2, 2], vec![3, 2], vec![3, 129], Attributes::default());
+        let unlimited = Limits::default();
+        let p = validate(&g, &unlimited).unwrap();
+        // 2 extra tiles x 2 queries x 3 keys x (2*2+16)
+        assert_eq!(
+            attention_extra_work(AttentionShape {
+                batches: 1,
+                query_rows: 2,
+                key_rows: 3,
+                head_width: 2,
+                value_width: 129
+            })
+            .unwrap(),
+            240
+        );
+        let l = Limits {
+            max_scalar_work: p.estimated_scalar_work + 239,
+            ..unlimited
+        };
+        assert!(matches!(commands(&g, &p, &l), Err(E::Limit(_))));
     }
 }

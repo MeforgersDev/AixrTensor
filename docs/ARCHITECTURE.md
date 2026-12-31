@@ -58,3 +58,24 @@ evidence of physical GPU acceleration.
 The current README and source/tests define the implemented surface rather
 than this sequence. Every new operator requires a mathematical specification,
 error conditions, supported dtype/layout matrix, and reference tests.
+
+## Sparse, spectral, factorization and device execution extensions
+
+The native sparse crate normalizes COO into canonical CSR and executes sparse
+products without dense materialization of sparse-sparse results. The signal
+crate uses separable complex F64 transforms (radix-2 FFT and direct DFT for
+other lengths), with bounded work and checked linear convolution/correlation.
+The linear algebra crate implements checked F64 pivoted LU, SPD Cholesky,
+thin Householder QR and full-column-rank least squares; it does not claim
+SVD, eigensystems or rank-revealing QR.
+
+Vulkan packed Q4 and Q8 operations upload canonical payload and scale buffers,
+then decode directly during matrix products. Explicit finite-check dispatches
+and flag readbacks are included in measured transfer counters. The graph
+executor retains intermediate tensors on the selected device and uses
+explicit transfer accounting for attention masks. Runtime sessions may admit
+Vulkan jobs with explicit adapter identity and software opt-in; context bounds
+are per registered adapter, and each job creates its own context. Host
+staging reservations do not measure or cap physical GPU allocations. Device
+identity checks and software correctness are not proof of physical hardware
+qualification.

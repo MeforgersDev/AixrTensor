@@ -64,4 +64,11 @@ jobs:
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"
           AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
-        run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_cli -- --ignored --nocapture
+        run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_cli --test vulkan_attention_edges -- --ignored --test-threads=1 --nocapture
+      - name: Actual software Vulkan compact Q4 and Q8
+        run: cargo test --locked -p aixr-vulkan --test vulkan_quantized -- --ignored --test-threads=1 --nocapture
+      - name: Actual software Vulkan runtime session
+        env:
+          AIXR_VULKAN_TEST_DEVICE: "0"
+          AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
+        run: cargo test --locked -p aixr-runtime --features vulkan --test vulkan_runtime -- --ignored --test-threads=1 --nocapture

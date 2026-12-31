@@ -15,6 +15,9 @@ pub enum Error {
     DeviceKindMismatch(String),
     InvalidShape(String),
     ForeignBuffer,
+    NonFinite {
+        operation: &'static str,
+    },
     Overflow,
     Limit {
         name: &'static str,
@@ -49,6 +52,7 @@ impl fmt::Display for Error {
             Self::DeviceKindMismatch(message) => write!(f,"Vulkan adapter policy rejected: {message}"),
             Self::InvalidShape(message) => write!(f,"invalid Vulkan operation shape: {message}"),
             Self::ForeignBuffer => write!(f,"buffer belongs to another Vulkan device context"),
+            Self::NonFinite { operation } => write!(f,"non-finite Vulkan value in {operation}"),
             Self::Overflow => write!(f,"Vulkan size or index arithmetic overflow"),
             Self::Limit{name,requested,maximum} => write!(f,"Vulkan {name} limit exceeded: requested {requested}, maximum {maximum}"),
             Self::NoMemoryType{required,type_bits} => write!(f,"no compatible Vulkan memory type (required {required:?}, allowed mask {type_bits:#x})"),

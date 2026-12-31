@@ -1,0 +1,12 @@
+[package]
+name = "aixr-spatial-sequence"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MeforgersDev/AixrTensor"
+description = "Native differentiable spatial and recurrent CPU primitives"
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+aixr-autograd = { path = "../aixr-autograd" }
+aixr-nn = { path = "../aixr-nn" }

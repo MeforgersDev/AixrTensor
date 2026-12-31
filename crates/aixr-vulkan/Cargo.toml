@@ -6,3 +6,7 @@ license.workspace = true
 
 [dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
+aixr-quant = { path = "../aixr-quant" }
+
+[dev-dependencies]
+aixr-core = { path = "../aixr-core" }
