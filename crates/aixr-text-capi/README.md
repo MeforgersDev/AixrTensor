@@ -1,6 +1,6 @@
 # aixr-text-capi
 
-Native C ABI v1 for the explicit Aixr compact text dialect and W11 resumable
+Native C ABI v2 for the explicit Aixr compact text dialect and resumable
 sampler. Header: include/aixr_text.h. Builds Rust rlib, staticlib and cdylib.
 The C API does not claim Llama/Gemma checkpoint or llama.cpp ABI compatibility.
 
@@ -75,7 +75,9 @@ busy release ordering, and compares token and logit arrays. Observed:
 
     C ABI sampled resume: checkpoint=129 bytes, tokens=[4,0,1,1,120], 259 logits bit-identical
 
-nm -D confirmed all 14 aixr_text_* exported symbols declared in header.
+The original v1 fixture confirmed 14 exported symbols. ABI v2 adds four
+entry points; the original function signatures and structure sizes remain
+unchanged.
 Rust integration tests exercise the same C entrypoints, limits, malformed
 input, output-copy contract, wrong-model checkpoint, cancellation and
 monotonic stale handles. C ABI binary layout verified on the Linux build
@@ -100,3 +102,15 @@ No upstream code copied.
   native exports data-only verified replay checkpoint, not upstream binary KV.
   Upstream ABI/runtime execution **NOT_RUN**; actual C harness is against
   native Aixr implementation only.
+
+## ABI v2 cooperative queue
+
+`aixr_text_model_open_scheduled` accepts explicit aggregate queue limits;
+`aixr_text_default_queue_limits` obtains the conservative defaults.
+`aixr_text_model_tick` steps exactly one runnable sequence, FIFO, and
+`aixr_text_model_usage` reports current logical KV payload and reserved
+KV/work. Starting/restoring a session checks aggregate limits before
+decoder replay. Sessions still have scoped IDs and can be stepped explicitly,
+cancelled, checkpointed or released with the original ABI functions. Terminal
+sequences retain their reservation until release. Calls remain synchronous
+on the model worker; this is not fused device batching.

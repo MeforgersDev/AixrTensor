@@ -767,3 +767,114 @@ pub unsafe extern "C" fn aixr_pipeline_last_error(
         Err(_) => INTERNAL,
     }
 }
+
+/// Fixed output of one explicit purge, never a side-effecting two-pass copy.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AixrPipelineStagingPurge {
+    pub removed_bytes: u64,
+    pub removed_allocations: u64,
+}
+/// Wait for the named native context's current graph job, then discard its
+/// idle staging allocations. Does not cancel work or purge resident tensors.
+/// # Safety
+/// The device ID points to readable UTF-8 bytes for the call duration and
+/// out points to a valid, writable aligned struct, nonoverlapping the input.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_pipeline_purge_staging(
+    rid: u64,
+    device: *const u8,
+    device_len: usize,
+    out: *mut AixrPipelineStagingPurge,
+) -> i32 {
+    ffi(|| {
+        valid_out(out)?;
+        let id = std::str::from_utf8(unsafe { input(device, device_len, 256)? })
+            .map_err(|_| invalid("device ID is not UTF-8"))?;
+        if id.is_empty() {
+            return Err(invalid("empty device ID"));
+        }
+        // Resolve runtime without holding registry or session-handle locks
+        // across the native context wait.
+        let r = runtime(rid)?;
+        let p = r.inner.purge_staging_pool(id).map_err(queue)?;
+        unsafe {
+            put(
+                out,
+                AixrPipelineStagingPurge {
+                    removed_bytes: p.removed_bytes,
+                    removed_allocations: p.removed_allocations,
+                },
+            )
+        }
+    })
+}
+
+/// Native staging snapshots, independently locked per registered context.
+/// This can wait for a current Vulkan stage; queue stats stay nonblocking.
+/// # Safety
+/// Same writable buffer contract as aixr_pipeline_stats. The JSON consists
+/// of a list of snapshots in sorted device-ID order.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_pipeline_staging_stats(
+    rid: u64,
+    out: *mut u8,
+    capacity: usize,
+    needed: *mut usize,
+) -> i32 {
+    ffi(|| {
+        valid_out(needed)?;
+        let r = runtime(rid)?;
+        let snapshots = r.inner.staging_pool_stats().map_err(queue)?;
+        unsafe { copy_json(&snapshots, out, capacity, needed) }
+    })
+}
+
+/// Native device allocation cache stats. Locks contexts, not queue registry.
+/// # Safety
+/// Same pointer contract as aixr_pipeline_staging_stats.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_pipeline_device_pool_stats(
+    rid: u64,
+    out: *mut u8,
+    capacity: usize,
+    needed: *mut usize,
+) -> i32 {
+    ffi(|| {
+        valid_out(needed)?;
+        let r = runtime(rid)?;
+        let snapshots = r.inner.device_pool_stats().map_err(queue)?;
+        unsafe { copy_json(&snapshots, out, capacity, needed) }
+    })
+}
+
+/// Purge idle device allocations, not resident constants or active aliases.
+/// # Safety
+/// Same pointer contract as aixr_pipeline_purge_staging.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_pipeline_purge_device_pool(
+    rid: u64,
+    device: *const u8,
+    device_len: usize,
+    out: *mut AixrPipelineStagingPurge,
+) -> i32 {
+    ffi(|| {
+        valid_out(out)?;
+        let id = std::str::from_utf8(unsafe { input(device, device_len, 256)? })
+            .map_err(|_| invalid("device ID is not UTF-8"))?;
+        if id.is_empty() {
+            return Err(invalid("empty device ID"));
+        }
+        let r = runtime(rid)?;
+        let p = r.inner.purge_device_pool(id).map_err(queue)?;
+        unsafe {
+            put(
+                out,
+                AixrPipelineStagingPurge {
+                    removed_bytes: p.removed_bytes,
+                    removed_allocations: p.removed_allocations,
+                },
+            )
+        }
+    })
+}

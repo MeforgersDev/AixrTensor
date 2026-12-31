@@ -96,3 +96,10 @@ Paths: `rayon-core/src/registry.rs` (`inject_or_push`, `inject`,
 Rayon has work-stealing/cross-pool machinery and panic handlers not replicated
 by this deliberately simple FIFO implementation. Source-only comparison,
 not external scheduling benchmark; no code vendored or copied.
+
+Current native worker implementation extends the original rank-two/row-sum
+subset to vector/broadcast-batched matmul and multi-axis sum, mean, max,
+min and stable log-sum-exp. The prepared host arena shares immutable indexed
+layouts with the direct executor; tile output remains bounded and native
+arithmetic order is deterministic. Standalone logical strided views are
+materialized before execution. This is not SIMD or BLAS performance parity.

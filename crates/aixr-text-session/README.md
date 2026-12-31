@@ -170,3 +170,15 @@ minimum one retained and ascending ID tie policy. Identical seeded sequences
 are not expected across these algorithms. Upstream sampler execution
 **NOT_RUN**; independent native categorical oracle and actual CLI resume
 are the verified evidence.
+
+## Persistent scheduler
+
+The native `Scheduler` adds dynamic start/restore/release to the older
+fixed-batch path. Each admitted sequence owns its own decoder and sampler;
+`tick` removes the next runnable sequence, executes one real token step,
+and appends it to the back only if it remains runnable. Explicit cancellation
+removes it from the runnable queue; release returns its checked conservative
+KV/dot-term reservation and destroys its session. A failed admission does
+not allocate a decoder or advance the sequence ID. Checkpoint restore
+validates its aggregate reservation before replay. No fused kernels or
+shared sampler state are involved.

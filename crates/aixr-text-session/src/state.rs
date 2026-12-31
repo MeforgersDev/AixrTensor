@@ -103,6 +103,13 @@ impl<'data> Engine<'data> {
     /// Restores by replaying all prompt and generated IDs. Generated history
     /// must agree with deterministic configured selection and stop policy.
     pub fn restore(&self, checkpoint: &[u8]) -> Result<Session<'_, 'data>> {
+        self.restore_checked(checkpoint, |_, _| Ok(()))
+    }
+    pub(crate) fn restore_checked(
+        &self,
+        checkpoint: &[u8],
+        admit: impl FnOnce(usize, Budget) -> Result<()>,
+    ) -> Result<Session<'_, 'data>> {
         if checkpoint.len() > self.limits.max_checkpoint_bytes {
             return Err(Error::Limit("checkpoint bytes"));
         }
@@ -154,6 +161,8 @@ impl<'data> Engine<'data> {
         if size != checkpoint.len() {
             return Err(Error::Invalid("checkpoint size"));
         }
+        // Bounds and aggregate scheduler admission precede all decoder replay.
+        admit(np, budget)?;
         let mut prompt = Vec::new();
         prompt
             .try_reserve_exact(np)

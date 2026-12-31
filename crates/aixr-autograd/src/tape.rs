@@ -1,7 +1,7 @@
 use crate::gradient::{
     add_contribution, allocate_slots, prepare_contribution, sum_to_shape, Gradients,
 };
-use crate::vjp;
+use crate::{norm, vjp};
 use aixr_core::{ops, DType, Error, Result, Tensor};
 use std::sync::Arc;
 
@@ -31,6 +31,8 @@ pub(crate) enum BinaryOp {
     Sub,
     Mul,
     Div,
+    Maximum,
+    Minimum,
     Matmul,
 }
 
@@ -45,6 +47,7 @@ pub(crate) enum UnaryOp {
     Tanh,
     Sigmoid,
     Silu,
+    Clamp { lo: f64, hi: f64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,14 @@ enum Op {
         axes: Vec<usize>,
         keepdim: bool,
         mean_count: Option<usize>,
+    },
+    Norm {
+        input: usize,
+        scale: Option<usize>,
+        bias: Option<usize>,
+        trailing_axes: usize,
+        epsilon: f64,
+        centered: bool,
     },
     Softmax {
         input: usize,
@@ -248,14 +259,9 @@ impl Tape {
             BinaryOp::Sub => ops::sub(&lhs.value, &rhs.value)?,
             BinaryOp::Mul => ops::mul(&lhs.value, &rhs.value)?,
             BinaryOp::Div => ops::div(&lhs.value, &rhs.value)?,
-            BinaryOp::Matmul => {
-                if lhs.value.shape().len() != 2 || rhs.value.shape().len() != 2 {
-                    return Err(Error::Unsupported(
-                        "autograd matmul currently requires two rank-two matrices".into(),
-                    ));
-                }
-                ops::matmul(&lhs.value, &rhs.value)?
-            }
+            BinaryOp::Maximum => ops::maximum(&lhs.value, &rhs.value)?,
+            BinaryOp::Minimum => ops::minimum(&lhs.value, &rhs.value)?,
+            BinaryOp::Matmul => ops::matmul(&lhs.value, &rhs.value)?,
         };
         self.push(
             value,
@@ -280,8 +286,20 @@ impl Tape {
         self.binary(a, b, BinaryOp::Div)
     }
 
-    /// Rank-two matrix multiplication, including rectangular and strided
-    /// operands. Other ranks return an explicit unsupported error.
+    /// Elementwise maximum with broadcast operands. At equal values
+    /// (including signed-zero ties), split the derivative equally.
+    pub fn maximum(&mut self, a: &Var, b: &Var) -> Result<Var> {
+        self.binary(a, b, BinaryOp::Maximum)
+    }
+
+    /// Elementwise minimum with the same equal-share tie convention.
+    pub fn minimum(&mut self, a: &Var, b: &Var) -> Result<Var> {
+        self.binary(a, b, BinaryOp::Minimum)
+    }
+
+    /// Native matrix multiplication over positive ranks, including vector
+    /// promotion, broadcast batches and strided inputs. The VJP reduces
+    /// expanded batch axes back to each operand's original shape.
     pub fn matmul(&mut self, a: &Var, b: &Var) -> Result<Var> {
         self.binary(a, b, BinaryOp::Matmul)
     }
@@ -299,6 +317,7 @@ impl Tape {
             UnaryOp::Tanh => ops::tanh(&node.value)?,
             UnaryOp::Sigmoid => ops::sigmoid(&node.value)?,
             UnaryOp::Silu => ops::silu(&node.value)?,
+            UnaryOp::Clamp { lo, hi } => ops::clamp(&node.value, lo, hi)?,
         };
         self.push(value, node.requires_grad, Op::Unary { kind, input })
     }
@@ -344,6 +363,75 @@ impl Tape {
     /// are accumulated even though the two operand handles are identical.
     pub fn square(&mut self, x: &Var) -> Result<Var> {
         self.mul(x, x)
+    }
+
+    /// Clamp with constant bounds, choosing the inclusive unit subgradient
+    /// at each non-degenerate boundary. If the bounds coincide after dtype
+    /// conversion the operation is constant and its VJP is zero.
+    pub fn clamp(&mut self, x: &Var, lo: f64, hi: f64) -> Result<Var> {
+        self.unary(x, UnaryOp::Clamp { lo, hi })
+    }
+
+    fn normalize(
+        &mut self,
+        x: &Var,
+        trailing_axes: usize,
+        epsilon: f64,
+        scale: Option<&Var>,
+        bias: Option<&Var>,
+        centered: bool,
+    ) -> Result<Var> {
+        let input = self.checked_index(x)?;
+        let scale = scale.map(|v| self.checked_index(v)).transpose()?;
+        let bias = bias.map(|v| self.checked_index(v)).transpose()?;
+        let value = &self.nodes[input].value;
+        let scale_value = scale.map(|i| &self.nodes[i].value);
+        let bias_value = bias.map(|i| &self.nodes[i].value);
+        let output = if centered {
+            ops::layer_norm(value, trailing_axes, epsilon, scale_value, bias_value)?
+        } else {
+            ops::rms_norm(value, trailing_axes, epsilon, scale_value)?
+        };
+        let tracked = [Some(input), scale, bias]
+            .into_iter()
+            .flatten()
+            .any(|i| self.nodes[i].requires_grad);
+        self.push(
+            output,
+            tracked,
+            Op::Norm {
+                input,
+                scale,
+                bias,
+                trailing_axes,
+                epsilon,
+                centered,
+            },
+        )
+    }
+
+    /// Native population-variance layer normalization. Gain and bias are
+    /// optional, exact trailing-shape tensors; all three may be trainable.
+    pub fn layer_norm(
+        &mut self,
+        x: &Var,
+        trailing_axes: usize,
+        epsilon: f64,
+        scale: Option<&Var>,
+        bias: Option<&Var>,
+    ) -> Result<Var> {
+        self.normalize(x, trailing_axes, epsilon, scale, bias, true)
+    }
+
+    /// Native RMS normalization with optional exact trailing-shape gain.
+    pub fn rms_norm(
+        &mut self,
+        x: &Var,
+        trailing_axes: usize,
+        epsilon: f64,
+        scale: Option<&Var>,
+    ) -> Result<Var> {
+        self.normalize(x, trailing_axes, epsilon, scale, None, false)
     }
 
     fn reduction(
@@ -780,6 +868,37 @@ impl Tape {
                             *mean_count,
                         )?,
                     )?;
+                }
+                Op::Norm {
+                    input,
+                    scale,
+                    bias,
+                    trailing_axes,
+                    epsilon,
+                    centered,
+                } => {
+                    let grads = norm::backward(
+                        &self.nodes[*input].value,
+                        &grad,
+                        norm::Config {
+                            scale: scale.map(|i| &self.nodes[i].value),
+                            trailing_axes: *trailing_axes,
+                            epsilon: *epsilon,
+                            centered: *centered,
+                            input_grad: self.nodes[*input].requires_grad,
+                            scale_grad: scale.is_some_and(|i| self.nodes[i].requires_grad),
+                            bias_grad: bias.is_some_and(|i| self.nodes[i].requires_grad),
+                        },
+                    )?;
+                    if let Some(value) = grads.input {
+                        emit(*input, value)?;
+                    }
+                    if let (Some(parent), Some(value)) = (scale, grads.scale) {
+                        emit(*parent, value)?;
+                    }
+                    if let (Some(parent), Some(value)) = (bias, grads.bias) {
+                        emit(*parent, value)?;
+                    }
                 }
                 Op::Softmax {
                     input,

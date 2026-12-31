@@ -6,7 +6,7 @@ use candle_core::{DType, Device, Tensor as C};
 use std::time::{Duration, Instant};
 
 const REF: &str = "e3e84bdddd7166561f862054a54a82fa49bde1b8";
-const SAMPLES: usize = 9;
+const SAMPLES: usize = 31;
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
 
@@ -220,9 +220,12 @@ fn measure<T>(f: impl FnOnce() -> Result<T>) -> Result<Duration> {
     drop(out);
     Ok(elapsed)
 }
-fn median(mut samples: Vec<Duration>) -> f64 {
-    samples.sort();
-    samples[samples.len() / 2].as_secs_f64() * 1000.
+fn statistics(samples: &[Duration]) -> (f64, f64) {
+    let mut ordered = samples.to_vec();
+    ordered.sort_unstable();
+    let median = ordered[ordered.len() / 2].as_secs_f64() * 1000.;
+    let p95 = ordered[(95 * ordered.len()).div_ceil(100) - 1].as_secs_f64() * 1000.;
+    (median, p95)
 }
 fn benchmark(dt: DType, m: usize, k: usize, n: usize) -> Result<()> {
     let a = data(m * k, 1);
@@ -234,14 +237,33 @@ fn benchmark(dt: DType, m: usize, k: usize, n: usize) -> Result<()> {
     let native = || -> Result<A> { Ok(ops::matmul(&na, &nb)?) };
     let optimized = || -> Result<A> { Ok(aixr_cpu_opt::matmul(&na, &nb, GemmConfig::default())?) };
     let reference = || -> Result<C> { Ok(ca.matmul(&cb)?) };
-    for _ in 0..2 {
+    // Qualify the exact timed shapes and seed, not just the smaller
+    // conformance suite. Neither implementation defines its own oracle.
+    let oracle = product(&a, &b, m, k, n);
+    let expected = c_values(&reference()?)?;
+    let nativevals = native()?.to_vec_f64()?;
+    let optvals = optimized()?.to_vec_f64()?;
+    let oracle_err = assert_close("Candle timing oracle", &expected, &oracle, dt)?
+        .max(assert_close(
+            "native timing oracle",
+            &nativevals,
+            &oracle,
+            dt,
+        )?)
+        .max(assert_close(
+            "optimized timing oracle",
+            &optvals,
+            &oracle,
+            dt,
+        )?);
+    let parity_err = assert_close("native timing parity", &nativevals, &expected, dt)?.max(
+        assert_close("optimized timing parity", &optvals, &expected, dt)?,
+    );
+    for _ in 0..5 {
         drop(native()?);
         drop(optimized()?);
         drop(reference()?);
     }
-    let expected = c_values(&reference()?)?;
-    let optvals = optimized()?.to_vec_f64()?;
-    assert_close("timing parity", &optvals, &expected, dt)?;
     let mut x = Vec::new();
     let mut y = Vec::new();
     let mut z = Vec::new();
@@ -264,7 +286,25 @@ fn benchmark(dt: DType, m: usize, k: usize, n: usize) -> Result<()> {
             }
         }
     }
-    println!("TIMING dtype={dt:?} m={m} k={k} n={n} samples={SAMPLES} native_ms={:.6} optimized_ms={:.6} candle_ms={:.6}",median(x),median(y),median(z));
+    let (xn, xp) = statistics(&x);
+    let (yn, yp) = statistics(&y);
+    let (zn, zp) = statistics(&z);
+    let element_bytes = match dt {
+        DType::F32 => 4,
+        DType::F64 => 8,
+        _ => unreachable!(),
+    };
+    let input_bytes = (m * k + k * n) * element_bytes;
+    let output_bytes = m * n * element_bytes;
+    println!("TIMING dtype={dt:?} m={m} k={k} n={n} samples={SAMPLES} warmups=5 native_ms={xn:.6} native_p95_ms={xp:.6} optimized_ms={yn:.6} optimized_p95_ms={yp:.6} candle_ms={zn:.6} candle_p95_ms={zp:.6} logical_input_bytes={input_bytes} logical_output_bytes={output_bytes} transfer_bytes=0 max_vs_candle={parity_err:.12e} max_vs_independent_f64={oracle_err:.12e}");
+    for (engine, samples) in [("native", x), ("optimized", y), ("candle", z)] {
+        let ns = samples
+            .iter()
+            .map(|sample| sample.as_nanos().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!("SAMPLE_NS dtype={dt:?} m={m} k={k} n={n} engine={engine} values={ns}");
+    }
     Ok(())
 }
 fn main() -> Result<()> {

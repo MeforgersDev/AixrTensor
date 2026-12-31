@@ -339,6 +339,9 @@ pub struct Limits {
     pub max_rank: usize,
     pub max_elements: usize,
     pub max_logical_bytes: usize,
+    /// Cumulative shape-derived scalar work, including graph I/O materialization.
+    /// Conservative admission units, not measured FLOPs or CPU time.
+    pub max_scalar_work: u64,
     pub max_id_bytes: usize,
     pub max_file_bytes: usize,
 }
@@ -352,6 +355,7 @@ impl Default for Limits {
             max_rank: 16,
             max_elements: 16_777_216,
             max_logical_bytes: 512 * 1024 * 1024,
+            max_scalar_work: 1_000_000_000,
             max_id_bytes: 128,
             max_file_bytes: 64 * 1024 * 1024,
         }

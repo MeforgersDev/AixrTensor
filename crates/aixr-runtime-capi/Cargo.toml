@@ -13,3 +13,5 @@ crate-type = ["rlib","cdylib","staticlib"]
 aixr-runtime = { path = "../aixr-runtime" }
 aixr-graph = { path = "../aixr-graph" }
 aixr-memory = { path = "../aixr-memory" }
+serde = "1"
+serde_json = "1"

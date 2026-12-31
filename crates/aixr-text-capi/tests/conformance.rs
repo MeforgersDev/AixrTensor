@@ -245,3 +245,119 @@ fn checkpoint_wrong_model_and_monotonic_handles() {
         assert_eq!(aixr_text_model_release(b), Code::Ok);
     }
 }
+
+#[test]
+fn scheduled_worker_admission_replay_and_native_tick() {
+    unsafe {
+        let limits = TextLimits {
+            max_sessions: 3,
+            ..Default::default()
+        };
+        let queue = TextQueueLimits {
+            max_reserved_cache_bytes: 3072,
+            max_reserved_dot_terms: 188_160,
+        };
+        let mut model = 0;
+        assert_eq!(
+            aixr_text_model_open_scheduled(
+                MODEL.as_ptr(),
+                MODEL.len(),
+                &limits,
+                &queue,
+                &mut model
+            ),
+            Code::Ok
+        );
+        let p = TextSampling {
+            mode: 1,
+            temperature: 100.,
+            top_k: 8,
+            top_p: 0.9,
+            seed: 42,
+        };
+        let mut a = 0;
+        let mut b = 0;
+        for id in [&mut a, &mut b] {
+            assert_eq!(
+                aixr_text_session_start_tokens(model, [256].as_ptr(), 1, 5, 64, &p, id),
+                Code::Ok
+            );
+        }
+        let mut usage = TextUsage::default();
+        assert_eq!(aixr_text_model_usage(model, &mut usage), Code::Ok);
+        assert_eq!(
+            usage,
+            TextUsage {
+                live_sequences: 2,
+                running_sequences: 2,
+                reserved_cache_bytes: 3072,
+                reserved_dot_terms: 188_160,
+                live_cache_bytes: 512
+            }
+        );
+        let mut tick = TextTick::default();
+        assert_eq!(aixr_text_model_tick(a, &mut tick), Code::WrongKind);
+        assert_eq!(
+            aixr_text_model_tick(model, std::ptr::null_mut()),
+            Code::Invalid
+        );
+        assert_eq!(aixr_text_model_tick(model, &mut tick), Code::Ok);
+        assert_eq!(
+            tick,
+            TextTick {
+                session: a,
+                has_sequence: 1,
+                has_token: 1,
+                token: 4,
+                status: 0,
+                result: Code::Ok
+            }
+        );
+        let mut n = 0;
+        assert_eq!(
+            aixr_text_session_checkpoint(a, std::ptr::null_mut(), 0, &mut n),
+            Code::BufferTooSmall
+        );
+        let mut cp = vec![0; n];
+        assert_eq!(
+            aixr_text_session_checkpoint(a, cp.as_mut_ptr(), n, &mut n),
+            Code::Ok
+        );
+        let mut c = 123;
+        assert_eq!(
+            aixr_text_session_restore(model, cp.as_ptr(), cp.len(), &mut c),
+            Code::Limit
+        );
+        assert_eq!(c, 123);
+        assert_eq!(aixr_text_session_cancel(b), Code::Ok);
+        assert_eq!(aixr_text_session_release(b), Code::Ok);
+        assert_eq!(
+            aixr_text_session_restore(model, cp.as_ptr(), cp.len(), &mut c),
+            Code::Ok
+        );
+        assert!(c > b);
+        for expected in [0, 1, 1, 120] {
+            for id in [a, c] {
+                assert_eq!(aixr_text_model_tick(model, &mut tick), Code::Ok);
+                assert_eq!(
+                    (tick.session, tick.token, tick.has_token, tick.result),
+                    (id, expected, 1, Code::Ok)
+                );
+            }
+        }
+        assert_eq!(aixr_text_model_tick(model, &mut tick), Code::Ok);
+        assert_eq!(tick, TextTick::default());
+        for id in [a, c] {
+            let mut history = [0; 5];
+            assert_eq!(
+                aixr_text_session_tokens(id, history.as_mut_ptr(), 5, &mut n),
+                Code::Ok
+            );
+            assert_eq!(history, [4, 0, 1, 1, 120]);
+            assert_eq!(aixr_text_session_release(id), Code::Ok);
+        }
+        assert_eq!(aixr_text_model_usage(model, &mut usage), Code::Ok);
+        assert_eq!(usage, TextUsage::default());
+        assert_eq!(aixr_text_model_release(model), Code::Ok);
+    }
+}

@@ -7,7 +7,7 @@ use std::sync::Arc;
 /// element has a zero high half. No row padding is inserted.
 #[derive(Clone)]
 pub struct GpuCompactTensor {
-    pub(crate) allocation: Arc<Allocation>,
+    pub(crate) allocation: Arc<crate::device_pool::DeviceLease>,
     pub(crate) shape: Vec<usize>,
     pub(crate) elements: usize,
     pub(crate) format: FloatFormat,

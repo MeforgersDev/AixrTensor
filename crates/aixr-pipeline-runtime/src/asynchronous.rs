@@ -310,6 +310,41 @@ impl AsyncPipelineRuntime {
             worker: Mutex::new(Some(worker)),
         })
     }
+    /// May wait for the current native stage; no scheduler lock is held
+    /// while taking context snapshots.
+    pub fn staging_pool_stats(&self) -> Result<Vec<super::PipelineStagingStats>> {
+        self.shared
+            .runtime
+            .staging_pool_stats()
+            .map_err(|e| QueueError::InvalidSubmission(e.to_string()))
+    }
+    /// Explicitly purge idle staging buffers without cancelling queued jobs.
+    pub fn purge_staging_pool(&self, device_id: &str) -> Result<super::StagingPoolPurge> {
+        if self.shared.lock()?.shutdown {
+            return Err(QueueError::Shutdown);
+        }
+        self.shared
+            .runtime
+            .purge_staging_pool(device_id)
+            .map_err(|e| QueueError::InvalidSubmission(e.to_string()))
+    }
+    /// Snapshot complete native device allocations and cache counters.
+    pub fn device_pool_stats(&self) -> Result<Vec<super::PipelineDevicePoolStats>> {
+        self.shared
+            .runtime
+            .device_pool_stats()
+            .map_err(|e| QueueError::InvalidSubmission(e.to_string()))
+    }
+    /// Purge cached native device allocations without cancelling work.
+    pub fn purge_device_pool(&self, device_id: &str) -> Result<super::DevicePoolPurge> {
+        if self.shared.lock()?.shutdown {
+            return Err(QueueError::Shutdown);
+        }
+        self.shared
+            .runtime
+            .purge_device_pool(device_id)
+            .map_err(|e| QueueError::InvalidSubmission(e.to_string()))
+    }
     pub fn open_session(&self) -> Result<SessionId> {
         let mut s = self.shared.lock()?;
         if s.shutdown {

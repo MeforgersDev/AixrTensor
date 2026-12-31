@@ -49,7 +49,7 @@ int main(int argc,char **argv){
     char config[1024];
     if(gpu){
         assert(strlen(argv[3])==32);
-        int n=snprintf(config,sizeof config,"{\"max_results\":1,\"max_inflight\":2,\"max_session_inflight\":2,\"devices\":[{\"id\":\"accel\",\"uuid\":\"%s\",\"allow_software\":true,\"cache_bytes\":1024,\"cache_entries\":8}]}",argv[3]);
+        int n=snprintf(config,sizeof config,"{\"max_results\":1,\"max_inflight\":2,\"max_session_inflight\":2,\"devices\":[{\"id\":\"accel\",\"uuid\":\"%s\",\"allow_software\":true,\"cache_bytes\":1024,\"cache_entries\":8,\"staging_pool\":{\"max_cached_bytes\":65536,\"max_cached_allocations\":8},\"device_pool\":{\"max_cached_bytes\":65536,\"max_cached_allocations\":32}}]}",argv[3]);
         assert(n>0&&(size_t)n<sizeof config);
     }else strcpy(config," {\"max_results\":1,\"max_inflight\":2,\"max_session_inflight\":2}");
     uint64_t r=0,s=0,other=0;assert(aixr_pipeline_abi_version()==1);
@@ -80,7 +80,36 @@ int main(int argc,char **argv){
     ok(aixr_pipeline_take(r,s,b,&second));result=read_result(r,s,second);
     assert(strstr(result,"\"data\":[2.0,8.0,0.0,0.0]"));
     if(gpu){assert(strstr(result,"\"device_tensor_upload_bytes\":16"));assert(strstr(result,"\"device_download_bytes\":16"));}
+    if(gpu){assert(strstr(result,"\"staging\":{"));assert(strstr(result,"\"new_allocations\":0"));}
     free(result);ok(aixr_pipeline_result_release(r,s,second));
+    aixr_pipeline_staging_purge_t removed={0,0};
+    assert(aixr_pipeline_purge_staging(r,(const uint8_t*)"accel",5,NULL)==AIXR_PIPELINE_INVALID);
+    assert(aixr_pipeline_purge_staging(r,(const uint8_t*)"unknown",7,&removed)==AIXR_PIPELINE_INVALID);
+    if(gpu){
+        ok(aixr_pipeline_purge_staging(r,(const uint8_t*)"accel",5,&removed));
+        assert(removed.removed_bytes>0&&removed.removed_allocations>0);
+        ok(aixr_pipeline_purge_staging(r,(const uint8_t*)"accel",5,&removed));
+        assert(removed.removed_bytes==0&&removed.removed_allocations==0);
+    }else assert(aixr_pipeline_purge_staging(r,(const uint8_t*)"accel",5,&removed)==AIXR_PIPELINE_INVALID);
+    ok(aixr_pipeline_staging_stats(r,NULL,0,&n));
+    uint8_t *poolstats=malloc(n+1);assert(poolstats);
+    ok(aixr_pipeline_staging_stats(r,poolstats,n,&n)); poolstats[n]=0;
+    if(gpu){assert(strstr((char*)poolstats,"\"device_id\":\"accel\""));
+        assert(strstr((char*)poolstats,"\"staging_live_bytes\":0"));}
+    else assert(strcmp((char*)poolstats,"[]")==0);
+    free(poolstats);
+    aixr_pipeline_device_pool_purge_t device_removed={0,0};
+    if(gpu){
+        ok(aixr_pipeline_purge_device_pool(r,(const uint8_t*)"accel",5,&device_removed));
+        assert(device_removed.removed_bytes>0&&device_removed.removed_allocations>0);
+        ok(aixr_pipeline_purge_device_pool(r,(const uint8_t*)"accel",5,&device_removed));
+        assert(device_removed.removed_bytes==0&&device_removed.removed_allocations==0);
+    }else assert(aixr_pipeline_purge_device_pool(r,(const uint8_t*)"accel",5,&device_removed)==AIXR_PIPELINE_INVALID);
+    ok(aixr_pipeline_device_pool_stats(r,NULL,0,&n));poolstats=malloc(n+1);assert(poolstats);
+    ok(aixr_pipeline_device_pool_stats(r,poolstats,n,&n));poolstats[n]=0;
+    if(gpu){assert(strstr((char*)poolstats,"\"device_pool\":{"));assert(strstr((char*)poolstats,"\"cached_bytes\":0"));}
+    else assert(strcmp((char*)poolstats,"[]")==0);
+    free(poolstats);
     /* A waiting thread must not hold the registry lock needed to cancel. */
     ok(aixr_pipeline_pause(r));uint64_t j=submit(r,s,p,x);
     Waiter w={.r=r,.s=s,.j=j,.ready=ATOMIC_VAR_INIT(0),.status=-1,.needed=0};

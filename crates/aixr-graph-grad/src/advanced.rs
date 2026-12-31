@@ -88,6 +88,61 @@ pub(crate) fn estimate(n: &Node, v: &ValidatedGraph, l: &Limits) -> Result<Optio
     let inputs: Vec<_> = n.inputs.iter().map(|id| &v.values[id]).collect();
     let out = &v.values[&n.id];
     let e = match n.op {
+        Matmul => {
+            let a = &inputs[0];
+            let b = &inputs[1];
+            let av = a.shape.len() == 1;
+            let bv = b.shape.len() == 1;
+            let k = a.shape[a.shape.len() - 1];
+            // An empty output or contraction needs only shaped zeros, not
+            // the fully expanded reverse products.
+            let logical_elements = if out.elements == 0 || k == 0 {
+                weighted(&[(a.elements, 2), (b.elements, 2)])?
+            } else {
+                let m = if av { 1 } else { a.shape[a.shape.len() - 2] };
+                let n = if bv { 1 } else { b.shape[b.shape.len() - 1] };
+                let batch_rank = out.shape.len() - usize::from(!av) - usize::from(!bv);
+                let batches = product(&out.shape[..batch_rank])?;
+                let full_a = product(&[batches, m, k])?;
+                let full_b = product(&[batches, k, n])?;
+                // Native derivative GEMMs produce expanded logical matrices
+                // before reduction. Charge these even when forward output is
+                // small due to m=1 or n=1; include logical input/seed reads,
+                // views materialization, and accumulation/reduction buffers.
+                weighted(&[
+                    (a.elements, 3),
+                    (b.elements, 3),
+                    (out.elements, 4),
+                    (full_a, 3),
+                    (full_b, 3),
+                ])?
+            };
+            Expansion {
+                logical_elements,
+                tape_nodes: 1,
+            }
+        }
+        LayerNorm | RmsNorm => {
+            // One native Tape node; widened backward row projections and
+            // temporary un-affined normalized values are bounded before
+            // any allocation. Width also covers empty batches with affine
+            // parameters (no lane execution, zero affine gradients).
+            let axes = n.attrs.trailing_axes.expect("validated trailing axes");
+            let suffix = &out.shape[out.shape.len() - axes..];
+            let width = product(suffix)?;
+            Expansion {
+                logical_elements: weighted(&[(out.elements, 12), (width, 8)])?,
+                tape_nodes: 1,
+            }
+        }
+        Maximum | Minimum => Expansion {
+            logical_elements: weighted(&[(out.elements, 10)])?,
+            tape_nodes: 1,
+        },
+        Clamp => Expansion {
+            logical_elements: weighted(&[(out.elements, 3)])?,
+            tape_nodes: 1,
+        },
         Conv2d | MaxPool2d | AvgPool2d => {
             // Native graph allows some empty spatial tensors; the training
             // subset is nonempty, to avoid ambiguous zero-width reshapes.

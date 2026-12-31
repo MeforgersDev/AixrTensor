@@ -33,19 +33,70 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() < 4 {
         return Err(
-            "usage: aixr-session UUID CACHE_BYTES CACHE_ENTRIES [--allow-software-vulkan] GRAPH..."
+            "usage: aixr-session UUID CACHE_BYTES CACHE_ENTRIES [--allow-software-vulkan] [--staging-pool BYTES ALLOCATIONS] [--purge-staging] [--device-pool BYTES ALLOCATIONS] [--purge-device-pool] GRAPH..."
                 .into(),
         );
     }
     let id = uuid(&args[0])?;
     let bytes = args[1].parse()?;
     let entries = args[2].parse()?;
-    let software = args.get(3).is_some_and(|s| s == "--allow-software-vulkan");
-    let files = &args[if software { 4 } else { 3 }..];
+    let mut software = false;
+    let mut purge = false;
+    let mut staging = aixr_graph::staging::StagingPoolConfig::DISABLED;
+    let mut purge_device = false;
+    let mut device_pool = aixr_graph::device_pool::DevicePoolConfig::DISABLED;
+    let mut pos = 3;
+    while let Some(flag) = args.get(pos) {
+        match flag.as_str() {
+            "--allow-software-vulkan" => {
+                software = true;
+                pos += 1;
+            }
+            "--purge-staging" => {
+                purge = true;
+                pos += 1;
+            }
+            "--staging-pool" => {
+                staging.max_cached_bytes =
+                    args.get(pos + 1).ok_or("missing staging bytes")?.parse()?;
+                staging.max_cached_allocations = args
+                    .get(pos + 2)
+                    .ok_or("missing staging allocations")?
+                    .parse()?;
+                pos += 3;
+            }
+            "--purge-device-pool" => {
+                purge_device = true;
+                pos += 1;
+            }
+            "--device-pool" => {
+                device_pool.max_cached_bytes = args
+                    .get(pos + 1)
+                    .ok_or("missing device pool bytes")?
+                    .parse()?;
+                device_pool.max_cached_allocations = args
+                    .get(pos + 2)
+                    .ok_or("missing device pool allocations")?
+                    .parse()?;
+                pos += 3;
+            }
+            f if f.starts_with("--") => return Err(format!("unknown session option {f}").into()),
+            _ => break,
+        }
+    }
+    let files = &args[pos..];
     if files.is_empty() {
         return Err("at least one graph required".into());
     }
-    let session = VulkanGraphSession::open(SessionSelector::Uuid(id), software, bytes, entries)?;
+    let session = VulkanGraphSession::open_with_allocation_pools(
+        SessionSelector::Uuid(id),
+        software,
+        bytes,
+        entries,
+        aixr_vulkan::MemoryBudget::UNLIMITED,
+        staging,
+        device_pool,
+    )?;
     let limits = Limits::default();
     for path in files {
         let graph = load_graph(Path::new(path), &limits)?;
@@ -74,9 +125,21 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             return Ok(3);
         }
     }
+    let purged = if purge {
+        Some(session.purge_staging_pool()?)
+    } else {
+        None
+    };
+    let purged_device = if purge_device {
+        Some(session.purge_device_pool()?)
+    } else {
+        None
+    };
     println!(
         "{}",
-        serde_json::to_string(&json!({"session":session.statistics()?}))?
+        serde_json::to_string(
+            &json!({"session":session.statistics()?,"staging_purge":purged,"device_pool_purge":purged_device})
+        )?
     );
     Ok(0)
 }

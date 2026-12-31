@@ -25,7 +25,7 @@ or delegating ops to a separate executor.
   retained capacity and allocation counts, not an estimated reduction.
 
 Supported: contiguous F32/F64, same-dtype broadcast Add/Sub/Mul/Div,
-rank-2 MatMul, Relu/Neg/Abs, explicit Cast, reshape and contiguous identity
+vector and broadcast-batched MatMul, multi-axis Sum/Mean/Max/Min/LogSumExp, Relu/Neg/Abs, explicit Cast, reshape and contiguous identity
 aliases. Unsupported operations, layouts, shape mismatch, implicit
 promotion, cycles, overflow and resource limits are rejected. No arbitrary
 strides, GPU execution or CPU fallback. It is a correct scalar CPU path,
@@ -96,3 +96,10 @@ same session. Both outputs V and F matched the native arena exactly
     cargo test -p aixr-execution-plan true_reuse_alias_retention_and_parity -- --nocapture
 
 The production executor never links or invokes ORT.
+
+The prepared host arena and direct native worker path support vector
+promotion, both-sided batch broadcasting and deterministic multi-axis
+reductions using checked persistent indexed layouts, without physically
+expanding input batches. Actual prepared workers and serial arena match
+the independent coordinate oracle. The arena continues to reject
+unsupported noncontiguous graph views explicitly.

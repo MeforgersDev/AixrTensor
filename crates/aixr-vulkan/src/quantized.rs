@@ -1,4 +1,4 @@
-use crate::{memory::Allocation, Error, GpuBuffer, Result};
+use crate::{Error, GpuBuffer, Result};
 use aixr_quant::{PackedWeights, QuantFormat};
 use std::sync::Arc;
 
@@ -92,7 +92,7 @@ impl QuantLayout {
 /// next u32 boundary for Vulkan storage access. Scales are separate native F32.
 #[derive(Clone)]
 pub struct GpuQuantizedWeights {
-    pub(crate) payload: Arc<Allocation>,
+    pub(crate) payload: Arc<crate::device_pool::DeviceLease>,
     pub(crate) scales: GpuBuffer,
     pub(crate) layout: QuantLayout,
     pub(crate) payload_bytes: usize,

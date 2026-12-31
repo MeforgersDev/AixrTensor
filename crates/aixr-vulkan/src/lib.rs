@@ -9,6 +9,7 @@
 mod backend;
 mod compact;
 mod context;
+mod device_pool;
 mod error;
 mod indexing;
 mod instance;
@@ -25,6 +26,7 @@ pub use backend::{
     RowReduction, UnaryOp, VulkanBackend,
 };
 pub use compact::{GpuCompactOperand, GpuCompactTensor};
+pub use device_pool::{DevicePoolConfig, DevicePoolPurge, DevicePoolUsage};
 pub use error::{Error, Result};
 pub use indexing::{AxisShape, GpuIndices};
 pub use instance::{

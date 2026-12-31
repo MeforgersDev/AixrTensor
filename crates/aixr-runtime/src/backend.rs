@@ -65,6 +65,12 @@ pub(crate) trait GraphBackend: Send + Sync {
     fn clear_vulkan_cache(&self) -> Result<()> {
         Err(Error::UnsupportedDevice("not a Vulkan device".into()))
     }
+    fn purge_vulkan_staging_pool(&self) -> Result<Vec<crate::ContextStagingPurge>> {
+        Err(Error::UnsupportedDevice("not a Vulkan device".into()))
+    }
+    fn purge_vulkan_device_pool(&self) -> Result<Vec<crate::ContextDevicePoolPurge>> {
+        Err(Error::UnsupportedDevice("not a Vulkan device".into()))
+    }
 }
 pub(crate) struct NativeCpu;
 impl GraphBackend for NativeCpu {
@@ -239,7 +245,7 @@ impl NativeVulkan {
                     max_allocations: b.max_allocations,
                 },
             );
-            let context = VulkanGraphSession::open_with_memory_budget(
+            let context = VulkanGraphSession::open_with_allocation_pools(
                 SessionSelector::ExpectedUuid {
                     index: adapter.adapter_index,
                     uuid,
@@ -248,6 +254,8 @@ impl NativeVulkan {
                 config.constant_cache_bytes_per_context,
                 config.constant_cache_entries_per_context,
                 budget,
+                config.staging_pool_per_context,
+                config.device_pool_per_context,
             )
             .map_err(graph_error)?;
             let observed = context.statistics().map_err(graph_error)?.adapter;
@@ -359,6 +367,8 @@ impl GraphBackend for NativeVulkan {
             before: counters(job.counters_before),
             after: counters(job.counters_after),
             cache: cache(job.cache),
+            staging: job.staging,
+            device_pool: job.device_pool,
             adapter: self.adapter.clone(),
             dispatches: d.dispatches,
             tensor_upload_bytes: d.tensor_upload_bytes,
@@ -410,6 +420,36 @@ impl GraphBackend for NativeVulkan {
         }
         Ok(())
     }
+    fn purge_vulkan_staging_pool(&self) -> Result<Vec<crate::ContextStagingPurge>> {
+        self.contexts
+            .iter()
+            .enumerate()
+            .map(|(context_index, context)| {
+                let s = context.statistics().map_err(graph_error)?;
+                Self::verify_identity(&self.adapter, &s.adapter)?;
+                Ok(crate::ContextStagingPurge {
+                    context_index,
+                    native_session_id: s.native_session_id,
+                    removed: context.purge_staging_pool().map_err(graph_error)?,
+                })
+            })
+            .collect()
+    }
+    fn purge_vulkan_device_pool(&self) -> Result<Vec<crate::ContextDevicePoolPurge>> {
+        self.contexts
+            .iter()
+            .enumerate()
+            .map(|(context_index, context)| {
+                let s = context.statistics().map_err(graph_error)?;
+                Self::verify_identity(&self.adapter, &s.adapter)?;
+                Ok(crate::ContextDevicePoolPurge {
+                    context_index,
+                    native_session_id: s.native_session_id,
+                    removed: context.purge_device_pool().map_err(graph_error)?,
+                })
+            })
+            .collect()
+    }
     fn vulkan_statistics(&self) -> Result<Vec<VulkanContextStats>> {
         self.contexts
             .iter()
@@ -440,6 +480,8 @@ impl GraphBackend for NativeVulkan {
                     jobs_cancelled: s.jobs_cancelled,
                     cumulative: counters(s.cumulative),
                     cache: cache(s.cache),
+                    staging: s.staging,
+                    device_pool: s.device_pool,
                 })
             })
             .collect()

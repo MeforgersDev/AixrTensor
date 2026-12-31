@@ -1,6 +1,8 @@
 //! Data-only resumable generation. Checkpoints store history, not KV
 //! bytes; restore replays native model tokens with deterministic verification.
 mod batch;
+mod scheduler;
+pub use scheduler::{Scheduler, SequenceId, Tick, Usage};
 mod sampler;
 pub use sampler::{Sampler, Sampling};
 mod state;
@@ -225,11 +227,16 @@ impl<'data> Engine<'data> {
         )?;
         let projection = add(mul(layer, c.layers)?, mul(c.vocab, d)?)?;
         let attention = mul(mul(2, d)?, c.layers)?;
-        let mut work = mul(projection, steps)?;
-        for i in 1..=steps {
-            work = add(work, mul(i, attention)?)?;
-        }
-        Ok(work)
+        // Sum 1..=steps with checked integer arithmetic, avoiding a
+        // metadata-controlled loop at admission. Divide a factor before
+        // multiplying to avoid false intermediate overflow.
+        let next = add(steps, 1)?;
+        let triangle = if steps.is_multiple_of(2) {
+            mul(steps / 2, next)?
+        } else {
+            mul(steps, next / 2)?
+        };
+        add(mul(projection, steps)?, mul(attention, triangle)?)
     }
     fn cache_bound(&self, steps: usize) -> Result<usize> {
         let c = self.model.config();

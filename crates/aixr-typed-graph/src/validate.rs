@@ -16,6 +16,8 @@ pub struct ValidatedGraph {
     pub(crate) values: BTreeMap<String, ValueInfo>,
     pub(crate) order: Vec<usize>,
     logical_bytes: usize,
+    scalar_work: u64,
+    node_scalar_work: BTreeMap<String, u64>,
 }
 impl ValidatedGraph {
     pub fn values(&self) -> &BTreeMap<String, ValueInfo> {
@@ -26,6 +28,14 @@ impl ValidatedGraph {
     }
     pub fn total_logical_bytes(&self) -> usize {
         self.logical_bytes
+    }
+    /// Total shape-derived admission work, including input and output visits.
+    pub fn estimated_scalar_work(&self) -> u64 {
+        self.scalar_work
+    }
+    /// Per-node work, keyed by immutable graph value identifiers.
+    pub fn node_scalar_work(&self) -> &BTreeMap<String, u64> {
+        &self.node_scalar_work
     }
 }
 fn info(shape: Vec<usize>, dtype: DType, l: &Limits) -> Result<ValueInfo> {
@@ -52,6 +62,13 @@ fn add_budget(total: &mut usize, v: &ValueInfo, l: &Limits) -> Result<()> {
         .ok_or_else(|| bad("graph logical byte overflow"))?;
     if *total > l.max_logical_bytes {
         return Err(bad("graph logical byte limit exceeded"));
+    }
+    Ok(())
+}
+fn add_work(total: &mut u64, amount: u64, l: &Limits) -> Result<()> {
+    *total = crate::work::add(*total, amount)?;
+    if *total > l.max_scalar_work {
+        return Err(bad("typed graph estimated scalar work limit exceeded"));
     }
     Ok(())
 }
@@ -419,12 +436,15 @@ pub fn validate(g: &Graph, l: &Limits) -> Result<ValidatedGraph> {
     let mut ids = BTreeSet::new();
     let mut values = BTreeMap::new();
     let mut total = 0;
+    let mut scalar_work = 0;
+    let mut node_scalar_work = BTreeMap::new();
     for i in &g.inputs {
         id_valid(&i.id, l)?;
         if !ids.insert(i.id.clone()) {
             return Err(bad("duplicate id"));
         }
         let v = info(i.shape.clone(), i.dtype, l)?;
+        add_work(&mut scalar_work, crate::work::io_work(v.elements)?, l)?;
         if let Some(d) = &i.constant {
             data_valid(d, &v)?;
         }
@@ -480,6 +500,10 @@ pub fn validate(g: &Graph, l: &Limits) -> Result<ValidatedGraph> {
         let n = &g.nodes[i];
         let args: Vec<_> = n.inputs.iter().map(|id| &values[id]).collect();
         let v = infer(&n.op, &args, l).map_err(|e| bad(format!("node {}: {e}", n.id)))?;
+        let node_work = crate::work::node_work(&n.op, &args, &v)
+            .map_err(|e| bad(format!("node {}: {e}", n.id)))?;
+        add_work(&mut scalar_work, node_work, l).map_err(|e| bad(format!("node {}: {e}", n.id)))?;
+        node_scalar_work.insert(n.id.clone(), node_work);
         add_budget(&mut total, &v, l)?;
         values.insert(n.id.clone(), v);
         order.push(i);
@@ -493,10 +517,19 @@ pub fn validate(g: &Graph, l: &Limits) -> Result<ValidatedGraph> {
     if order.len() != g.nodes.len() {
         return Err(bad("graph cycle"));
     }
+    for id in &g.outputs {
+        add_work(
+            &mut scalar_work,
+            crate::work::io_work(values[id].elements)?,
+            l,
+        )?;
+    }
     Ok(ValidatedGraph {
         graph: g.clone(),
         values,
         order,
         logical_bytes: total,
+        scalar_work,
+        node_scalar_work,
     })
 }

@@ -2,9 +2,11 @@
 //! cloned outside the execution lock: per-job delta accounting is exclusive.
 use super::{adapter_report, execute_prepared, prepare};
 use crate::{
+    device_pool::{DevicePoolConfig, DevicePoolJobTrace, DevicePoolPurge, DevicePoolSnapshot},
     error::{GraphError as E, Result},
     execute::{RunReport, VulkanAdapterReport},
     schema::{Graph, Limits, TensorSet},
+    staging::{StagingJobTrace, StagingPoolConfig, StagingPoolPurge, StagingPoolSnapshot},
 };
 use aixr_vulkan::{
     AdapterPolicy, AdapterSelector, ExecutionStats, GpuBuffer, MemoryBudget, MemoryUsage,
@@ -126,6 +128,8 @@ pub struct SessionJob {
     pub counters_before: StatsSnapshot,
     pub counters_after: StatsSnapshot,
     pub counters_delta: Option<StatsSnapshot>,
+    pub staging: StagingJobTrace,
+    pub device_pool: DevicePoolJobTrace,
     pub cache: CacheReport,
 }
 #[derive(Debug, Serialize)]
@@ -135,6 +139,8 @@ pub struct SessionStatistics {
     pub native_session_id: u64,
     /// Actual buffer allocations, not device heap capacity or process RSS.
     pub memory: SessionMemoryReport,
+    pub staging: StagingPoolSnapshot,
+    pub device_pool: DevicePoolSnapshot,
     pub state: SessionState,
     pub terminal_reason: Option<String>,
     pub jobs_started: u64,
@@ -418,6 +424,44 @@ impl VulkanGraphSession {
         max_cache_entries: usize,
         budget: MemoryBudget,
     ) -> Result<Self> {
+        Self::open_with_staging_pool(
+            selector,
+            allow_software,
+            cache_bytes,
+            max_cache_entries,
+            budget,
+            StagingPoolConfig::DISABLED,
+        )
+    }
+    /// Opt-in pool shares this context's physical allocation budget.
+    pub fn open_with_staging_pool(
+        selector: SessionSelector,
+        allow_software: bool,
+        cache_bytes: usize,
+        max_cache_entries: usize,
+        budget: MemoryBudget,
+        staging_pool: StagingPoolConfig,
+    ) -> Result<Self> {
+        Self::open_with_allocation_pools(
+            selector,
+            allow_software,
+            cache_bytes,
+            max_cache_entries,
+            budget,
+            staging_pool,
+            DevicePoolConfig::DISABLED,
+        )
+    }
+    /// Configure independently bounded caches sharing the actual allocation ledger.
+    pub fn open_with_allocation_pools(
+        selector: SessionSelector,
+        allow_software: bool,
+        cache_bytes: usize,
+        max_cache_entries: usize,
+        budget: MemoryBudget,
+        staging_pool: StagingPoolConfig,
+        device_pool: DevicePoolConfig,
+    ) -> Result<Self> {
         if max_cache_entries > 4096 {
             return Err(E::Limit("resident cache entry cap".into()));
         }
@@ -432,19 +476,23 @@ impl VulkanGraphSession {
                 AdapterSelector::ExpectedUuid { index, uuid }
             }
         };
-        let backend = VulkanBackend::open_with_memory_budget(backend_selector, policy, budget)
-            .map_err(|e| match e {
-                aixr_vulkan::Error::InvalidAdapterUuid
-                | aixr_vulkan::Error::AdapterUuidNotFound(_)
-                | aixr_vulkan::Error::AmbiguousAdapterUuid(_)
-                | aixr_vulkan::Error::AdapterUuidMismatch { .. } => {
-                    E::AdapterIdentity(e.to_string())
-                }
-                _ => E::Execution {
-                    node: "Vulkan session open".into(),
-                    detail: e.to_string(),
-                },
-            })?;
+        let backend = VulkanBackend::open_with_allocation_pools(
+            backend_selector,
+            policy,
+            budget,
+            staging_pool.into(),
+            device_pool.into(),
+        )
+        .map_err(|e| match e {
+            aixr_vulkan::Error::InvalidAdapterUuid
+            | aixr_vulkan::Error::AdapterUuidNotFound(_)
+            | aixr_vulkan::Error::AmbiguousAdapterUuid(_)
+            | aixr_vulkan::Error::AdapterUuidMismatch { .. } => E::AdapterIdentity(e.to_string()),
+            _ => E::Execution {
+                node: "Vulkan session open".into(),
+                detail: e.to_string(),
+            },
+        })?;
         let expected = match selector {
             SessionSelector::Uuid(uuid) | SessionSelector::ExpectedUuid { uuid, .. } => uuid,
         };
@@ -476,6 +524,14 @@ impl VulkanGraphSession {
         inner.cache.clear();
         Ok(())
     }
+    /// Waits for the current graph job. Future jobs may refill the pool.
+    pub fn purge_staging_pool(&self) -> Result<StagingPoolPurge> {
+        Ok(self.lock()?.backend.purge_staging_pool().into())
+    }
+    /// Free idle device allocations only, never resident constants or active aliases.
+    pub fn purge_device_pool(&self) -> Result<DevicePoolPurge> {
+        Ok(self.lock()?.backend.purge_device_pool().into())
+    }
     pub fn memory_usage(&self) -> Result<MemoryUsage> {
         Ok(self.lock()?.backend.memory_usage())
     }
@@ -485,6 +541,8 @@ impl VulkanGraphSession {
             adapter: adapter_report(inner.backend.info()),
             native_session_id: inner.backend.session_id(),
             memory: inner.backend.memory_usage().into(),
+            staging: inner.backend.staging_pool_usage().into(),
+            device_pool: inner.backend.device_pool_usage().into(),
             state: if inner.terminal_reason.is_some() {
                 SessionState::Terminal
             } else {
@@ -519,6 +577,8 @@ impl VulkanGraphSession {
         if let Err(e) = inner.backend.check_health() {
             inner.terminal_reason = Some(e.to_string());
             inner.cache.clear();
+            inner.backend.purge_staging_pool();
+            inner.backend.purge_device_pool();
             return Err(E::Execution {
                 node: "Vulkan session terminal".into(),
                 detail: e.to_string(),
@@ -530,6 +590,8 @@ impl VulkanGraphSession {
             .ok_or_else(|| E::Limit("session job sequence overflow".into()))?;
         let id = inner.jobs_started;
         let before = StatsSnapshot::from(inner.backend.stats());
+        let staging_before = StagingPoolSnapshot::from(inner.backend.staging_pool_usage());
+        let device_pool_before = DevicePoolSnapshot::from(inner.backend.device_pool_usage());
         let start = Instant::now();
         let device = format!("vulkan:{}", inner.backend.info().index);
         let Inner { backend, cache, .. } = &mut *inner;
@@ -565,6 +627,47 @@ impl VulkanGraphSession {
             cache_report.retained_device_logical_bytes = 0;
             cache_report.retained_host_key_bytes = 0;
         }
+        let staging_after = StagingPoolSnapshot::from(inner.backend.staging_pool_usage());
+        let staging_delta = staging_after
+            .counters
+            .checked_delta(staging_before.counters);
+        let device_pool_after = DevicePoolSnapshot::from(inner.backend.device_pool_usage());
+        let device_pool_delta = device_pool_after
+            .counters
+            .checked_delta(device_pool_before.counters);
+        if let Err(e) = staging_delta
+            .as_ref()
+            .map(|_| ())
+            .and(device_pool_delta.as_ref().map(|_| ()))
+        {
+            inner.terminal_reason = Some(e.to_string());
+            inner.cache.clear();
+            cache_report.retained_entries = 0;
+            cache_report.retained_device_logical_bytes = 0;
+            cache_report.retained_host_key_bytes = 0;
+        }
+        if inner.terminal_reason.is_some() {
+            inner.backend.purge_staging_pool();
+            inner.backend.purge_device_pool();
+        }
+        let staging_after = StagingPoolSnapshot::from(inner.backend.staging_pool_usage());
+        let staging = StagingJobTrace {
+            before: staging_before,
+            after: staging_after,
+            delta: staging_after
+                .counters
+                .checked_delta(staging_before.counters)
+                .ok(),
+        };
+        let device_pool_after = DevicePoolSnapshot::from(inner.backend.device_pool_usage());
+        let device_pool = DevicePoolJobTrace {
+            before: device_pool_before,
+            after: device_pool_after,
+            delta: device_pool_after
+                .counters
+                .checked_delta(device_pool_before.counters)
+                .ok(),
+        };
         let (status, report, error) = match result {
             Ok(report) if inner.terminal_reason.is_none() => {
                 (JobStatus::Completed, Some(report), None)
@@ -598,6 +701,8 @@ impl VulkanGraphSession {
             counters_before: before,
             counters_after: after,
             counters_delta: delta,
+            staging,
+            device_pool,
             cache: cache_report,
         })
     }

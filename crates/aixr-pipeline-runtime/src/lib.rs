@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 //! Explicit heterogeneous graph DAG: CPU and persistent strict Vulkan graph
 //! sessions. Every stage boundary is host-materialized, never implicit P2P.
+pub use aixr_graph::device_pool::{
+    DevicePoolConfig, DevicePoolJobTrace, DevicePoolPurge, DevicePoolSnapshot,
+};
+pub use aixr_graph::staging::{
+    StagingJobTrace, StagingPoolConfig, StagingPoolPurge, StagingPoolSnapshot,
+};
 use aixr_graph::{
     capability::{inspect_backend, Admission, Backend},
     schema::{FloatType, Graph, Limits, TensorSet},
@@ -386,6 +392,26 @@ pub struct VulkanRegistration {
     pub cache_entries: usize,
     #[serde(default)]
     pub memory_budget: Option<MemoryBudgetSpec>,
+    #[serde(default)]
+    pub staging_pool: StagingPoolConfig,
+    #[serde(default)]
+    pub device_pool: DevicePoolConfig,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PipelineStagingStats {
+    pub device_id: String,
+    pub uuid: String,
+    pub native_session_id: u64,
+    pub staging_live_bytes: u64,
+    pub staging: StagingPoolSnapshot,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PipelineDevicePoolStats {
+    pub device_id: String,
+    pub uuid: String,
+    pub native_session_id: u64,
+    pub device_live_bytes: u64,
+    pub device_pool: DevicePoolSnapshot,
 }
 #[cfg(feature = "vulkan")]
 struct Device {
@@ -468,6 +494,8 @@ pub struct StageTrace {
     pub physical_gpu: Option<bool>,
     pub counters: Option<TransferCounters>,
     pub cache_hits: Option<u64>,
+    pub staging: Option<StagingJobTrace>,
+    pub device_pool: Option<DevicePoolJobTrace>,
 }
 #[derive(Debug, Serialize)]
 pub struct PipelineReport {
@@ -543,12 +571,14 @@ impl PipelineRuntime {
                                 max_allocations: b.max_allocations,
                             }
                         });
-                let session = VulkanGraphSession::open_with_memory_budget(
+                let session = VulkanGraphSession::open_with_allocation_pools(
                     selector,
                     c.allow_software,
                     c.cache_bytes,
                     c.cache_entries,
                     budget,
+                    c.staging_pool,
+                    c.device_pool,
                 )
                 .map_err(ext)?;
                 let info = session.statistics().map_err(ext)?;
@@ -568,6 +598,96 @@ impl PipelineRuntime {
                 devices,
                 sequence: Mutex::new(0),
             })
+        }
+    }
+    /// Snapshots lock each native context independently. An active pipeline
+    /// may advance between devices; reports are not globally atomic.
+    pub fn staging_pool_stats(&self) -> Result<Vec<PipelineStagingStats>> {
+        #[cfg(feature = "vulkan")]
+        {
+            self.devices
+                .iter()
+                .map(|(id, device)| {
+                    let s = device.session.statistics().map_err(ext)?;
+                    if s.native_session_id != device.native_session_id
+                        || s.adapter.uuid != device.uuid
+                    {
+                        return Err(bad("registered staging context identity mismatch"));
+                    }
+                    Ok(PipelineStagingStats {
+                        device_id: id.clone(),
+                        uuid: device.uuid.clone(),
+                        native_session_id: device.native_session_id,
+                        staging_live_bytes: s.memory.staging.live_bytes,
+                        staging: s.staging,
+                    })
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Ok(Vec::new())
+        }
+    }
+    /// Purges one registered device's idle staging allocations. Does not
+    /// drop resident constants and does not cancel queued or running jobs.
+    pub fn purge_staging_pool(&self, id: &str) -> Result<StagingPoolPurge> {
+        #[cfg(feature = "vulkan")]
+        {
+            self.devices
+                .get(id)
+                .ok_or_else(|| bad(format!("unregistered Vulkan device {id}")))?
+                .session
+                .purge_staging_pool()
+                .map_err(ext)
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Err(bad(format!("Vulkan feature unavailable for {id}")))
+        }
+    }
+    /// Native device-cache charges and lifetime counters (not heap capacity).
+    pub fn device_pool_stats(&self) -> Result<Vec<PipelineDevicePoolStats>> {
+        #[cfg(feature = "vulkan")]
+        {
+            self.devices
+                .iter()
+                .map(|(id, device)| {
+                    let s = device.session.statistics().map_err(ext)?;
+                    if s.native_session_id != device.native_session_id
+                        || s.adapter.uuid != device.uuid
+                    {
+                        return Err(bad("registered device-pool context identity mismatch"));
+                    }
+                    Ok(PipelineDevicePoolStats {
+                        device_id: id.clone(),
+                        uuid: device.uuid.clone(),
+                        native_session_id: device.native_session_id,
+                        device_live_bytes: s.memory.device.live_bytes,
+                        device_pool: s.device_pool,
+                    })
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Ok(Vec::new())
+        }
+    }
+    /// Free idle native device allocations without dropping resident constants.
+    pub fn purge_device_pool(&self, id: &str) -> Result<DevicePoolPurge> {
+        #[cfg(feature = "vulkan")]
+        {
+            self.devices
+                .get(id)
+                .ok_or_else(|| bad(format!("unregistered Vulkan device {id}")))?
+                .session
+                .purge_device_pool()
+                .map_err(ext)
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Err(bad(format!("Vulkan feature unavailable for {id}")))
         }
     }
     fn check_devices(&self, p: &Pipeline) -> Result<()> {
@@ -645,6 +765,8 @@ impl PipelineRuntime {
                 physical_gpu: None,
                 counters: None,
                 cache_hits: None,
+                staging: None,
+                device_pool: None,
             };
             for e in plan.edges.iter().filter(|e| e.consumer_stage == stage.id) {
                 if let Some(src) = &e.source_backend {
@@ -698,6 +820,8 @@ impl PipelineRuntime {
                             Ok(job) => {
                                 trace.session_job_id = Some(job.id);
                                 trace.cache_hits = Some(job.cache.hits);
+                                trace.staging = Some(job.staging);
+                                trace.device_pool = Some(job.device_pool);
                                 if let Some(delta) = job.counters_delta {
                                     let mut count = TransferCounters::default();
                                     count.add_native(delta)?;

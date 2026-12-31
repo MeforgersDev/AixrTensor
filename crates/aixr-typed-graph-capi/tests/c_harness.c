@@ -1,5 +1,26 @@
 #include "reference_values.h"
+static void scalar_work_preflight(void) {
+    static const uint8_t heavy[] =
+        "{\"version\":1,\"inputs\":[{\"id\":\"a\",\"shape\":[1000,1000],\"dtype\":\"f32\"},"
+        "{\"id\":\"b\",\"shape\":[1000,1000],\"dtype\":\"f32\"}],"
+        "\"nodes\":[{\"id\":\"z\",\"inputs\":[\"a\",\"b\"],\"op\":{\"kind\":\"float_matmul\"}}],\"outputs\":[\"z\"]}";
+    aixr_tgraph_context ctx = {0};
+    assert(aixr_tgraph_context_create(32*1024*1024, &ctx) == AIXR_TGRAPH_OK);
+    aixr_tgraph_session handle = {123};
+    assert(aixr_tgraph_session_create(ctx, 1, heavy, sizeof heavy-1, &handle) == AIXR_TGRAPH_VALIDATION);
+    assert(handle.token == 123);
+    size_t need = 0;
+    uint8_t error[256] = {0};
+    assert(aixr_tgraph_last_error(error, sizeof error, &need) == AIXR_TGRAPH_OK);
+    assert(strstr((const char*)error, "scalar work limit") != NULL);
+    aixr_tgraph_stats stats;
+    assert(aixr_tgraph_context_stats(ctx, &stats) == AIXR_TGRAPH_OK);
+    assert(stats.sessions == 0 && stats.results == 0 && stats.charged_bytes == 0);
+    assert(aixr_tgraph_context_release(ctx) == AIXR_TGRAPH_OK);
+    puts("typed graph C ABI scalar work preflight and clean accounting PASS");
+}
 int main(void){
+    scalar_work_preflight();
     assert(aixr_tgraph_abi_version()==1);
     int64_t sum[4];uint8_t mask[4];
     own_values(sum,mask);

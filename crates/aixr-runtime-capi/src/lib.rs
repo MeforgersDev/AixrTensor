@@ -5,6 +5,7 @@
 mod bridge;
 mod error;
 mod pointers;
+mod typed_abi;
 mod types;
 use aixr_graph::schema::FloatType;
 use error::{boundary, err, query};
@@ -15,6 +16,7 @@ pub use error::{
 };
 use pointers::{copy_out, prepare_out, read, validate, with_bytes, write};
 use std::{ffi::c_char, time::Duration};
+pub use typed_abi::*;
 pub use types::*;
 
 #[no_mangle]

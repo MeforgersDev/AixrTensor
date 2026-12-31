@@ -123,3 +123,17 @@ exercise the pending-token rollback, retained charge and checked count/
 overflow state machine without forcing unsafe true driver OOM or binding
 failures. The test evidence is software Vulkan correctness, not physical
 GPU qualification or a VRAM capacity benchmark.
+
+## Opt-in native device allocation reuse
+
+`DevicePoolConfig` bounds idle allocation count and actual charged backing
+bytes. The backend's allocation-pool constructor accepts this separately
+from the host-visible staging limit. Tensor and parameter allocations
+are reused only on exact compatible size, usage and ownership; live aliases
+retain the allocation and cannot be reused until the last owner drops it.
+Synchronous Vulkan commands must finish before the underlying lease goes
+idle. Miss pressure can evict idle entries in the same device pool and retry
+once; explicit purge discards cached (not in-use) entries. Reported usage
+is native allocation backing, not logical tensor payload or physical free
+VRAM. This is whole-buffer caching, not shared VkDeviceMemory suballocation,
+asynchronous event DAG or real accelerator timing.

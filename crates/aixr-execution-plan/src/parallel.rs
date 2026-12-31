@@ -85,6 +85,7 @@ pub struct PreparedExecution {
     arena_pool: BufferPool,
     buffers: Vec<SlotBuffer>,
     worker_pool: CpuPool,
+    indexed: Vec<Option<Arc<super::indexed::Indexed>>>,
     scratch_bound: usize,
     successful_runs: usize,
 }
@@ -131,6 +132,14 @@ impl PreparedExecution {
                 .map_err(ext)?;
             buffers.push(Arc::new(RwLock::new(b)));
         }
+        let mut indexed = Vec::new();
+        indexed.try_reserve_exact(g.nodes.len()).map_err(ext)?;
+        for n in &g.nodes {
+            let a = &p.values[&n.inputs[0]].meta;
+            let b = n.inputs.get(1).map(|id| &p.values[id].meta);
+            let out = &p.values[&n.id].meta;
+            indexed.push(super::indexed::prepare(n, a, b, out)?.map(Arc::new));
+        }
         let worker_pool = CpuPool::new(config.workers).map_err(ext)?;
         Ok(Self {
             graph: g.clone(),
@@ -140,6 +149,7 @@ impl PreparedExecution {
             arena_pool,
             buffers,
             worker_pool,
+            indexed,
             scratch_bound,
             successful_runs: 0,
         })
@@ -205,6 +215,7 @@ impl PreparedExecution {
                 }
                 let op = NodeWork {
                     operation: n.op,
+                    indexed: self.indexed[idx].clone(),
                     a: self.buffers[a.slot].clone(),
                     a_meta: a.meta.clone(),
                     b: b.map(|b| (self.buffers[b.slot].clone(), b.meta.clone())),
@@ -378,6 +389,7 @@ impl Drop for Scratch<'_> {
 use aixr_graph::validate::ValueInfo;
 struct NodeWork {
     operation: Operation,
+    indexed: Option<Arc<super::indexed::Indexed>>,
     a: SlotBuffer,
     a_meta: ValueInfo,
     b: Option<(SlotBuffer, ValueInfo)>,
@@ -470,28 +482,11 @@ impl NodeWork {
                     _ => unreachable!(),
                 })
             }
-            Matmul => {
-                let bm = &self
-                    .b
-                    .as_ref()
-                    .ok_or_else(|| bad("missing matmul input"))?
-                    .1;
-                let b = b.ok_or_else(|| bad("missing matmul buffer"))?;
-                let k = am.shape[1];
-                let cols = bm.shape[1];
-                let row = i / cols;
-                let col = i % cols;
-                let mut sum = 0.;
-                for d in 0..k {
-                    if d % 128 == 0 {
-                        cancel.check().map_err(ext)?;
-                    }
-                    let x = read(a, m.dtype, add(mul(row, k)?, d)?)?;
-                    let y = read(b, m.dtype, add(mul(d, cols)?, col)?)?;
-                    sum = binary(Add, m.dtype, sum, binary(Mul, m.dtype, x, y)?)?;
-                }
-                Ok(sum)
-            }
+            Matmul | Sum | Mean | Max | Min | LogSumExp => self
+                .indexed
+                .as_ref()
+                .ok_or_else(|| bad("missing indexed worker plan"))?
+                .element(i, m.dtype, a, b, cancel),
             _ => Err(PlanError("unsupported parallel arena operation".into())),
         }
     }

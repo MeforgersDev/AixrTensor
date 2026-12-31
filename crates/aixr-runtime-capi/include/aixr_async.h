@@ -27,7 +27,7 @@ enum{
     AIXR_ASYNC_SHUTDOWN=20,AIXR_ASYNC_ABI_MISMATCH=21,AIXR_ASYNC_PANIC=22,AIXR_ASYNC_INTERNAL=23
 };
 enum{AIXR_ASYNC_CPU=1};
-enum{AIXR_ASYNC_F32=1,AIXR_ASYNC_F64=2};
+enum{AIXR_ASYNC_F32=1,AIXR_ASYNC_F64=2,AIXR_ASYNC_I32=3,AIXR_ASYNC_I64=4,AIXR_ASYNC_U8=5,AIXR_ASYNC_BOOL=6};
 enum{AIXR_ASYNC_NONE=0,AIXR_ASYNC_JSON=1,AIXR_ASYNC_SAFETENSORS=2};
 enum{AIXR_ASYNC_QUEUED=1,AIXR_ASYNC_RUNNING=2,AIXR_ASYNC_SUCCEEDED=3,AIXR_ASYNC_FAILED=4,AIXR_ASYNC_CANCELLED=5};
 enum{AIXR_ASYNC_CANCELLED_QUEUED=1,AIXR_ASYNC_CANCEL_REQUESTED=2,AIXR_ASYNC_ALREADY_TERMINAL=3};
@@ -87,6 +87,68 @@ aixr_async_status_t aixr_async_result_read_f32(aixr_async_result_t result,size_t
 aixr_async_status_t aixr_async_result_read_f64(aixr_async_result_t result,size_t index,double *out,size_t cap,size_t *needed);
 aixr_async_status_t aixr_async_result_node_info(aixr_async_result_t result,size_t index,aixr_async_node_info_t *out);
 aixr_async_status_t aixr_async_result_node_string(aixr_async_result_t result,size_t index,uint32_t field,char *out,size_t cap,size_t *needed);
+/* Typed ABI extension 1.0, same runtime/session scope and common worker
+ * dispatcher. Graph is the immutable six-dtype native typed dialect. Input
+ * JSON maps names to {shape, data:{dtype,values}}. Submission owns all parsed
+ * input; integers never pass through floating point. Close typed sessions
+ * using aixr_async_session_close. Only typed_* job/result APIs consume typed
+ * tokens. Combined runtime_info includes typed reservations and queue work.
+ * Typed result quota includes a conservative logical storage allowance, not
+ * measured allocator/RSS. Taken results outlive runtime/session and are
+ * released with typed_result_release. All counts are elements, not bytes.
+ */
+typedef struct {
+    size_t struct_size,workers,queue_capacity,max_inflight_jobs,max_inflight_logical_bytes;
+} aixr_async_typed_session_config_t;
+typedef struct {
+    size_t sessions,closed_draining_sessions,reserved,queued,running,terminal,results_retained,retained_output_slots;
+    size_t native_compute_workers,reserved_logical_bytes;
+    uint64_t completed,failed,cancelled;
+} aixr_async_typed_runtime_info_t;
+typedef struct {
+    uint32_t phase,backend;int32_t failure_status;size_t output_count;
+    uint8_t cancel_requested,result_available,has_queued,has_started,has_finished,has_dispatcher_worker;
+    size_t dispatcher_worker;
+    uint64_t reserved_ns,queued_ns,started_ns,finished_ns;
+    size_t native_graph_logical_bytes,external_input_logical_bytes,output_logical_bytes,total_logical_bytes,retained_charge_bytes;
+} aixr_async_typed_job_info_t;
+typedef struct {
+    uint64_t native_job_id;size_t output_count,executed_nodes,validated_logical_bytes;
+    uint8_t fallback_used;aixr_async_typed_job_info_t dispatch;
+} aixr_async_typed_result_info_t;
+typedef struct {uint32_t dtype;size_t rank,elements,logical_bytes;} aixr_async_typed_output_info_t;
+enum { AIXR_ASYNC_TYPED_RESERVED=6 };
+uint32_t aixr_async_typed_abi_version(void);
+aixr_async_status_t aixr_async_typed_session_config_default(aixr_async_runtime_t runtime,aixr_async_typed_session_config_t *out);
+aixr_async_status_t aixr_async_typed_session_open(aixr_async_runtime_t runtime,const uint8_t *graph,size_t graph_len,
+    const aixr_async_typed_session_config_t *config,aixr_async_session_t *out);
+aixr_async_status_t aixr_async_typed_submit(aixr_async_runtime_t runtime,aixr_async_session_t session,
+    const uint8_t *input,size_t input_len,aixr_async_job_t *out);
+aixr_async_status_t aixr_async_typed_runtime_info(aixr_async_runtime_t runtime,aixr_async_typed_runtime_info_t *out);
+aixr_async_status_t aixr_async_typed_job_poll(aixr_async_runtime_t runtime,aixr_async_session_t session,
+    aixr_async_job_t job,aixr_async_typed_job_info_t *out);
+aixr_async_status_t aixr_async_typed_job_wait(aixr_async_runtime_t runtime,aixr_async_session_t session,
+    aixr_async_job_t job,uint64_t timeout_ms,aixr_async_typed_job_info_t *out);
+aixr_async_status_t aixr_async_typed_job_cancel(aixr_async_runtime_t runtime,aixr_async_session_t session,
+    aixr_async_job_t job,uint32_t *out);
+aixr_async_status_t aixr_async_typed_job_error(aixr_async_runtime_t runtime,aixr_async_session_t session,
+    aixr_async_job_t job,char *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_typed_job_take_result(aixr_async_runtime_t runtime,aixr_async_session_t session,
+    aixr_async_job_t job,aixr_async_result_t *out);
+aixr_async_status_t aixr_async_typed_job_release(aixr_async_runtime_t runtime,aixr_async_session_t session,aixr_async_job_t job);
+aixr_async_status_t aixr_async_typed_result_release(aixr_async_result_t result);
+aixr_async_status_t aixr_async_typed_result_info(aixr_async_result_t result,aixr_async_typed_result_info_t *out);
+aixr_async_status_t aixr_async_typed_result_worker(aixr_async_result_t result,char *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_typed_result_output_info(aixr_async_result_t result,size_t index,aixr_async_typed_output_info_t *out);
+aixr_async_status_t aixr_async_typed_result_output_name(aixr_async_result_t result,size_t index,char *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_typed_result_output_shape(aixr_async_result_t result,size_t index,size_t *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_typed_result_read_f32(aixr_async_result_t result,size_t index,float *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_typed_result_read_f64(aixr_async_result_t result,size_t index,double *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_typed_result_read_i32(aixr_async_result_t result,size_t index,int32_t *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_typed_result_read_i64(aixr_async_result_t result,size_t index,int64_t *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_typed_result_read_u8(aixr_async_result_t result,size_t index,uint8_t *out,size_t cap,size_t *needed);
+aixr_async_status_t aixr_async_typed_result_read_bool(aixr_async_result_t result,size_t index,uint8_t *out,size_t cap,size_t *needed);
+
 #ifdef __cplusplus
 }
 #endif

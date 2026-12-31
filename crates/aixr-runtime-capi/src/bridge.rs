@@ -11,6 +11,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "typed_bridge.rs"]
+mod typed_bridge;
+pub(crate) use typed_bridge::{release_typed_result, typed_result};
+
 const MAX_RUNTIMES: usize = 8;
 const MAX_RESULTS: usize = 256;
 const MAX_RESULT_CAPACITY: usize = 512 * 1024 * 1024;
@@ -38,6 +42,8 @@ struct State {
     closed: bool,
     sessions: BTreeMap<SessionId, rt::SessionId>,
     jobs: BTreeMap<JobId, Job>,
+    typed_sessions: BTreeMap<SessionId, typed_bridge::TypedSessionRecord>,
+    typed_jobs: BTreeMap<JobId, typed_bridge::TypedJobRecord>,
 }
 struct Job {
     owner: SessionId,
@@ -57,16 +63,46 @@ struct Output {
 pub(crate) struct ResultRecord {
     outputs: Vec<Output>,
     pub status: rt::EventStatus,
-    capacity: usize,
     // Keep native pool accounting alive even if the runtime token was destroyed.
     // Output buffers are dropped before this owning runtime reference.
     _runtime: Arc<Bridge>,
+    // Drop quota last: an in-progress C read can still hold an Arc after
+    // token release. The global count/charge tracks that actual ownership.
+    _quota: ResultQuota,
 }
 #[derive(Default)]
 struct Registry {
     runtimes: BTreeMap<RuntimeId, Arc<Bridge>>,
     results: BTreeMap<ResultId, Arc<ResultRecord>>,
+    typed_results: BTreeMap<ResultId, Arc<typed_bridge::TypedResultRecord>>,
+    // Float records charge real pooled capacity; typed records charge their
+    // conservative owned payload/storage estimate (no RSS claim).
     result_capacity: usize,
+    result_records_live: usize,
+}
+struct ResultQuota {
+    charge: usize,
+}
+impl Drop for ResultQuota {
+    fn drop(&mut self) {
+        let mut r = global();
+        r.result_capacity -= self.charge;
+        r.result_records_live -= 1;
+    }
+}
+fn check_result_quota(r: &Registry, charge: usize) -> Result<()> {
+    if r.result_records_live >= MAX_RESULTS || charge > MAX_RESULT_CAPACITY - r.result_capacity {
+        return Err(err(LIMIT, "owned result registry quota"));
+    }
+    Ok(())
+}
+/// Called under the registry mutex only after all fallible operations/checks
+/// finish. Its guard must never be dropped until that mutex is released.
+fn acquire_result_quota(r: &mut Registry, charge: usize) -> ResultQuota {
+    debug_assert!(check_result_quota(r, charge).is_ok());
+    r.result_capacity += charge;
+    r.result_records_live += 1;
+    ResultQuota { charge }
 }
 fn global() -> MutexGuard<'static, Registry> {
     static REG: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -126,7 +162,6 @@ pub(crate) fn release_result(id: ResultId) -> Result<()> {
         .results
         .remove(&id)
         .ok_or_else(|| err(HANDLE, "invalid/stale owned result"))?;
-    r.result_capacity -= record.capacity;
     drop(r);
     drop(record);
     Ok(())
@@ -173,6 +208,8 @@ impl Bridge {
         self.runtime.close_session(native)?;
         s.sessions.remove(&id);
         s.jobs.retain(|_, j| j.owner != id);
+        s.typed_jobs.retain(|_, j| j.owner != id);
+        s.typed_sessions.remove(&id);
         Ok(())
     }
     pub fn submit(
@@ -281,20 +318,18 @@ impl Bridge {
             });
         }
         let mut r = global();
-        if r.results.len() >= MAX_RESULTS || capacity > MAX_RESULT_CAPACITY - r.result_capacity {
-            return Err(err(LIMIT, "owned result registry quota"));
-        }
+        check_result_quota(&r, capacity)?;
         let result = ResultId { token: token(3)? };
+        let quota = acquire_result_quota(&mut r, capacity);
         r.results.insert(
             result,
             Arc::new(ResultRecord {
                 outputs,
                 status,
-                capacity,
                 _runtime: self.clone(),
+                _quota: quota,
             }),
         );
-        r.result_capacity += capacity;
         // Native event output handles deliberately stay owned until forget/release
         // or session close. Result clones are independently owning, not new copies.
         s.jobs.get_mut(&id).unwrap().taken = true;
@@ -334,7 +369,10 @@ impl Bridge {
     pub fn validate_accounting(&self) -> Result<()> {
         let s = self.lock();
         let native = self.runtime.stats();
-        if !s.closed && (s.sessions.len() != native.sessions || s.jobs.len() > native.event_records)
+        if !s.closed
+            && (s.sessions.len() != native.sessions
+                || s.jobs.len() + s.typed_jobs.len() > native.event_records
+                || s.typed_sessions.keys().any(|k| !s.sessions.contains_key(k)))
         {
             return Err(err(INTERNAL, "bridge/native resource account mismatch"));
         }
@@ -349,6 +387,8 @@ impl Bridge {
         s.closed = true;
         s.sessions.clear();
         s.jobs.clear();
+        s.typed_sessions.clear();
+        s.typed_jobs.clear();
         self.runtime.shutdown();
         true
     }

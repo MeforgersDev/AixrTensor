@@ -95,6 +95,14 @@ Python, NumPy, PyTorch or another tensor execution framework.
 - Native reusable Vulkan host-visible staging allocations (opt-in), exact
   fence-safe recycling/accounting and purge; general vector/batch matmul is
   shape-checked and lowered through resident integer maps.
+- Opt-in completion-safe reuse of whole native device-local tensor and
+  parameter allocations, with a physical allocation ledger and explicit purge.
+- Native typed graph checked cumulative scalar-work admission, including
+  broadcast matmul contractions and duplicate indexing/scatter updates.
+- Native reverse-mode affine LayerNorm/RMSNorm and elementwise
+  extrema/clamp with explicit boundary conventions and independent derivatives.
+- Cooperative native multi-sequence text scheduler with FIFO token steps,
+  independent KV/RNG state, checked reservations and replayable checkpoints.
 - Native asynchronous heterogeneous pipeline C ABI with scoped monotonic
   handles, bounded owned result copies and concurrent wait/cancel.
 - Native N-dimensional I32/I64/U8 matmul with explicit overflow policy, axis
@@ -121,8 +129,10 @@ NVIDIA qualification, full model training/inference coverage, fused graphs,
 general accelerator operator coverage and distributed execution should not be inferred
 from this list. See [architecture](docs/ARCHITECTURE.md) and
 [validation](docs/VALIDATION.md).
-nSee [source-level comparison and actual external execution evidence](docs/REFERENCE_PARITY.md).
-The optional [Candle comparator](comparisons/candle/README.md) is not a runtime dependency.
+See [source-level comparison and actual external execution evidence](docs/REFERENCE_PARITY.md).
+The optional [Candle](comparisons/candle/README.md),
+[ONNX Runtime](comparisons/ort/README.md) and [GGML](comparisons/ggml/README.md)
+comparators are not runtime dependencies.
 See [infrastructure acceptance and remaining integration gates](docs/INFRASTRUCTURE_MATRIX.md).
 
 ## Build and verify

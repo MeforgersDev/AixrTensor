@@ -466,10 +466,24 @@ fn admission_and_invalid_runtime_paths() {
         json!([{"id":"out","op":"matmul","inputs":["a","b"]}]),
         json!(["out"]),
     );
-    assert!(matches!(
-        GraphGrad::compile(vector, &ids(&["a"]), Limits::default()),
-        Err(Error::Unsupported { .. })
-    ));
+    let vector_plan = GraphGrad::compile(vector, &ids(&["a"]), Limits::default()).unwrap();
+    let vector_inputs = TensorSet::from([
+        ("a".into(), data(FloatType::F64, &[2], &[2., 3.])),
+        ("b".into(), data(FloatType::F64, &[2], &[5., 7.])),
+    ]);
+    let vector_run = vector_plan.forward(&vector_inputs).unwrap();
+    assert_eq!(
+        vector_run.output("out").unwrap().to_vec_f64().unwrap(),
+        [31.]
+    );
+    assert_eq!(
+        vector_run.backward_scalar("out").unwrap().trainable["a"]
+            .as_ref()
+            .unwrap()
+            .to_vec_f64()
+            .unwrap(),
+        [5., 7.]
+    );
     let ext = combine(&main_params(FloatType::F64), &main_feed(FloatType::F64));
     let plan = GraphGrad::compile(
         g,

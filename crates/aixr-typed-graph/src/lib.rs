@@ -9,6 +9,7 @@ pub use session::{
     TypedSession,
 };
 mod validate;
+mod work;
 pub use execute::{execute, execute_validated, ExecutionReport};
 pub use schema::*;
 use std::fmt;

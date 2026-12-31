@@ -105,6 +105,10 @@ jobs:
         run: cargo test --locked -p aixr-vulkan --test vulkan_elementwise --test vulkan_spatial --test vulkan_affine --test vulkan_staging_pool -- --ignored --test-threads=1 --nocapture
       - name: Native Vulkan staging pool lifetime
         run: cargo test --locked -p aixr-vulkan --lib staging_pool_lifetime_tests -- --ignored --test-threads=1 --nocapture
+      - name: Native Vulkan device allocation reuse and lifetime
+        run: |
+          cargo test --locked -p aixr-vulkan --test vulkan_device_pool -- --ignored --test-threads=1 --nocapture
+          cargo test --locked -p aixr-vulkan --lib device_pool -- --ignored --test-threads=1 --nocapture
       - name: Native Vulkan elementwise and spatial graph lowering
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"

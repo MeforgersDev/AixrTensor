@@ -294,9 +294,10 @@ fn choose_memory_type(
 
 /// Device-resident immutable contiguous F32 storage. The allocation is not a
 /// view of host memory. A buffer can be reused as input to later Vulkan ops;
-/// readback is an explicit transfer, and new operations allocate new outputs.
+/// readback is an explicit transfer, and operations return independent logical
+/// outputs (optionally backed by an idle native buffer from this session).
 pub struct GpuBuffer {
-    pub(crate) allocation: Arc<Allocation>,
+    pub(crate) allocation: Arc<crate::device_pool::DeviceLease>,
     pub(crate) elements: usize,
 }
 impl GpuBuffer {
@@ -337,7 +338,7 @@ impl std::fmt::Debug for GpuBuffer {
 /// attention without a mask does not allocate a query×key tensor.
 #[derive(Clone)]
 pub struct GpuMask {
-    pub(crate) allocation: Arc<Allocation>,
+    pub(crate) allocation: Arc<crate::device_pool::DeviceLease>,
     pub(crate) elements: usize,
 }
 impl GpuMask {

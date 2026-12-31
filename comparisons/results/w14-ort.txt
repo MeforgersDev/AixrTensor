@@ -1,0 +1,28 @@
+W14 measured CPU fixture; AMD EPYC 9V74 shared Linux x86_64 host; Rust 1.101.0; 1 native/reference thread; no physical GPU.
+ORT version=1.22.0 CPU 1 thread; native C API; finite dyadic values
+PARITY PASS dtype=F32 m=1 k=1 n=1 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=8 logical_output_bytes=4 transfer_bytes=0
+PARITY PASS dtype=F32 m=2 k=3 n=4 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=72 logical_output_bytes=32 transfer_bytes=0
+PARITY PASS dtype=F32 m=7 k=11 n=9 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=704 logical_output_bytes=252 transfer_bytes=0
+PARITY PASS dtype=F32 m=17 k=63 n=3 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=5040 logical_output_bytes=204 transfer_bytes=0
+PARITY PASS dtype=F32 m=33 k=49 n=65 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=19208 logical_output_bytes=8580 transfer_bytes=0
+PARITY PASS dtype=F32 m=192 k=192 n=192 max_native_oracle=3.81469726562e-06 max_ort_oracle=9.53674316406e-07 max_parity=3.81469726562e-06 logical_input_bytes=294912 logical_output_bytes=147456 transfer_bytes=0
+TIMING dtype=F32 m=192 k=192 n=192 samples=31 warmups=5 native_median_ms=2.897918 native_p95_ms=4.773254 ort_median_ms=0.220082 ort_p95_ms=0.441756
+SAMPLE_NS engine=native values=3238691,3833327,4059989,2453518,2305305,3795762,3775701,2508170,3402748,2213486,2603575,2780261,3020523,2285205,4773254,3890549,2897918,2256481,4343087,3474397,2753400,2204273,3319424,2351274,3294115,2605147,2917337,2323893,5221481,2338474,2365866
+SAMPLE_NS engine=ort values=307473,175334,306302,146050,220082,156776,239231,184018,441756,162615,221143,136996,243777,190227,250288,138949,245220,131529,242505,136826,1035241,181163,233382,158880,259561,154033,250418,163256,249176,156125,229826
+PARITY PASS dtype=F32 m=257 k=251 n=259 max_native_oracle=8.58306884766e-06 max_ort_oracle=9.53674316406e-07 max_parity=7.62939453125e-06 logical_input_bytes=518064 logical_output_bytes=266252 transfer_bytes=0
+TIMING dtype=F32 m=257 k=251 n=259 samples=31 warmups=5 native_median_ms=7.657802 native_p95_ms=35.970368 ort_median_ms=0.457510 ort_p95_ms=0.684041
+SAMPLE_NS engine=native values=7417700,9015970,7926928,10098853,7666366,7079301,8184176,6812508,10011000,5738910,6981153,9464377,5582624,8777119,6763605,7555449,8739964,8714236,7657802,6989716,8693362,35970368,13119006,6772849,7708829,6343602,6250431,6108847,5882867,44714359,6019563
+SAMPLE_NS engine=ort values=542768,343979,481146,341605,526554,368034,508386,353163,479603,366733,476448,357989,497610,361444,509018,329557,457510,353032,492332,355035,521456,337098,521256,338450,684041,373193,505432,340964,3458813,351229,480545
+PARITY PASS dtype=F64 m=1 k=1 n=1 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=16 logical_output_bytes=8 transfer_bytes=0
+PARITY PASS dtype=F64 m=2 k=3 n=4 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=144 logical_output_bytes=64 transfer_bytes=0
+PARITY PASS dtype=F64 m=7 k=11 n=9 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=1408 logical_output_bytes=504 transfer_bytes=0
+PARITY PASS dtype=F64 m=17 k=63 n=3 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=10080 logical_output_bytes=408 transfer_bytes=0
+PARITY PASS dtype=F64 m=33 k=49 n=65 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=38416 logical_output_bytes=17160 transfer_bytes=0
+PARITY PASS dtype=F64 m=192 k=192 n=192 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=589824 logical_output_bytes=294912 transfer_bytes=0
+TIMING dtype=F64 m=192 k=192 n=192 samples=31 warmups=5 native_median_ms=2.320427 native_p95_ms=2.764476 ort_median_ms=0.373823 ort_p95_ms=0.506344
+SAMPLE_NS engine=native values=2346136,2638207,2314859,2193056,2764476,2526708,9564898,2332666,2634571,2470764,2590013,2486057,2705127,2357033,2272736,2274308,2248559,2287688,2230181,2256231,2233957,2312997,2478356,2320427,2260457,2231083,2282300,2665017,2270062,2426498,2312085
+SAMPLE_NS engine=ort values=373823,277388,390829,293252,400724,275365,430689,274283,420464,506344,422457,280383,411400,307834,433354,278069,381275,276056,415686,277017,358741,643330,398521,283998,372121,299832,386573,282345,402247,300713,418921
+PARITY PASS dtype=F64 m=257 k=251 n=259 max_native_oracle=0 max_ort_oracle=0 max_parity=0 logical_input_bytes=1036128 logical_output_bytes=532504 transfer_bytes=0
+TIMING dtype=F64 m=257 k=251 n=259 samples=31 warmups=5 native_median_ms=6.790635 native_p95_ms=10.044239 ort_median_ms=0.887027 ort_p95_ms=1.807034
+SAMPLE_NS engine=native values=6210030,6542481,7144449,6691166,7665654,7322188,6790635,8323006,6073936,6400216,6144993,5874355,6304132,7722040,9430244,6116059,6992370,6687710,6095848,6110251,6245183,8098888,7661969,9417105,12181601,6302970,6736434,7989934,10044239,8328715,9448862
+SAMPLE_NS engine=ort values=865996,882971,885174,715990,1239138,825714,1807034,1235001,867878,970864,876612,702489,1257184,2229090,901218,977063,837903,970783,1002461,703891,835719,722999,867728,1436936,866947,703160,1563907,923943,909922,887027,889411

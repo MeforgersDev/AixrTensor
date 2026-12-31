@@ -294,6 +294,8 @@ dependencies = [
  "aixr-graph",
  "aixr-memory",
  "aixr-runtime",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

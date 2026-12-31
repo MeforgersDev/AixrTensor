@@ -19,7 +19,7 @@ dot-product and stable softmax formulas check both engines. F32 tolerance
 abs=3e-5 + 2e-5×abs(reference), F64 abs=1e-11 + 1e-11×abs(reference).
 This scope does not establish arbitrary special-value, model or GPU parity.
 
-## Recorded run
+## Historical run (nine-sample version)
 
 Pinned Candle `e3e84bdddd7166561f862054a54a82fa49bde1b8`, actually compiled
 and executed on an AMD EPYC 9V74 shared host. 48/48 cases passed,
@@ -43,3 +43,22 @@ Candle was approximately 2.3–3.1 times faster than the optimized path on
 these measured cases. No performance parity claim. This identifies a useful
 optimization gate: packed/tiled microkernels and reduced memory traffic,
 then rerun with the same inputs and numeric tolerances.
+
+## Current benchmark protocol
+
+The current driver independently verifies all three exact timed inputs and
+their matching F64 oracle before timing. It runs five warmups and 31
+rotated-order samples, reports median and nearest-rank p95, preserves raw
+nanoseconds, and prints logical input/output payload bytes (not peak
+allocator bytes). All timings are single-host CPU, with no accelerator
+transfer. The historical nine-sample run above is retained only for
+context and does not use this updated protocol.
+
+Updated W14 measured run on AMD EPYC 9V74 shared Linux x86-64 host:
+48/48 cases passed, max absolute vs Candle 5.483627319336e-6,
+and vs independent oracle 9.536743164062e-6. All four specifically timed
+products matched Candle exactly at output precision and independently
+qualified before timing. Full [31-sample observations](../results/w14-candle.txt)
+record median/p95 (ms), e.g. F32 257×251×259 native core 9.430/17.328,
+optimized 1.485/5.327, Candle 0.497/1.907. Optimization remains required;
+this controlled measurement does not establish performance equivalence.

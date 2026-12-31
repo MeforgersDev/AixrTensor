@@ -282,6 +282,8 @@ fn queued_partition_jobs_preserve_native_context_and_original_oracle() {
         allow_software: true,
         cache_bytes: 1024,
         cache_entries: 8,
+        device_pool: Default::default(),
+        staging_pool: Default::default(),
         memory_budget: None,
     };
     let r = AsyncPipelineRuntime::open(&[c], l.clone(), QueueLimits::bounded(1 << 20)).unwrap();
@@ -380,6 +382,8 @@ fn actual_queued_device_budget_failure_releases_logical_charge_and_recovers() {
         allow_software: true,
         cache_bytes: 0,
         cache_entries: 0,
+        device_pool: Default::default(),
+        staging_pool: Default::default(),
         memory_budget: Some(MemoryBudgetSpec {
             max_device_bytes: 0,
             max_staging_bytes: 1024,
@@ -411,4 +415,130 @@ fn actual_queued_device_budget_failure_releases_logical_charge_and_recovers() {
         r.wait(s, e, Duration::from_secs(30)).unwrap().phase,
         Phase::Completed
     );
+}
+
+#[test]
+fn no_device_pool_api_does_not_invent_vulkan_context() {
+    let l = PipelineLimits::default();
+    let r = AsyncPipelineRuntime::open(&[], l, QueueLimits::bounded(1 << 20)).unwrap();
+    assert!(r.staging_pool_stats().unwrap().is_empty());
+    assert!(r.device_pool_stats().unwrap().is_empty());
+    assert!(r.purge_device_pool("invalid").is_err());
+    assert!(r.purge_staging_pool("invalid").is_err());
+    r.shutdown().unwrap();
+    assert!(matches!(
+        r.purge_staging_pool("invalid"),
+        Err(QueueError::Shutdown)
+    ));
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires actual software Vulkan UUID"]
+fn actual_staging_pool_async_queue_owns_persistent_native_context() {
+    use aixr_pipeline_runtime::{
+        partition::{partition, verify_original, Policy},
+        StagingPoolConfig, VulkanRegistration,
+    };
+    let graph: aixr_graph::Graph =
+        serde_json::from_slice(include_bytes!("../fixtures/partition.axt.json")).unwrap();
+    let x: TensorSet =
+        serde_json::from_slice(include_bytes!("../fixtures/partition.inputs.json")).unwrap();
+    let l = PipelineLimits::default();
+    let p = partition(
+        &graph,
+        Policy::VulkanWithCpu {
+            device: "accel".into(),
+        },
+        &l,
+    )
+    .unwrap()
+    .pipeline;
+    let c = VulkanRegistration {
+        id: "accel".into(),
+        uuid: std::env::var("AIXR_PIPELINE_TEST_UUID").unwrap(),
+        expected_index: None,
+        allow_software: true,
+        cache_bytes: 0,
+        cache_entries: 0,
+        memory_budget: None,
+        device_pool: aixr_pipeline_runtime::DevicePoolConfig {
+            max_cached_bytes: 64 * 1024,
+            max_cached_allocations: 32,
+        },
+        staging_pool: StagingPoolConfig {
+            max_cached_bytes: 64 * 1024,
+            max_cached_allocations: 8,
+        },
+    };
+    let r = AsyncPipelineRuntime::open(&[c], l.clone(), QueueLimits::bounded(1 << 20)).unwrap();
+    let s1 = r.open_session().unwrap();
+    let s2 = r.open_session().unwrap();
+    let before = r.staging_pool_stats().unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].staging.cached_bytes, 0);
+    let run = |session| {
+        let e = r.submit(session, p.clone(), x.clone()).unwrap();
+        assert_eq!(
+            r.wait(session, e, Duration::from_secs(30)).unwrap().phase,
+            Phase::Completed
+        );
+        let report = r.take_result(session, e).unwrap().report.unwrap();
+        assert!(verify_original(&graph, &x, &report, &l).unwrap().passed);
+        assert!(!report.fallback_used);
+        assert!(report.trace[0].staging.is_none());
+        assert_eq!(report.trace[1].physical_gpu, Some(false));
+        assert_eq!(
+            report.trace[1].native_session_id,
+            Some(before[0].native_session_id)
+        );
+        (
+            report.trace[1].staging.unwrap(),
+            report.trace[1].device_pool.unwrap(),
+        )
+    };
+    let (first, device_first) = run(s1);
+    let (second, device_second) = run(s2);
+    assert!(device_first.delta.unwrap().new_allocations > 0);
+    assert_eq!(device_second.delta.unwrap().new_allocations, 0);
+    assert!(device_second.delta.unwrap().hits > 0);
+    assert!(first.delta.unwrap().new_allocations > 0);
+    assert_eq!(second.delta.unwrap().new_allocations, 0);
+    assert!(second.delta.unwrap().hits > 0);
+    let warm = r.staging_pool_stats().unwrap();
+    assert_eq!(warm[0].staging, second.after);
+    assert_eq!(warm[0].staging.cached_bytes, warm[0].staging_live_bytes);
+    assert!(warm[0].staging.cached_bytes > 0);
+    r.pause_dispatch().unwrap();
+    let queued = r.submit(s1, p.clone(), x.clone()).unwrap();
+    let purged = r.purge_staging_pool("accel").unwrap();
+    assert_eq!(purged.removed_bytes, warm[0].staging.cached_bytes);
+    assert_eq!(
+        purged.removed_allocations,
+        warm[0].staging.cached_allocations
+    );
+    assert_eq!(r.poll(s1, queued).unwrap().phase, Phase::Queued);
+    assert_eq!(r.staging_pool_stats().unwrap()[0].staging_live_bytes, 0);
+    let device_warm = r.device_pool_stats().unwrap();
+    assert_eq!(device_warm[0].device_pool, device_second.after);
+    let p = r.purge_device_pool("accel").unwrap();
+    assert_eq!(p.removed_bytes, device_warm[0].device_pool.cached_bytes);
+    assert_eq!(r.device_pool_stats().unwrap()[0].device_live_bytes, 0);
+    r.resume_dispatch().unwrap();
+    assert_eq!(
+        r.wait(s1, queued, Duration::from_secs(30)).unwrap().phase,
+        Phase::Completed
+    );
+    let report = r.take_result(s1, queued).unwrap().report.unwrap();
+    assert!(verify_original(&graph, &x, &report, &l).unwrap().passed);
+    assert!(
+        report.trace[1]
+            .staging
+            .unwrap()
+            .delta
+            .unwrap()
+            .new_allocations
+            > 0
+    );
+    assert_eq!(r.stats().unwrap().charged_logical_bytes, 0);
 }

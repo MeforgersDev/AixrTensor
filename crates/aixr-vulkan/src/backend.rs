@@ -1,5 +1,6 @@
 use crate::{
     context::Context,
+    device_pool::{DeviceKind, DeviceLease},
     instance::{AdapterPolicy, AdapterSelector, DeviceInfo},
     memory::{self, Allocation, GpuBuffer, GpuMask},
     pipeline::{Kernel, Pipeline},
@@ -170,6 +171,7 @@ pub struct VulkanBackend {
     pipelines: Arc<Mutex<HashMap<Kernel, Arc<Pipeline>>>>,
     stats: Arc<Stats>,
     staging_pool: Arc<crate::staging_pool::StagingPool>,
+    device_pool: Arc<crate::device_pool::DevicePool>,
 }
 impl VulkanBackend {
     pub fn new(adapter_index: usize, policy: AdapterPolicy) -> Result<Self> {
@@ -193,9 +195,27 @@ impl VulkanBackend {
         budget: crate::MemoryBudget,
         pool_config: crate::StagingPoolConfig,
     ) -> Result<Self> {
+        Self::open_with_allocation_pools(
+            selector,
+            policy,
+            budget,
+            pool_config,
+            crate::DevicePoolConfig::DISABLED,
+        )
+    }
+    /// Open with independently bounded native host-staging and device-local
+    /// whole-buffer caches. Both remain charged to the shared memory budget.
+    pub fn open_with_allocation_pools(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+        staging_config: crate::StagingPoolConfig,
+        device_config: crate::DevicePoolConfig,
+    ) -> Result<Self> {
         let ctx = Context::new(selector, policy, budget)?;
         Ok(Self {
-            staging_pool: crate::staging_pool::StagingPool::new(ctx.clone(), pool_config),
+            staging_pool: crate::staging_pool::StagingPool::new(ctx.clone(), staging_config),
+            device_pool: crate::device_pool::DevicePool::new(ctx.clone(), device_config),
             ctx,
             pipelines: Arc::new(Mutex::new(HashMap::new())),
             stats: Arc::new(Stats::default()),
@@ -238,6 +258,15 @@ impl VulkanBackend {
     pub fn purge_staging_pool(&self) -> crate::StagingPoolPurge {
         self.staging_pool.purge()
     }
+    /// Current device-local idle/leased backing and cumulative activity.
+    pub fn device_pool_usage(&self) -> crate::DevicePoolUsage {
+        self.device_pool.snapshot()
+    }
+    /// Remove idle device-local entries; live handles remain valid and old
+    /// leases cannot repopulate the cache after this explicit purge.
+    pub fn purge_device_pool(&self) -> crate::DevicePoolPurge {
+        self.device_pool.purge()
+    }
     pub fn stats(&self) -> ExecutionStats {
         self.stats.snapshot()
     }
@@ -249,7 +278,7 @@ impl VulkanBackend {
     }
     fn empty_or_output(&self, elements: usize) -> Result<GpuBuffer> {
         let bytes = memory::f32_buffer_bytes(elements, self.info().max_storage_buffer_range)?;
-        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
         Ok(GpuBuffer {
             allocation,
             elements,
@@ -444,12 +473,12 @@ impl VulkanBackend {
         self.stats.completed(duration);
         Ok(())
     }
-    fn upload_params(&self, params: &[u32]) -> Result<Allocation> {
+    fn upload_params(&self, params: &[u32]) -> Result<DeviceLease> {
         if params.is_empty() {
             return Err(Error::Internal("empty kernel parameters".into()));
         }
         let bytes = memory::f32_buffer_bytes(params.len(), self.info().max_storage_buffer_range)?;
-        let dest = Allocation::parameter_storage(self.ctx.clone(), bytes)?;
+        let dest = self.device_pool.acquire(bytes, DeviceKind::Parameter)?;
         let mut staging = self
             .staging_pool
             .acquire(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
@@ -771,7 +800,7 @@ impl VulkanBackend {
     pub fn upload_indices(&self, indices: &[usize]) -> Result<crate::GpuIndices> {
         let bytes = memory::f32_buffer_bytes(indices.len(), self.info().max_storage_buffer_range)?;
         let words = crate::indexing::integer_words(indices)?;
-        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
         if !words.is_empty() {
             let mut staging = self
                 .staging_pool
@@ -1032,7 +1061,7 @@ impl VulkanBackend {
             tensor.numel().div_ceil(2),
             self.info().max_storage_buffer_range,
         )?;
-        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
         if !tensor.is_empty() {
             let words = packed_words(tensor.bits())?;
             let mut staging = self
@@ -1147,7 +1176,7 @@ impl VulkanBackend {
             self.info().max_storage_buffer_range,
         )?;
         memory::f32_buffer_bytes(weights.scales().len(), self.info().max_storage_buffer_range)?;
-        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
         if payload_bytes != 0 {
             let words = payload_words(weights.packed_bytes())?;
             let mut staging = self
@@ -1271,7 +1300,7 @@ impl VulkanBackend {
     /// does not allocate or materialize a query × key mask or score matrix.
     pub fn upload_attention_mask(&self, values: &[bool]) -> Result<GpuMask> {
         let bytes = memory::f32_buffer_bytes(values.len(), self.info().max_storage_buffer_range)?;
-        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        let allocation = Arc::new(self.device_pool.acquire(bytes, DeviceKind::Tensor)?);
         if !values.is_empty() {
             let mut encoded = Vec::new();
             encoded

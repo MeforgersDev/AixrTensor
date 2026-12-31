@@ -347,3 +347,160 @@ fn real_graph_context_actual_memory_budget_and_cache_release() {
     assert_eq!(b.counters_delta.unwrap().tensor_upload_bytes, 56);
     println!("actual graph budget denied zero-cap native allocations; cache live={} peak_reserved={} bytes; clear releases all",used.memory.device.live_bytes,used.memory.total.peak_reserved_bytes);
 }
+
+#[test]
+#[ignore = "requires explicitly selected Vulkan adapter"]
+fn persistent_staging_pool_reuses_native_allocations_and_purges() {
+    use aixr_graph::staging::StagingPoolConfig;
+    let (selector, software, _) = selector();
+    let config = StagingPoolConfig {
+        max_cached_bytes: 64 * 1024,
+        max_cached_allocations: 8,
+    };
+    let session = VulkanGraphSession::open_with_staging_pool(
+        selector,
+        software,
+        0,
+        0,
+        aixr_vulkan::MemoryBudget::UNLIMITED,
+        config,
+    )
+    .unwrap();
+    let graph = fixture();
+    let input = TensorSet::new();
+    let limits = Limits::default();
+    let first = session
+        .run(&graph, &input, &limits, &CancellationToken::new())
+        .unwrap();
+    check(&graph, &first);
+    assert_eq!(first.staging.before.config, config);
+    assert_eq!(first.staging.before.cached_bytes, 0);
+    assert!(first.staging.delta.unwrap().new_allocations > 0);
+    let warm = first.staging.after;
+    assert!(warm.cached_allocations >= 2);
+    assert!(warm.cached_allocations <= config.max_cached_allocations);
+    assert!(warm.cached_bytes > 0 && warm.cached_bytes <= config.max_cached_bytes);
+    assert_eq!(warm.checked_out_bytes, 0);
+    let before = session.statistics().unwrap();
+    assert_eq!(before.memory.staging.live_bytes, warm.cached_bytes);
+    let mut hits = 0;
+    for _ in 0..6 {
+        let repeated = session
+            .run(&graph, &input, &limits, &CancellationToken::new())
+            .unwrap();
+        check(&graph, &repeated);
+        let delta = repeated.staging.delta.unwrap();
+        assert_eq!(delta.new_allocations, 0);
+        assert_eq!(delta.misses, 0);
+        assert!(delta.hits > 0);
+        hits += delta.hits;
+        assert_eq!(repeated.staging.after.checked_out_allocations, 0);
+    }
+    let after = session.statistics().unwrap();
+    assert_eq!(after.native_session_id, before.native_session_id);
+    assert_eq!(
+        after.staging.counters.new_allocations,
+        warm.counters.new_allocations
+    );
+    assert_eq!(after.staging.counters.hits - warm.counters.hits, hits);
+    assert_eq!(after.memory.staging.live_bytes, warm.cached_bytes);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let cancelled = session.run(&graph, &input, &limits, &cancelled).unwrap();
+    assert_eq!(cancelled.status, JobStatus::Cancelled);
+    assert_eq!(cancelled.staging.before, cancelled.staging.after);
+    let p = session.purge_staging_pool().unwrap();
+    assert_eq!(p.removed_allocations, warm.cached_allocations);
+    assert_eq!(p.removed_bytes, warm.cached_bytes);
+    assert_eq!(session.purge_staging_pool().unwrap().removed_bytes, 0);
+    let purged = session.statistics().unwrap();
+    assert_eq!(purged.staging.cached_bytes, 0);
+    assert_eq!(purged.memory.total.live_bytes, 0);
+    let refill = session
+        .run(&graph, &input, &limits, &CancellationToken::new())
+        .unwrap();
+    check(&graph, &refill);
+    assert!(refill.staging.delta.unwrap().new_allocations > 0);
+    println!(
+        "actual staging pool: warm allocations={}, bytes={}, reused_hits={}",
+        warm.cached_allocations, warm.cached_bytes, hits
+    );
+}
+
+#[test]
+#[ignore = "requires explicitly selected Vulkan adapter"]
+fn allocation_pools_keep_constant_cache_separate_and_purge_independently() {
+    use aixr_graph::{device_pool::DevicePoolConfig, staging::StagingPoolConfig};
+    let (selector, software, _) = selector();
+    let pool = StagingPoolConfig {
+        max_cached_bytes: 64 * 1024,
+        max_cached_allocations: 32,
+    };
+    let session = VulkanGraphSession::open_with_allocation_pools(
+        selector,
+        software,
+        1024,
+        16,
+        aixr_vulkan::MemoryBudget::UNLIMITED,
+        pool,
+        DevicePoolConfig {
+            max_cached_bytes: 64 * 1024,
+            max_cached_allocations: 32,
+        },
+    )
+    .unwrap();
+    let graph = fixture();
+    let limits = Limits::default();
+    let run = || {
+        session
+            .run(
+                &graph,
+                &TensorSet::new(),
+                &limits,
+                &CancellationToken::new(),
+            )
+            .unwrap()
+    };
+    let first = run();
+    check(&graph, &first);
+    assert!(first.device_pool.delta.unwrap().new_allocations > 0);
+    assert!(first.device_pool.after.cached_bytes > 0);
+    let mut hits = 0;
+    for _ in 0..5 {
+        let warm = run();
+        check(&graph, &warm);
+        assert_eq!(warm.cache.hits, 3);
+        assert_eq!(warm.device_pool.delta.unwrap().new_allocations, 0);
+        hits += warm.device_pool.delta.unwrap().hits;
+    }
+    assert!(hits > 0);
+    let stats = session.statistics().unwrap();
+    assert_eq!(stats.cache.retained_entries, 3);
+    assert!(stats.device_pool.checked_out_allocations >= 3);
+    let device_removed = session.purge_device_pool().unwrap();
+    assert_eq!(device_removed.removed_bytes, stats.device_pool.cached_bytes);
+    let after = session.statistics().unwrap();
+    assert_eq!(after.device_pool.cached_bytes, 0);
+    assert_eq!(
+        stats.device_pool.checked_out_allocations,
+        after.device_pool.checked_out_allocations
+    );
+    assert_eq!(stats.staging, after.staging);
+    assert_eq!(after.cache.retained_entries, 3);
+    assert!(after.memory.device.live_bytes > 0);
+    let stage_removed = session.purge_staging_pool().unwrap();
+    assert_eq!(stage_removed.removed_bytes, stats.staging.cached_bytes);
+    assert_eq!(session.statistics().unwrap().memory.staging.live_bytes, 0);
+    session.clear_cache().unwrap();
+    // Clearing the constant cache may return its backing to device pool.
+    session.purge_device_pool().unwrap();
+    assert_eq!(session.statistics().unwrap().memory.total.live_bytes, 0);
+    let refill = run();
+    check(&graph, &refill);
+    assert!(refill.device_pool.delta.unwrap().new_allocations > 0);
+    assert!(refill.staging.delta.unwrap().new_allocations > 0);
+    println!(
+        "actual device pool: idle bytes={}, allocations={}, reused hits={}",
+        stats.device_pool.cached_bytes, stats.device_pool.cached_allocations, hits
+    );
+}

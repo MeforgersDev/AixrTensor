@@ -65,6 +65,24 @@ pub(crate) fn unary(op: UnaryOp, input: &Tensor, output: &Tensor, grad: &Tensor)
             })?;
             ops::mul(grad, &derivative)
         }
+        UnaryOp::Clamp { lo, hi } => {
+            // Native F32 forward converts the scalar bounds before testing.
+            let (lo, hi) = if input.dtype() == DType::F32 {
+                (f64::from(lo as f32), f64::from(hi as f32))
+            } else {
+                (lo, hi)
+            };
+            let derivative = mask(input, |x| {
+                if x.is_nan() {
+                    f64::NAN
+                } else if lo < hi && x >= lo && x <= hi {
+                    1.0
+                } else {
+                    0.0
+                }
+            })?;
+            ops::mul(grad, &derivative)
+        }
         UnaryOp::Tanh => {
             let y2 = ops::mul(output, output)?;
             let derivative = ops::sub(&one()?, &y2)?;
@@ -94,11 +112,7 @@ pub(crate) fn binary(
     is_left: bool,
 ) -> Result<Tensor> {
     if op == BinaryOp::Matmul {
-        return if is_left {
-            ops::matmul(grad, &right.transpose(0, 1)?)
-        } else {
-            ops::matmul(&left.transpose(0, 1)?, grad)
-        };
+        return matmul(left, right, grad, is_left);
     }
 
     let full = match (op, is_left) {
@@ -113,9 +127,85 @@ pub(crate) fn binary(
             let factor = ops::div(output, right)?;
             ops::neg(&ops::mul(grad, &factor)?)?
         }
+        (BinaryOp::Maximum | BinaryOp::Minimum, _) => {
+            let (a, b) = if is_left {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let winner = if op == BinaryOp::Maximum {
+                ops::greater(a, b)?
+            } else {
+                ops::greater(b, a)?
+            };
+            let ties = ops::equal(a, b)?;
+            let half = scalar(0.5, output.dtype())?;
+            let derivative = ops::add(&winner, &ops::mul(&half, &ties)?)?;
+            // Ordered comparisons do not themselves propagate NaNs.
+            // The native extremum does: mark undefined VJPs explicitly.
+            let domain = mask(output, |x| if x.is_nan() { f64::NAN } else { 1.0 })?;
+            ops::mul(grad, &ops::mul(&derivative, &domain)?)?
+        }
         (BinaryOp::Matmul, _) => unreachable!("matmul handled separately"),
     };
     sum_to_shape(&full, if is_left { left.shape() } else { right.shape() })
+}
+
+/// Lift vector operands to one-row/one-column matrices and restore the
+/// corresponding squeezed dimensions of the upstream gradient. Then the
+/// ordinary two native matrix products give broadcast-batched adjoints;
+/// the existing broadcast reverse reduction sums each expanded batch axis.
+fn matmul(left: &Tensor, right: &Tensor, grad: &Tensor, is_left: bool) -> Result<Tensor> {
+    let target = if is_left { left } else { right };
+    // If the product has no output elements, the objective contains no
+    // terms. If k is zero, there are no input matrix elements. Return the
+    // shaped zero directly instead of expanding enormous empty batches.
+    if grad.numel() == 0 || left.shape()[left.rank() - 1] == 0 {
+        return Tensor::zeros(target.shape(), grad.dtype());
+    }
+    let left_vector = left.rank() == 1;
+    let right_vector = right.rank() == 1;
+    let a = if left_vector {
+        left.contiguous()?.reshape(&[1, left.shape()[0]])?
+    } else {
+        left.clone()
+    };
+    let b = if right_vector {
+        right.contiguous()?.reshape(&[right.shape()[0], 1])?
+    } else {
+        right.clone()
+    };
+    let g = if left_vector || right_vector {
+        let mut shape = grad.shape().to_vec();
+        if right_vector {
+            shape.push(1);
+        }
+        if left_vector {
+            // Insert a singleton just before the (possibly restored) final
+            // matrix column dimension. Both vectors: scalar -> [1, 1].
+            shape.insert(shape.len() - 1, 1);
+        }
+        grad.contiguous()?.reshape(&shape)?
+    } else {
+        grad.clone()
+    };
+    let (full, promoted_shape) = if is_left {
+        (
+            ops::matmul(&g, &b.transpose(b.rank() - 2, b.rank() - 1)?)?,
+            a.shape(),
+        )
+    } else {
+        (
+            ops::matmul(&a.transpose(a.rank() - 2, a.rank() - 1)?, &g)?,
+            b.shape(),
+        )
+    };
+    let reduced = sum_to_shape(&full, promoted_shape)?;
+    if target.rank() == 1 {
+        reduced.contiguous()?.reshape(target.shape())
+    } else {
+        Ok(reduced)
+    }
 }
 
 fn expand_reduction(

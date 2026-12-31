@@ -1,5 +1,8 @@
-//! Native rank-two tensor kernels over the persistent tile executor.
-use crate::{reserved, CancellationToken, CpuPool, ExecutorError, Result};
+//! Native vector/batch matrix and multi-axis reduction kernels over the persistent tile executor.
+use crate::{
+    reduce_lane_f32, reduce_lane_f64, reserved, CancellationToken, CpuPool, ExecutorError,
+    MatmulLayout, Reduction, ReductionLayout, Result,
+};
 use aixr_core::{DType, Tensor};
 use std::{
     ops::{Add, Mul},
@@ -8,9 +11,16 @@ use std::{
 trait Float: Copy + Default + Add<Output = Self> + Mul<Output = Self> + Send + Sync + 'static {
     fn read(t: &Tensor) -> aixr_core::Result<Vec<Self>>;
     fn tensor(v: Vec<Self>, shape: &[usize]) -> aixr_core::Result<Tensor>;
+    fn lane(
+        layout: &ReductionLayout,
+        op: Reduction,
+        i: usize,
+        cancel: &CancellationToken,
+        values: &[Self],
+    ) -> Result<Self>;
 }
 macro_rules! float {
-    ($t:ty,$read:ident,$new:ident) => {
+    ($t:ty,$read:ident,$new:ident,$lane:ident) => {
         impl Float for $t {
             fn read(t: &Tensor) -> aixr_core::Result<Vec<Self>> {
                 t.$read()
@@ -18,11 +28,25 @@ macro_rules! float {
             fn tensor(v: Vec<Self>, shape: &[usize]) -> aixr_core::Result<Tensor> {
                 Tensor::$new(v, shape)
             }
+            fn lane(
+                layout: &ReductionLayout,
+                op: Reduction,
+                i: usize,
+                cancel: &CancellationToken,
+                values: &[Self],
+            ) -> Result<Self> {
+                $lane(layout, op, i, cancel, |j| {
+                    values
+                        .get(j)
+                        .copied()
+                        .ok_or_else(|| ExecutorError::Task("reduction input index".into()))
+                })
+            }
         }
     };
 }
-float!(f32, to_vec_f32, from_f32);
-float!(f64, to_vec_f64, from_f64);
+float!(f32, to_vec_f32, from_f32, reduce_lane_f32);
+float!(f64, to_vec_f64, from_f64, reduce_lane_f64);
 fn matrix(t: &Tensor) -> Result<(usize, usize)> {
     let &[m, n] = t.shape() else {
         return Err(aixr_core::Error::Shape("executor kernel requires rank two".into()).into());
@@ -59,49 +83,43 @@ pub fn matmul(
         ));
     }
     cancel.check()?;
-    let (m, k) = matrix(a)?;
-    let (bk, n) = matrix(b)?;
-    if k != bk {
-        return Err(aixr_core::Error::Shape("executor matmul contraction differs".into()).into());
-    }
-    mul(m, n)?;
+    let layout = MatmulLayout::new(a.shape(), b.shape())?;
     match a.dtype().promote(b.dtype()) {
-        DType::F32 => gemm::<f32>(pool, a, b, m, k, n, tile_rows, cancel),
-        DType::F64 => gemm::<f64>(pool, a, b, m, k, n, tile_rows, cancel),
+        DType::F32 => gemm::<f32>(pool, a, b, layout, tile_rows, cancel),
+        DType::F64 => gemm::<f64>(pool, a, b, layout, tile_rows, cancel),
     }
 }
-#[allow(clippy::too_many_arguments)]
 fn gemm<T: Float>(
     pool: &CpuPool,
     a: &Tensor,
     b: &Tensor,
-    m: usize,
-    k: usize,
-    n: usize,
+    layout: MatmulLayout,
     tile_rows: usize,
     cancel: &CancellationToken,
 ) -> Result<Tensor> {
-    let len = mul(m, n)?;
+    let len = layout.elements();
+    let shape = layout.output().to_vec();
     if len == 0 {
-        return Ok(T::tensor(Vec::new(), &[m, n])?);
+        return Ok(T::tensor(Vec::new(), &shape)?);
     }
-    // Zero K needs no input read but still returns real zero tiles.
+    let (rows, k, n) = (layout.rows(), layout.contraction(), layout.cols());
     let av = Arc::new(T::read(a)?);
     let bv = Arc::new(T::read(b)?);
     cancel.check()?;
-    let parts = pool.map_tiles(m, tile_rows, cancel, move |tile, token| {
+    let parts = pool.map_tiles(rows, tile_rows, cancel, move |tile, token| {
         let count = mul(tile.end - tile.start, n)?;
         let mut out = reserved(count)?;
         out.resize(count, T::default());
         for (local, r) in tile.range().enumerate() {
             token.check()?;
+            let (a_base, b_base) = layout.row_offsets(r)?;
             let row = &mut out[local * n..(local + 1) * n];
             for p in 0..k {
                 if p % 32 == 0 {
                     token.check()?;
                 }
-                let x = av[r * k + p];
-                let bv = &bv[p * n..(p + 1) * n];
+                let x = av[a_base + p];
+                let bv = &bv[b_base + p * n..b_base + (p + 1) * n];
                 for (c, &y) in row.iter_mut().zip(bv) {
                     *c = *c + x * y;
                 }
@@ -111,7 +129,57 @@ fn gemm<T: Float>(
     })?;
     let out = join(parts, len)?;
     cancel.check()?;
-    Ok(T::tensor(out, &[m, n])?)
+    Ok(T::tensor(out, &shape)?)
+}
+
+/// Direct multi-axis native reduction. Noncontiguous inputs materialize in
+/// logical order, workers own disjoint output lanes, no cross-worker sums.
+pub fn reduce(
+    pool: &CpuPool,
+    a: &Tensor,
+    axes: &[usize],
+    keepdim: bool,
+    op: Reduction,
+    tile_elements: usize,
+    cancel: &CancellationToken,
+) -> Result<Tensor> {
+    if tile_elements == 0 {
+        return Err(ExecutorError::InvalidConfig(
+            "tile elements must be positive".into(),
+        ));
+    }
+    cancel.check()?;
+    let layout = ReductionLayout::new(a.shape(), axes, keepdim, op)?;
+    match a.dtype() {
+        DType::F32 => reduce_typed::<f32>(pool, a, layout, op, tile_elements, cancel),
+        DType::F64 => reduce_typed::<f64>(pool, a, layout, op, tile_elements, cancel),
+    }
+}
+fn reduce_typed<T: Float>(
+    pool: &CpuPool,
+    a: &Tensor,
+    layout: ReductionLayout,
+    op: Reduction,
+    tile: usize,
+    cancel: &CancellationToken,
+) -> Result<Tensor> {
+    let len = layout.elements();
+    let shape = layout.output().to_vec();
+    if len == 0 {
+        return Ok(T::tensor(Vec::new(), &shape)?);
+    }
+    let av = Arc::new(T::read(a)?);
+    cancel.check()?;
+    let parts = pool.map_tiles(len, tile, cancel, move |tile, token| {
+        let mut out = reserved(tile.end - tile.start)?;
+        for i in tile.range() {
+            out.push(T::lane(&layout, op, i, token, &av)?);
+        }
+        Ok(out)
+    })?;
+    let out = join(parts, len)?;
+    cancel.check()?;
+    Ok(T::tensor(out, &shape)?)
 }
 /// Sum every row in native arithmetic with deterministic column order.
 pub fn sum_rows(

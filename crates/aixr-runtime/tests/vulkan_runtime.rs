@@ -608,3 +608,111 @@ fn real_runtime_native_device_allocation_budget_and_cache_release() {
     let after = accepted.vulkan_context_stats(d).unwrap();
     assert_eq!(after[0].memory.total_live_bytes, 0);
 }
+
+#[test]
+fn staging_purge_rejects_cpu_and_foreign_runtime() {
+    let one = Runtime::new(RuntimeConfig::bounded(1 << 20, 1)).unwrap();
+    let two = Runtime::new(RuntimeConfig::bounded(1 << 20, 1)).unwrap();
+    assert!(matches!(
+        one.purge_vulkan_staging_pool(one.cpu_device()),
+        Err(Error::UnsupportedDevice(_))
+    ));
+    assert!(matches!(
+        one.purge_vulkan_staging_pool(two.cpu_device()),
+        Err(Error::ForeignHandle)
+    ));
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires explicit real software Vulkan ICD"]
+fn actual_runtime_staging_pool_is_context_scoped_and_refills_after_purge() {
+    let adapter = aixr_runtime::enumerate_vulkan_adapters()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.software_cpu && a.compute_queue)
+        .unwrap();
+    let mut c = RuntimeConfig::bounded(8 << 20, 1);
+    let mut d = VulkanDeviceConfig::new(adapter.adapter_index, true);
+    d.expected_uuid = Some(adapter.uuid.clone());
+    d.constant_cache_bytes_per_context = 0;
+    d.constant_cache_entries_per_context = 0;
+    d.staging_pool_per_context = aixr_runtime::StagingPoolConfig {
+        max_cached_bytes: 64 * 1024,
+        max_cached_allocations: 8,
+    };
+    d.device_pool_per_context = aixr_runtime::DevicePoolConfig {
+        max_cached_bytes: 64 * 1024,
+        max_cached_allocations: 32,
+    };
+    c.vulkan_devices.push(d);
+    let r = Runtime::new(c).unwrap();
+    let d = r
+        .find_device(&format!("vulkan:{}", adapter.adapter_index))
+        .unwrap();
+    let sess = r.open_session().unwrap();
+    let graph = sample_graph(FloatType::F32);
+    let reference = aixr_graph::oracle::reference_outputs(
+        &graph,
+        &TensorSet::new(),
+        &aixr_graph::Limits::default(),
+    )
+    .unwrap();
+    let run = || {
+        let ev = r
+            .submit_graph(sess, d, graph.clone(), TensorSet::new())
+            .unwrap();
+        let job = r.wait(sess, ev, Duration::from_secs(30)).unwrap();
+        let JobPhase::Succeeded(outputs) = job.phase else {
+            panic!("{:?}", job.phase)
+        };
+        let actual = r.read_output(sess, outputs[0].id).unwrap();
+        let mut set = TensorSet::new();
+        set.insert(outputs[0].name.clone(), actual);
+        assert!(
+            aixr_graph::oracle::compare_outputs(&set, &reference, None)
+                .unwrap()
+                .passed
+        );
+        job.trace.vulkan.unwrap()
+    };
+    let a = run();
+    let b = run();
+    assert_ne!(a.staging.delta.unwrap().new_allocations, 0);
+    assert_eq!(b.staging.delta.unwrap().new_allocations, 0);
+    assert!(b.staging.delta.unwrap().hits > 0);
+    assert!(a.device_pool.delta.unwrap().new_allocations > 0);
+    assert_eq!(b.device_pool.delta.unwrap().new_allocations, 0);
+    assert!(b.device_pool.delta.unwrap().hits > 0);
+    let stats = r.vulkan_context_stats(d).unwrap();
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].staging, b.staging.after);
+    assert_eq!(
+        stats[0].memory.staging_live_bytes,
+        b.staging.after.cached_bytes
+    );
+    let p = r.purge_vulkan_staging_pool(d).unwrap();
+    assert_eq!(p[0].native_session_id, stats[0].native_session_id);
+    assert_eq!(p[0].removed.removed_bytes, stats[0].staging.cached_bytes);
+    assert_eq!(
+        r.vulkan_context_stats(d).unwrap()[0]
+            .memory
+            .staging_live_bytes,
+        0
+    );
+    assert_eq!(stats[0].device_pool, b.device_pool.after);
+    let device_purge = r.purge_vulkan_device_pool(d).unwrap();
+    assert_eq!(
+        device_purge[0].removed.removed_bytes,
+        stats[0].device_pool.cached_bytes
+    );
+    assert_eq!(
+        r.vulkan_context_stats(d).unwrap()[0]
+            .memory
+            .device_live_bytes,
+        0
+    );
+    let c = run();
+    assert_ne!(c.staging.delta.unwrap().new_allocations, 0);
+    assert_ne!(c.device_pool.delta.unwrap().new_allocations, 0);
+}

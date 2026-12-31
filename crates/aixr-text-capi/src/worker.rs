@@ -1,5 +1,5 @@
-use crate::{Code, TextLimits};
-use aixr_text_session::{Budget, Engine, Limits, Sampling, Session, Status};
+use crate::{Code, TextLimits, TextTick};
+use aixr_text_session::{Budget, Engine, Limits, Sampling, Scheduler, SequenceId, Status, Usage};
 use aixr_tokenizer::{EncodeSpecial, TokenId};
 use std::{collections::BTreeMap, sync::mpsc, thread};
 
@@ -22,6 +22,8 @@ pub enum Command {
         checkpoint: Vec<u8>,
     },
     Step(u64),
+    Tick,
+    Usage,
     Cancel(u64),
     Release(u64),
     Status(u64),
@@ -34,6 +36,8 @@ pub enum Command {
 pub enum Reply {
     Unit,
     Step(Option<TokenId>),
+    Tick(TextTick),
+    Usage(Usage),
     Status(Status),
     Tokens(Vec<TokenId>),
     Logits(Vec<f32>),
@@ -75,12 +79,13 @@ impl Worker {
                     return;
                 }
                 let mut sessions = BTreeMap::new();
+                let mut scheduler = Scheduler::new(&engine);
                 while let Ok((cmd, answer)) = rx.recv() {
                     if matches!(cmd, Command::Shutdown) {
                         let _ = answer.send(Ok(Reply::Unit));
                         break;
                     }
-                    let result = dispatch(&engine, &mut sessions, cmd);
+                    let result = dispatch(&mut scheduler, &mut sessions, cmd);
                     let _ = answer.send(result);
                 }
             })
@@ -113,15 +118,12 @@ impl Worker {
         result.map(|_| ())
     }
 }
-fn find<'a, 'e, 'd>(
-    sessions: &'a BTreeMap<u64, Session<'e, 'd>>,
-    key: u64,
-) -> Result<&'a Session<'e, 'd>, Code> {
-    sessions.get(&key).ok_or(Code::NotFound)
+fn find(sessions: &BTreeMap<u64, SequenceId>, key: u64) -> Result<SequenceId, Code> {
+    sessions.get(&key).copied().ok_or(Code::NotFound)
 }
-fn dispatch<'e, 'd>(
-    engine: &'e Engine<'d>,
-    sessions: &mut BTreeMap<u64, Session<'e, 'd>>,
+fn dispatch(
+    scheduler: &mut Scheduler<'_, '_>,
+    sessions: &mut BTreeMap<u64, SequenceId>,
     cmd: Command,
 ) -> Result<Reply, Code> {
     match cmd {
@@ -132,10 +134,10 @@ fn dispatch<'e, 'd>(
             budget,
             sampling,
         } => {
-            let s = engine
-                .start_text_with_sampling(&text, policy, budget, sampling)
+            let id = scheduler
+                .start_text(&text, policy, budget, sampling)
                 .map_err(code)?;
-            sessions.insert(key, s);
+            sessions.insert(key, id);
             Ok(Reply::Unit)
         }
         Command::StartTokens {
@@ -144,40 +146,85 @@ fn dispatch<'e, 'd>(
             budget,
             sampling,
         } => {
-            let s = engine
-                .start_tokens_with_sampling(&tokens, budget, sampling)
+            let id = scheduler
+                .start_tokens(&tokens, budget, sampling)
                 .map_err(code)?;
-            sessions.insert(key, s);
+            sessions.insert(key, id);
             Ok(Reply::Unit)
         }
         Command::Restore { key, checkpoint } => {
-            let s = engine.restore(&checkpoint).map_err(code)?;
-            sessions.insert(key, s);
+            let id = scheduler.restore(&checkpoint).map_err(code)?;
+            sessions.insert(key, id);
             Ok(Reply::Unit)
         }
         Command::Step(key) => Ok(Reply::Step(
-            sessions
-                .get_mut(&key)
-                .ok_or(Code::NotFound)?
-                .step()
-                .map_err(code)?,
+            scheduler.step(find(sessions, key)?).map_err(code)?,
         )),
+        Command::Tick => {
+            let Some(tick) = scheduler.tick() else {
+                return Ok(Reply::Tick(TextTick::default()));
+            };
+            let key = sessions
+                .iter()
+                .find(|(_, id)| **id == tick.sequence)
+                .map(|(&key, _)| key)
+                .ok_or(Code::Internal)?;
+            let (result, token) = match tick.result {
+                Ok(token) => (Code::Ok, token),
+                Err(e) => (code(e), None),
+            };
+            Ok(Reply::Tick(TextTick {
+                session: key,
+                has_sequence: 1,
+                has_token: u32::from(token.is_some()),
+                token: token.unwrap_or(0),
+                status: crate::status(tick.status),
+                result,
+            }))
+        }
+        Command::Usage => Ok(Reply::Usage(scheduler.usage().map_err(code)?)),
         Command::Cancel(key) => {
-            sessions.get_mut(&key).ok_or(Code::NotFound)?.cancel();
+            scheduler.cancel(find(sessions, key)?).map_err(code)?;
             Ok(Reply::Unit)
         }
         Command::Release(key) => {
-            sessions.remove(&key).ok_or(Code::NotFound)?;
+            scheduler.release(find(sessions, key)?).map_err(code)?;
+            sessions.remove(&key);
             Ok(Reply::Unit)
         }
-        Command::Status(key) => Ok(Reply::Status(find(sessions, key)?.status())),
-        Command::Tokens(key) => Ok(Reply::Tokens(find(sessions, key)?.generated().to_vec())),
-        Command::Logits(key) => Ok(Reply::Logits(find(sessions, key)?.logits().to_vec())),
+        Command::Status(key) => Ok(Reply::Status(
+            scheduler
+                .session(find(sessions, key)?)
+                .map_err(code)?
+                .status(),
+        )),
+        Command::Tokens(key) => Ok(Reply::Tokens(
+            scheduler
+                .session(find(sessions, key)?)
+                .map_err(code)?
+                .generated()
+                .to_vec(),
+        )),
+        Command::Logits(key) => Ok(Reply::Logits(
+            scheduler
+                .session(find(sessions, key)?)
+                .map_err(code)?
+                .logits()
+                .to_vec(),
+        )),
         Command::Bytes(key) => Ok(Reply::Bytes(
-            find(sessions, key)?.generated_bytes().to_vec(),
+            scheduler
+                .session(find(sessions, key)?)
+                .map_err(code)?
+                .generated_bytes()
+                .to_vec(),
         )),
         Command::Checkpoint(key) => Ok(Reply::Bytes(
-            find(sessions, key)?.checkpoint().map_err(code)?,
+            scheduler
+                .session(find(sessions, key)?)
+                .map_err(code)?
+                .checkpoint()
+                .map_err(code)?,
         )),
         Command::Shutdown => Err(Code::Internal),
     }

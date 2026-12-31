@@ -7,11 +7,12 @@
 //! [Gradients] stores one vector-Jacobian result per reachable variable, and
 //! supports explicit accumulation across backward passes on the same tape.
 //!
-//! Only the documented operations in this crate have a VJP. Batched matmul
-//! differentiation, higher derivatives, in-place mutation and device
-//! differentiation are deliberately unsupported at this stage.
+//! Only documented operations in this crate have a VJP. Higher derivatives,
+//! in-place mutation and device differentiation are deliberately unsupported
+//! at this stage.
 
 mod gradient;
+mod norm;
 mod optimizer;
 mod tape;
 mod vjp;

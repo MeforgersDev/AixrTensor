@@ -226,8 +226,8 @@ Typical lifecycle:
     runtime.close_session(owner)?;
 
 open_typed_session checks configured runtime shape/count/total element
-limits and typed graph limits, plus per-graph logical byte estimate. Typed
-limits do not implement the floating graph scalar-work estimator. Worker
+limits, typed graph limits, checked cumulative typed scalar-work admission,
+and per-graph logical byte estimate. Worker
 count across all typed sessions (including retiring pools) is bounded by
 RuntimeConfig.workers; typed worker pools are separate from existing float
 dispatcher workers, not a combined hardware thread cap.
@@ -242,16 +242,15 @@ and running typed reservations. Typed output is returned as owned
 JobReport directly, not stored in float output handles; it is outside
 in-flight reservation after delivery. Caller controls retained outputs.
 
-execute_typed_job is synchronous, consumes the reserved handle on execution
-completion, and preserves exact typed payloads. Concurrent caller threads
-can run multiple reservations against the same persistent session, without
-holding the runtime scheduler lock during native execution. No separate
-asynchronous submission thread or retained typed output queue is claimed.
-typed_job_status reports Reserved/Running and cancellation flag while
-handle is live. Cancel is cooperative; reserved jobs can be cancelled then
-executed (returns error) or released. Paused dispatch rejects execution
-without consuming the reservation; reserve itself is allowed. An ordinary
-float event cannot be used as a typed job ID. Foreign or stale IDs reject.
+execute_typed_job is a synchronous compatibility wrapper around the common
+dispatcher. submit_typed_job and enqueue_typed_job support asynchronous owned
+inputs, poll/wait/cancel, exclusive take_typed_result and explicit release.
+Native float/Vulkan and typed CPU work alternate when both queues are ready.
+Typed job phases include Reserved, Queued, Running and terminal state. A
+retained successful result holds its charged slots until result transfer or
+discard; caller-owned typed outputs after delivery are outside Runtime.
+Paused synchronous calls reject without consuming a reservation; queued
+async work can wait for resume or cancellation. Foreign or stale IDs reject.
 
 close_session invalidates typed handles, removes pending reservations and
 requests running cancellations. Running jobs drain before ownership retires;
@@ -259,8 +258,8 @@ the worker pool is dropped/joined outside the scheduler lock, retirement
 is counted even during teardown. Shutdown waits for typed running jobs and
 worker retirement. TypedRuntimeStats shows typed sessions, reservations,
 running work, logical bytes and outcomes; typed_session_stats snapshots the
-persistent executor. Existing RuntimeStats and device_queue_stats describe
-legacy float work only, except shared session/pool counts. Typed completed/
+persistent executor. RuntimeStats tracks the shared dispatch and retained event/output limits;
+typed-specific statistics describe typed queue and native worker activity. Typed completed/
 failed/cancelled counters are terminal execution outcomes; unused reservation
 release/close is not executed work.
 
@@ -287,4 +286,5 @@ GetTensorMutableData (1079) exposes typed tensor data; this path returns
 owned typed Rust data. RunOptionsSetTerminate/UnsetTerminate API table
 (2702/2703) reflects cancellation requests; native typed executor checks
 its cooperative token instead. No upstream code copied or ORT API/model
-compatibility claim; external ORT execution **NOT_RUN** for this dialect.
+compatibility claim. Native C RunAsync comparison now exercises the documented
+I64/Bool operator subset against official ORT 1.22.0 and independent values.

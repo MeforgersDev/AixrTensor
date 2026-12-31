@@ -111,3 +111,15 @@ See [REFERENCE_COMPARISON.md](REFERENCE_COMPARISON.md) for the inspected
 source contract and independent numerical comparison. This does not establish
 ONNX Runtime API compatibility, cancellation semantics equivalence, provider
 coverage or physical GPU performance.
+
+## Native typed asynchronous extension
+
+The additive `aixr_async_typed_*` entry points use the same Runtime and
+bounded dispatcher as floating jobs. They open native typed graph sessions,
+copy exact typed inputs, return job tokens immediately, expose polling,
+waiting, cancellation, diagnostics, one-time typed result transfer and
+explicit release. Outputs preserve F32/F64/I32/I64/U8/Bool, including I64
+values greater than 2^53. Global session, event, admission and retained result
+quotas remain bounded; typed result charge is logical storage, not RSS.
+The optional native C ORT harness verifies four actual RunAsync jobs against
+independent integer/Bool golden values. Typed GPU execution is not exposed.

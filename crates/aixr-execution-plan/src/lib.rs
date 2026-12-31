@@ -7,6 +7,7 @@ use aixr_graph::{
 };
 use aixr_memory::{Buffer, BufferPool, PoolConfig, Request};
 use serde::Serialize;
+mod indexed;
 mod parallel;
 pub use aixr_cpu_executor::{CancellationToken, PoolConfig as WorkerConfig};
 pub use parallel::{
@@ -80,6 +81,11 @@ fn supported(op: Operation) -> bool {
             | Operation::Mul
             | Operation::Div
             | Operation::Matmul
+            | Operation::Sum
+            | Operation::Mean
+            | Operation::Max
+            | Operation::Min
+            | Operation::LogSumExp
             | Operation::Relu
             | Operation::Neg
             | Operation::Abs
@@ -131,9 +137,12 @@ fn plan_impl(g: &Graph, l: &Limits, reuse_enabled: bool) -> Result<Plan> {
                 n.id
             )));
         }
-        if n.op == Operation::Matmul && n.inputs.iter().any(|id| p.values[id].shape.len() != 2) {
-            return Err(bad("arena matmul requires rank-2 operands"));
-        }
+        indexed::prepare(
+            n,
+            &p.values[&n.inputs[0]],
+            n.inputs.get(1).map(|id| &p.values[id]),
+            meta,
+        )?;
         if n.op != Operation::Cast && n.inputs.iter().any(|id| p.values[id].dtype != meta.dtype) {
             return Err(bad(
                 "arena arithmetic requires equal dtype; insert explicit cast",
@@ -391,22 +400,20 @@ fn execute_node(
                 write(out, m.dtype, i, y)?;
             }
         }
-        Matmul => {
-            let b = &p.values[&n.inputs[1]];
-            let bb = buffers[b.slot]
-                .as_ref()
-                .ok_or_else(|| bad("matmul input aliases output slot"))?;
-            let (rows, k, cols) = (a.meta.shape[0], a.meta.shape[1], b.meta.shape[1]);
-            for i in 0..rows {
-                for j in 0..cols {
-                    let mut sum = 0.;
-                    for d in 0..k {
-                        let x = read(ab, m.dtype, add(mul(i, k)?, d)?)?;
-                        let y = read(bb, m.dtype, add(mul(d, cols)?, j)?)?;
-                        sum = binary(Add, m.dtype, sum, binary(Mul, m.dtype, x, y)?)?;
-                    }
-                    write(out, m.dtype, add(mul(i, cols)?, j)?, sum)?;
-                }
+        Matmul | Sum | Mean | Max | Min | LogSumExp => {
+            let b = n.inputs.get(1).map(|id| &p.values[id]);
+            let bb = b
+                .map(|v| {
+                    buffers[v.slot]
+                        .as_ref()
+                        .ok_or_else(|| bad("input aliases output slot"))
+                })
+                .transpose()?;
+            let work = indexed::prepare(n, &a.meta, b.map(|v| &v.meta), m)?
+                .ok_or_else(|| bad("missing indexed plan"))?;
+            let token = CancellationToken::new();
+            for i in 0..m.elements {
+                write(out, m.dtype, i, work.element(i, m.dtype, ab, bb, &token)?)?;
             }
         }
         _ => return Err(bad("unsupported materialized arena operation")),

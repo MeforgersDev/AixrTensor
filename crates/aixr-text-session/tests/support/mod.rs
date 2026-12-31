@@ -42,6 +42,13 @@ fn pad(v: &mut Vec<u8>) {
 pub const EOS: u32 = 257;
 pub const CTRL: u32 = 258;
 pub fn fixture(winner: u32, eos: u32, vocab: u32) -> Vec<u8> {
+    fixture_inner(winner, eos, vocab, false)
+}
+#[allow(dead_code)]
+pub fn varied_fixture() -> Vec<u8> {
+    fixture_inner(120, EOS, 259, true)
+}
+fn fixture_inner(winner: u32, eos: u32, vocab: u32, varied: bool) -> Vec<u8> {
     let mut v = b"GGUF".to_vec();
     u32v(&mut v, 3);
     u64v(&mut v, 12);
@@ -112,17 +119,32 @@ pub fn fixture(winner: u32, eos: u32, vocab: u32) -> Vec<u8> {
         } else if dtype == 2 {
             for row in 0..dims[1] {
                 payload.extend(0x3800u16.to_le_bytes());
-                payload.extend(
-                    [if name == "token_embd.weight" {
-                        if row == 33 {
-                            0x77
+                if varied {
+                    // Real nonzero Q/K/V and feed-forward matrices, with
+                    // distinct token embeddings and signed Q4 coefficients.
+                    for col in 0..16u32 {
+                        let phase = if name == "token_embd.weight" {
+                            row + col
                         } else {
-                            0x99
-                        }
-                    } else {
-                        0x88
-                    }; 16],
-                );
+                            row * 3 + col
+                        };
+                        let lo = 6 + phase % 5;
+                        let hi = 5 + (phase * 7 + 3) % 7;
+                        payload.push((lo | (hi << 4)) as u8);
+                    }
+                } else {
+                    payload.extend(
+                        [if name == "token_embd.weight" {
+                            if row == 33 {
+                                0x77
+                            } else {
+                                0x99
+                            }
+                        } else {
+                            0x88
+                        }; 16],
+                    );
+                }
             }
         } else {
             for row in 0..vocab {
@@ -136,7 +158,13 @@ pub fn fixture(winner: u32, eos: u32, vocab: u32) -> Vec<u8> {
                 } else {
                     0
                 };
-                payload.extend([q; 32]);
+                if varied {
+                    for col in 0..32u32 {
+                        payload.push(((row * 7 + col * 13) % 15) as i8 as u8);
+                    }
+                } else {
+                    payload.extend([q; 32]);
+                }
             }
         }
         pad(&mut payload);

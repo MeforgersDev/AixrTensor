@@ -1,4 +1,4 @@
-use crate::{memory::Allocation, Error, Result};
+use crate::{Error, Result};
 use std::sync::Arc;
 
 /// Flatten a contiguous tensor into prefix × selected axis × suffix.
@@ -56,7 +56,7 @@ impl AxisDimensions {
 /// on the operation's axis extent and are validated by the device before use.
 #[derive(Clone)]
 pub struct GpuIndices {
-    pub(crate) allocation: Arc<Allocation>,
+    pub(crate) allocation: Arc<crate::device_pool::DeviceLease>,
     pub(crate) elements: usize,
 }
 impl GpuIndices {

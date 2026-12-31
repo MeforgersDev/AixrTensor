@@ -1,9 +1,11 @@
 //! Persistent, bounded CPU worker execution. No external scheduler dependency.
+mod layout;
+pub use layout::{reduce_lane_f32, reduce_lane_f64, MatmulLayout, Reduction, ReductionLayout};
 mod pool;
 mod tensor;
 pub use pool::{CancellationToken, CpuPool, PoolConfig, PoolStats, Tile};
 use std::fmt;
-pub use tensor::{matmul, sum_rows};
+pub use tensor::{matmul, reduce, sum_rows};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutorError {
     InvalidConfig(String),

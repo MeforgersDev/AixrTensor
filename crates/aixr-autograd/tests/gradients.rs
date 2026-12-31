@@ -376,10 +376,15 @@ fn matmul_rectangular_noncontiguous_analytic_vjp() -> Result<()> {
     close_tensor(grads.get(&b)?.unwrap(), &[3, 2], &expected_b, 1e-12);
 
     let vector = tape.variable(tensor(&[1., 2., 3.], &[3]))?;
-    assert!(matches!(
-        tape.matmul(&vector, &b),
-        Err(Error::Unsupported(_))
-    ));
+    let vb = tape.matmul(&vector, &b)?;
+    close_tensor(
+        tape.value(&vb)?,
+        &[2],
+        &naive_matmul(&[1., 2., 3.], &b_values, 1, 3, 2),
+        0.,
+    );
+    let invalid = tape.variable(tensor(&[1., 2.], &[2]))?;
+    assert!(matches!(tape.matmul(&invalid, &b), Err(Error::Shape(_))));
     Ok(())
 }
 

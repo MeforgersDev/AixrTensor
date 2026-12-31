@@ -32,7 +32,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &serde_json::json!({"values":validated.values(),"order":validated.order(),"total_logical_bytes":validated.total_logical_bytes()})
+                &serde_json::json!({"values":validated.values(),"order":validated.order(),"total_logical_bytes":validated.total_logical_bytes(),"estimated_scalar_work":validated.estimated_scalar_work(),"node_scalar_work":validated.node_scalar_work()})
             )?
         );
     } else {

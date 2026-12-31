@@ -15,5 +15,8 @@ pub use aixr_typed_graph as typed_graph;
 pub use backend::enumerate_vulkan_adapters;
 pub use data::PooledTensor;
 pub use runtime::Runtime;
-pub use typed::{TypedJobId, TypedJobPhase, TypedJobStatus, TypedRuntimeReport, TypedRuntimeStats};
+pub use typed::{
+    TypedCancelResult, TypedJobId, TypedJobPhase, TypedJobStatus, TypedJobTrace,
+    TypedRuntimeReport, TypedRuntimeStats,
+};
 pub use types::*;

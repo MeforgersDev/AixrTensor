@@ -1,3 +1,9 @@
+pub use aixr_graph::device_pool::{
+    DevicePoolConfig, DevicePoolCounters, DevicePoolJobTrace, DevicePoolPurge, DevicePoolSnapshot,
+};
+pub use aixr_graph::staging::{
+    StagingCounters, StagingJobTrace, StagingPoolConfig, StagingPoolPurge, StagingPoolSnapshot,
+};
 use aixr_graph::{schema::FloatType, Limits};
 use std::fmt;
 
@@ -115,6 +121,10 @@ pub struct VulkanDeviceConfig {
     pub constant_cache_entries_per_context: usize,
     /// Independent ceiling per registered context; None uses backend default.
     pub device_memory_budget_per_context: Option<VulkanMemoryBudget>,
+    /// Opt-in reusable host-visible staging allocations per context.
+    pub staging_pool_per_context: StagingPoolConfig,
+    /// Opt-in complete native device allocation reuse per context.
+    pub device_pool_per_context: DevicePoolConfig,
 }
 impl VulkanDeviceConfig {
     pub fn new(adapter_index: usize, allow_software: bool) -> Self {
@@ -127,6 +137,8 @@ impl VulkanDeviceConfig {
             constant_cache_bytes_per_context: 4 * 1024 * 1024,
             constant_cache_entries_per_context: 128,
             device_memory_budget_per_context: None,
+            staging_pool_per_context: StagingPoolConfig::DISABLED,
+            device_pool_per_context: DevicePoolConfig::DISABLED,
         }
     }
 }
@@ -154,6 +166,8 @@ pub struct VulkanContextStats {
     pub context_index: usize,
     pub native_session_id: u64,
     pub memory: VulkanMemoryStats,
+    pub staging: StagingPoolSnapshot,
+    pub device_pool: DevicePoolSnapshot,
     pub adapter: VulkanAdapterInfo,
     pub terminal_reason: Option<String>,
     pub jobs_started: u64,
@@ -171,6 +185,8 @@ pub struct VulkanExecutionTrace {
     pub before: VulkanCounters,
     pub after: VulkanCounters,
     pub cache: VulkanCacheTrace,
+    pub staging: StagingJobTrace,
+    pub device_pool: DevicePoolJobTrace,
     pub validation_download_bytes: u64,
     pub mask_upload_bytes: Option<u64>,
     pub index_upload_bytes: Option<u64>,
@@ -183,6 +199,13 @@ pub struct VulkanExecutionTrace {
     pub host_submit_wait_ns: u64,
     pub fallback_used: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextStagingPurge {
+    pub context_index: usize,
+    pub native_session_id: u64,
+    pub removed: StagingPoolPurge,
+}
+pub type ContextDevicePoolPurge = ContextStagingPurge;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceQueueStats {
     pub id: DeviceId,
@@ -458,10 +481,14 @@ pub struct RuntimeStats {
     pub dispatch_paused: bool,
     pub sessions: usize,
     pub closing_sessions: usize,
+    /// Both floating/Vulkan and typed CPU jobs in the common dispatch queues.
     pub queued: usize,
     pub running: usize,
+    /// Includes unused reserved typed jobs in addition to queued/running jobs.
     pub inflight: usize,
+    /// Includes all retained typed job records, even after result transfer.
     pub event_records: usize,
+    /// Floating output handles plus retained typed successful output slots.
     pub outputs: usize,
     pub reserved_output_handles: usize,
     pub completed_jobs: u64,

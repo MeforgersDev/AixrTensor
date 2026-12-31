@@ -118,3 +118,17 @@ multi-axis reductions, joins, slicing and Bool equality): see [ND.md](ND.md).
 
 Additive coordinate indexing (rank-one select, arbitrary-rank axis gather,
 batched gather_nd/scatter_nd): see [INDEXING.md](INDEXING.md).
+
+## Checked work admission
+
+`Limits::max_scalar_work` defaults to one billion conservative logical
+work units. Graph validation accumulates checked U64 per-node and
+input/output costs before input materialization. It charges matmul for
+all broadcast output elements times the contraction width (multiply and
+accumulate), reductions for source visits and output work, indexing for
+index validation and output visits, and scatter updates per occurrence,
+even when destinations repeat. Shape aliases and zero-size nodes retain
+a checked admission cost. These are logical units, not hardware
+instructions, measured FLOPs or timings. The common Runtime applies its
+own global graph work cap before admitting native typed sessions. Inspect
+and execution reports publish the validated estimate for reproducibility.

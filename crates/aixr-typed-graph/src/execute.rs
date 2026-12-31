@@ -535,6 +535,8 @@ pub struct ExecutionReport {
     pub fallback_used: bool,
     pub executed_nodes: usize,
     pub validated_logical_bytes: usize,
+    /// Shape-derived preflight work, not measured runtime FLOPs.
+    pub validated_scalar_work: u64,
     pub outputs: TensorSet,
 }
 pub fn execute(g: &Graph, external: &TensorSet, l: &Limits) -> Result<ExecutionReport> {
@@ -633,6 +635,7 @@ pub(crate) fn execute_checked(
         fallback_used: false,
         executed_nodes: g.order.len(),
         validated_logical_bytes: g.total_logical_bytes(),
+        validated_scalar_work: g.estimated_scalar_work(),
         outputs,
     })
 }

@@ -39,6 +39,7 @@ fn limits(budget: usize) -> Limits {
         max_rank: 16,
         max_elements: 8_388_608,
         max_logical_bytes: budget.min(GRAPH_LOGICAL_CAP),
+        max_scalar_work: Limits::default().max_scalar_work,
         max_id_bytes: 128,
         max_file_bytes: GRAPH_CAP,
     }

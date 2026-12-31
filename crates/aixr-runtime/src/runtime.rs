@@ -14,6 +14,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[path = "typed_async.rs"]
+mod typed_async;
+
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 fn runtime_id() -> Result<u64> {
     loop {
@@ -270,6 +273,12 @@ fn device_queue_count(s: &State, d: DeviceId) -> (usize, usize) {
             _ => {}
         }
     }
+    // The typed native CPU path uses these same dispatch workers. Reserved
+    // (not yet queued) handles are covered by global admission separately.
+    if d.ordinal == 0 {
+        queued += s.typed.queue.len();
+        running += s.typed.running();
+    }
     (queued, running)
 }
 struct Shared {
@@ -417,6 +426,38 @@ impl Runtime {
             .backend
             .clear_vulkan_cache()
     }
+    /// Purge idle staging pools, waiting for current context operations only.
+    /// Future queued work may refill a context after it has been purged.
+    pub fn purge_vulkan_staging_pool(
+        &self,
+        device: DeviceId,
+    ) -> Result<Vec<crate::ContextStagingPurge>> {
+        if device.runtime != self.id() {
+            return Err(Error::ForeignHandle);
+        }
+        self.shared
+            .devices
+            .get(&device)
+            .ok_or_else(|| Error::UnsupportedDevice(format!("ordinal {}", device.ordinal)))?
+            .backend
+            .purge_vulkan_staging_pool()
+    }
+    /// Purge cached complete native device allocations, not inline constants.
+    /// Context operations complete first; concurrent queued work may refill.
+    pub fn purge_vulkan_device_pool(
+        &self,
+        device: DeviceId,
+    ) -> Result<Vec<crate::ContextDevicePoolPurge>> {
+        if device.runtime != self.id() {
+            return Err(Error::ForeignHandle);
+        }
+        self.shared
+            .devices
+            .get(&device)
+            .ok_or_else(|| Error::UnsupportedDevice(format!("ordinal {}", device.ordinal)))?
+            .backend
+            .purge_vulkan_device_pool()
+    }
     pub fn find_device(&self, name: &str) -> Result<DeviceId> {
         self.shared
             .devices
@@ -499,7 +540,7 @@ impl Runtime {
                 })?;
 
             let c = &self.shared.config;
-            if s.inflight + s.typed.jobs.len() >= c.max_inflight {
+            if s.inflight + s.typed.inflight() >= c.max_inflight {
                 return Err(Error::Busy {
                     resource: "global inflight",
                     limit: c.max_inflight,
@@ -529,6 +570,7 @@ impl Runtime {
                 .outputs
                 .len()
                 .checked_add(s.reserved_output_handles)
+                .and_then(|n| n.checked_add(s.typed.output_slots()))
                 .and_then(|n| n.checked_add(output_slots))
                 .ok_or(Error::Overflow)?;
             if all_outputs > c.max_output_handles {
@@ -743,7 +785,7 @@ impl Runtime {
         let mut s = self.shared.lock();
         self.shared.session(&s, session)?;
         let typed = if s.typed.owners.contains_key(&session) {
-            close_typed_locked(&mut s, session)
+            typed_async::close_typed_locked(&self.shared, &mut s, session)
         } else {
             close_locked(&self.shared, &mut s, session);
             None
@@ -777,15 +819,15 @@ impl Runtime {
             dispatch_paused: s.paused,
             sessions: s.sessions.values().filter(|r| r.open).count(),
             closing_sessions: s.sessions.values().filter(|r| !r.open).count(),
-            queued: s.queue.len(),
-            running: s.running,
-            inflight: s.inflight,
-            event_records: s.events.len(),
-            outputs: s.outputs.len(),
-            reserved_output_handles: s.reserved_output_handles,
-            completed_jobs: s.completed,
-            failed_jobs: s.failed,
-            cancelled_jobs: s.cancelled,
+            queued: s.queue.len() + s.typed.queue.len(),
+            running: s.running + s.typed.running(),
+            inflight: s.inflight + s.typed.inflight(),
+            event_records: s.events.len() + s.typed.jobs.len(),
+            outputs: s.outputs.len() + s.typed.retained_output_slots(),
+            reserved_output_handles: s.reserved_output_handles + s.typed.reserved_output_slots(),
+            completed_jobs: s.completed.saturating_add(s.typed.completed),
+            failed_jobs: s.failed.saturating_add(s.typed.failed),
+            cancelled_jobs: s.cancelled.saturating_add(s.typed.cancelled),
             rejected_submissions: s.rejected,
             host_pool: self.shared.pool.stats(),
         }
@@ -815,10 +857,11 @@ impl Runtime {
             || running != s.running
             || s.queue.len() + running != inflight
             || reserved != s.reserved_output_handles
-            || s.outputs.len() + reserved > self.shared.config.max_output_handles
+            || s.outputs.len() + reserved + s.typed.output_slots()
+                > self.shared.config.max_output_handles
             || s.events.len() > self.shared.config.max_events
             || s.sessions.len() > self.shared.config.max_sessions
-            || inflight + s.typed.jobs.len() > self.shared.config.max_inflight
+            || inflight + s.typed.inflight() > self.shared.config.max_inflight
             || s.events.len() + s.typed.jobs.len() > self.shared.config.max_events
         {
             return Err(Error::Internal("resource table count mismatch"));
@@ -860,11 +903,12 @@ impl Runtime {
                 !s.typed.owners.contains_key(&owner)
                     || s.sessions
                         .get(&owner)
-                        .is_none_or(|r| !r.open && j.phase != crate::TypedJobPhase::Running)
+                        .is_none_or(|r| !r.open && j.status.phase != crate::TypedJobPhase::Running)
             })
         {
             return Err(Error::Internal("typed resource table mismatch"));
         }
+        typed_async::validate_accounting(&self.shared, &s)?;
         self.shared.pool.validate_accounting()?;
         Ok(())
     }
@@ -880,7 +924,11 @@ impl Runtime {
         let mut typed = Vec::new();
         for session in sessions {
             if s.typed.owners.contains_key(&session) {
-                typed.extend(close_typed_locked(&mut s, session));
+                typed.extend(typed_async::close_typed_locked(
+                    &self.shared,
+                    &mut s,
+                    session,
+                ));
             } else {
                 close_locked(&self.shared, &mut s, session);
             }
@@ -952,33 +1000,43 @@ fn close_locked(shared: &Shared, s: &mut State, session: SessionId) {
     }
 }
 fn worker(shared: Arc<Shared>, ordinal: usize) {
-    loop {
+    'dispatch: loop {
         let job = {
             let mut s = shared.lock();
-            let job = loop {
-                if s.queue.is_empty() && s.shutdown {
+            loop {
+                if s.queue.is_empty() && s.typed.queue.is_empty() && s.shutdown {
                     return;
                 }
-                let position = if s.paused {
-                    None
-                } else {
-                    s.queue.iter().position(|j| {
+                if !s.paused {
+                    let float_pos = s.queue.iter().position(|j| {
                         device_queue_count(&s, j.device).1
                             < shared.devices[&j.device].info.max_contexts
-                    })
-                };
-                if let Some(pos) = position {
-                    break s.queue.remove(pos).expect("registered queued job");
+                    });
+                    let typed_ready = !s.typed.queue.is_empty()
+                        && device_queue_count(&s, shared.cpu()).1
+                            < shared.devices[&shared.cpu()].info.max_contexts;
+                    if typed_ready && (s.typed.prefer_typed || float_pos.is_none()) {
+                        s.typed.prefer_typed = false;
+                        let job = typed_async::pop_dispatch(&shared, &mut s, ordinal);
+                        drop(s);
+                        shared.wake.notify_all();
+                        typed_async::run_dispatch(&shared, job);
+                        continue 'dispatch;
+                    }
+                    if let Some(pos) = float_pos {
+                        s.typed.prefer_typed = true;
+                        let job = s.queue.remove(pos).expect("registered queued job");
+                        let r = s.events.get_mut(&job.event).expect("queued event");
+                        r.status.phase = JobPhase::Running;
+                        r.status.trace.started_ns = Some(shared.now());
+                        r.status.trace.worker = Some(ordinal);
+                        s.running += 1;
+                        shared.wake.notify_all();
+                        break job;
+                    }
                 }
                 s = shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
-            };
-            let r = s.events.get_mut(&job.event).expect("queued event");
-            r.status.phase = JobPhase::Running;
-            r.status.trace.started_ns = Some(shared.now());
-            r.status.trace.worker = Some(ordinal);
-            s.running += 1;
-            shared.wake.notify_all();
-            job
+            }
         };
         let session = job.session;
         let event = job.event;
@@ -1129,6 +1187,11 @@ impl Runtime {
         }
         let validated = aixr_typed_graph::validate(graph, limits)
             .map_err(|e| Error::GraphValidation(e.to_string()))?;
+        if validated.estimated_scalar_work() > c.graph_limits.max_scalar_work {
+            return Err(Error::GraphValidation(
+                "typed graph exceeds runtime scalar work limit".into(),
+            ));
+        }
         let mut total_elements = 0usize;
         for v in validated.values().values() {
             if v.shape.len() > c.graph_limits.max_rank
@@ -1195,197 +1258,16 @@ impl Runtime {
             crate::typed::TypedOwner {
                 executor: Arc::new(executor),
                 workers: config.workers.workers,
+                external_inputs: graph
+                    .inputs
+                    .iter()
+                    .filter(|i| i.constant.is_none())
+                    .map(|i| i.id.clone())
+                    .collect(),
+                output_slots: graph.outputs.len(),
             },
         );
         Ok(id)
-    }
-    /// Reserve a job identity and logical host-pool charge. Caller may
-    /// cancel or release it before running. No input has been consumed.
-    pub fn reserve_typed_job(&self, session: SessionId) -> Result<crate::TypedJobId> {
-        let mut s = self.shared.lock();
-        if s.shutdown {
-            return Err(Error::Shutdown);
-        }
-        self.shared.session(&s, session)?;
-        let c = &self.shared.config;
-        let owner = s
-            .typed
-            .owners
-            .get(&session)
-            .ok_or_else(|| Error::GraphUnsupported("not a typed session".into()))?;
-        let max = owner.executor.config().max_inflight_jobs;
-        if s.typed.count(session) >= max {
-            return Err(Error::Busy {
-                resource: "typed session inflight",
-                limit: max,
-            });
-        }
-        if s.inflight + s.typed.jobs.len() >= c.max_inflight {
-            return Err(Error::Busy {
-                resource: "global inflight",
-                limit: c.max_inflight,
-            });
-        }
-        if s.events.len() + s.typed.jobs.len() >= c.max_events {
-            return Err(Error::Busy {
-                resource: "event record",
-                limit: c.max_events,
-            });
-        }
-        let bytes = owner.executor.reservation().total_bytes;
-        let total = bytes
-            .checked_mul(s.typed.count(session) + 1)
-            .ok_or(Error::Overflow)?;
-        if total > owner.executor.config().max_inflight_logical_bytes {
-            return Err(Error::Busy {
-                resource: "typed session logical bytes",
-                limit: owner.executor.config().max_inflight_logical_bytes,
-            });
-        }
-        let reservation = self.shared.pool.reserve(Request::new(bytes, 1))?;
-        let id = crate::TypedJobId {
-            runtime: self.id(),
-            session: session.seq,
-            seq: s.typed.next_job,
-        };
-        s.typed.next_job = s.typed.next_job.checked_add(1).ok_or(Error::Overflow)?;
-        s.typed.jobs.insert(
-            id,
-            crate::typed::TypedJob {
-                phase: crate::TypedJobPhase::Reserved,
-                cancel: aixr_typed_graph::CancellationToken::new(),
-                logical_bytes: bytes,
-                _reservation: reservation,
-            },
-        );
-        Ok(id)
-    }
-    pub fn typed_job_status(
-        &self,
-        session: SessionId,
-        job: crate::TypedJobId,
-    ) -> Result<crate::TypedJobStatus> {
-        let s = self.shared.lock();
-        self.shared.session(&s, session)?;
-        check_typed_id(self.id(), session, job)?;
-        let r = s.typed.jobs.get(&job).ok_or(Error::StaleEvent)?;
-        Ok(crate::TypedJobStatus {
-            id: job,
-            device: self.cpu_device(),
-            phase: r.phase,
-            cancel_requested: r.cancel.is_cancelled(),
-        })
-    }
-    /// Cancellation is cooperative at typed executor cancellation points.
-    pub fn cancel_typed_job(&self, session: SessionId, job: crate::TypedJobId) -> Result<()> {
-        let s = self.shared.lock();
-        self.shared.session(&s, session)?;
-        check_typed_id(self.id(), session, job)?;
-        s.typed
-            .jobs
-            .get(&job)
-            .ok_or(Error::StaleEvent)?
-            .cancel
-            .cancel();
-        Ok(())
-    }
-    /// Release an unused reservation. Running jobs must be cancelled/drained.
-    pub fn release_typed_job(&self, session: SessionId, job: crate::TypedJobId) -> Result<()> {
-        let mut s = self.shared.lock();
-        self.shared.session(&s, session)?;
-        check_typed_id(self.id(), session, job)?;
-        let r = s.typed.jobs.get(&job).ok_or(Error::StaleEvent)?;
-        if r.phase == crate::TypedJobPhase::Running {
-            return Err(Error::Busy {
-                resource: "running typed job",
-                limit: 1,
-            });
-        }
-        s.typed.jobs.remove(&job);
-        Ok(())
-    }
-    /// Consume one reserved handle synchronously. Result owns its typed
-    /// tensors and is not retained in Runtime output tables. Other callers
-    /// may run different reserved jobs concurrently or cancel this one.
-    pub fn execute_typed_job(
-        &self,
-        session: SessionId,
-        job: crate::TypedJobId,
-        external: aixr_typed_graph::TensorSet,
-    ) -> Result<crate::TypedRuntimeReport> {
-        let (executor, cancel) = {
-            let mut s = self.shared.lock();
-            if s.shutdown {
-                return Err(Error::Shutdown);
-            }
-            self.shared.session(&s, session)?;
-            check_typed_id(self.id(), session, job)?;
-            if s.paused {
-                return Err(Error::Busy {
-                    resource: "paused dispatch",
-                    limit: 0,
-                });
-            }
-            let executor = s
-                .typed
-                .owners
-                .get(&session)
-                .ok_or(Error::StaleSession)?
-                .executor
-                .clone();
-            let r = s.typed.jobs.get_mut(&job).ok_or(Error::StaleEvent)?;
-            if r.phase == crate::TypedJobPhase::Running {
-                return Err(Error::Busy {
-                    resource: "running typed job",
-                    limit: 1,
-                });
-            }
-            r.phase = crate::TypedJobPhase::Running;
-            (executor, r.cancel.clone())
-        };
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            executor.run(external, &cancel)
-        }))
-        .map_err(|_| Error::WorkerPanicked)
-        .and_then(|r| r.map_err(|e| Error::GraphExecution(e.to_string())));
-        let mut s = self.shared.lock();
-        let cancelled =
-            cancel.is_cancelled() || s.shutdown || s.sessions.get(&session).is_none_or(|x| !x.open);
-        s.typed
-            .jobs
-            .remove(&job)
-            .ok_or(Error::Internal("missing typed running job"))?;
-        let result = if cancelled {
-            s.typed.cancelled = s.typed.cancelled.saturating_add(1);
-            Err(Error::GraphExecution("typed job cancelled".into()))
-        } else {
-            match outcome {
-                Ok(report) => {
-                    s.typed.completed = s.typed.completed.saturating_add(1);
-                    Ok(crate::TypedRuntimeReport {
-                        id: job,
-                        device: self.cpu_device(),
-                        report,
-                    })
-                }
-                Err(e) => {
-                    s.typed.failed = s.typed.failed.saturating_add(1);
-                    Err(e)
-                }
-            }
-        };
-        drop(executor); // map still owns the pool; no join under scheduler lock
-        let closed = s.sessions.get(&session).is_some_and(|r| !r.open);
-        let retiring = if closed && s.typed.count(session) == 0 {
-            s.sessions.remove(&session);
-            take_typed_owner(&mut s, session)
-        } else {
-            None
-        };
-        drop(s);
-        retire_typed(&self.shared, retiring);
-        self.shared.wake.notify_all();
-        result
     }
     pub fn typed_session_stats(
         &self,
@@ -1416,37 +1298,24 @@ impl Runtime {
                 .keys()
                 .filter(|id| s.sessions.get(id).is_some_and(|r| !r.open))
                 .count(),
-            reserved: s.typed.jobs.len() - running,
+            reserved: s.typed.phase_count(crate::TypedJobPhase::Reserved),
+            queued: s.typed.queue.len(),
             running,
+            terminal: s.typed.jobs.len() - s.typed.inflight(),
+            results_retained: s.typed.jobs.values().filter(|j| j.result.is_some()).count(),
+            retained_output_slots: s.typed.retained_output_slots(),
             worker_threads: s.typed.workers(),
-            reserved_logical_bytes: s.typed.jobs.values().map(|j| j.logical_bytes).sum(),
+            reserved_logical_bytes: s
+                .typed
+                .jobs
+                .values()
+                .filter(|j| j.reservation.is_some())
+                .map(|j| j.status.logical_reservation.total_bytes)
+                .sum(),
             completed: s.typed.completed,
             failed: s.typed.failed,
             cancelled: s.typed.cancelled,
         }
-    }
-}
-fn check_typed_id(runtime: u64, session: SessionId, job: crate::TypedJobId) -> Result<()> {
-    if job.runtime != runtime || job.session != session.seq {
-        return Err(Error::ForeignHandle);
-    }
-    Ok(())
-}
-fn close_typed_locked(s: &mut State, session: SessionId) -> Option<crate::typed::TypedOwner> {
-    s.sessions.get_mut(&session).expect("typed owner").open = false;
-    for (id, j) in &s.typed.jobs {
-        if id.session == session.seq {
-            j.cancel.cancel();
-        }
-    }
-    s.typed
-        .jobs
-        .retain(|id, j| id.session != session.seq || j.phase == crate::TypedJobPhase::Running);
-    if s.typed.count(session) == 0 {
-        s.sessions.remove(&session);
-        take_typed_owner(s, session)
-    } else {
-        None
     }
 }
 fn take_typed_owner(s: &mut State, id: SessionId) -> Option<crate::typed::TypedOwner> {

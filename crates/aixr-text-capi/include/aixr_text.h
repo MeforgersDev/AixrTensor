@@ -1,12 +1,12 @@
 #ifndef AIXR_TEXT_H
 #define AIXR_TEXT_H
-#define AIXR_TEXT_ABI_VERSION 1
+#define AIXR_TEXT_ABI_VERSION 2
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* ABI v1. Caller promises valid aligned readable/writable extents,
+/* ABI v2 (v1 entry points remain ABI compatible). Caller promises valid aligned readable/writable extents,
  * nonoverlapping outputs, and no concurrent mutation. No returned borrowed
  * pointers. All model/input data is copied before the call returns. */
 typedef uint64_t aixr_text_handle;
@@ -32,6 +32,29 @@ typedef struct {
     double top_p;
     uint64_t seed;
 } aixr_text_sampling;
+/* Explicit per-model aggregate reservations. Defaults remain bounded. */
+typedef struct {
+    uint64_t max_reserved_cache_bytes, max_reserved_dot_terms;
+} aixr_text_queue_limits;
+typedef struct {
+    aixr_text_handle session;
+    uint32_t has_sequence, has_token, token, status;
+    aixr_text_code result;
+} aixr_text_tick;
+typedef struct {
+    uint64_t live_sequences, running_sequences, reserved_cache_bytes,
+        reserved_dot_terms, live_cache_bytes;
+} aixr_text_usage;
+aixr_text_code aixr_text_default_queue_limits(aixr_text_queue_limits *out);
+aixr_text_code aixr_text_model_open_scheduled(const uint8_t *bytes,size_t len,const aixr_text_limits *limits,const aixr_text_queue_limits *queue,aixr_text_handle *out);
+/* One native generation step from the FIFO runnable queue. Empty queue:
+ * has_sequence=0. Per-sequence errors appear in result (session cancelled);
+ * other sessions remain runnable. Cancel takes effect between calls.
+ * Explicit session_step leaves the FIFO position unchanged unless stopped. */
+aixr_text_code aixr_text_model_tick(aixr_text_handle model,aixr_text_tick *out);
+/* Current logical KV payload and conservative reservations. Reservations
+ * are held until explicit session release, including stopped sessions. */
+aixr_text_code aixr_text_model_usage(aixr_text_handle model,aixr_text_usage *out);
 aixr_text_code aixr_text_default_limits(aixr_text_limits *out);
 aixr_text_code aixr_text_model_open(const uint8_t *bytes,size_t len,const aixr_text_limits *limits,aixr_text_handle *out);
 aixr_text_code aixr_text_model_release(aixr_text_handle model);

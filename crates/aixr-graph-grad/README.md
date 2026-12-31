@@ -1,10 +1,10 @@
 # Native graph reverse-mode differentiation
 
-Strict training lowering for the documented 37 static graph operations.
+Strict training lowering for the documented 42 static graph operation names.
 Validated F32/F64 graphs execute actual native Tape operations and preserve
 fanout, duplicate gradient accumulation, explicit trainable input IDs and
 scalar/nonscalar/multi-output seeds. Unsupported nodes, including dead
-nodes, are rejected: no silent CPU oracle or foreign fallback. Rank-two
+nodes, are rejected: no silent CPU oracle or foreign fallback. Vector and broadcast-batched
 matrix product, layout/indexing adjoints and explicit mixed dtype casts
 have bounded tested semantics.
 
@@ -33,3 +33,12 @@ convolution regression and checkpoint continuation example:
 ```sh
 cargo run --release -p aixr-graph-grad --example train_conv_graph
 ```
+
+Affine LayerNorm/RMSNorm, maximum/minimum and scalar clamp now lower to
+native Tape VJPs with explicit tie and boundary semantics, checked widened
+normalization adjoints, independent finite differences and a real training
+checkpoint replay. Batched matmul uses native vector promotion, transposed
+contractions and reduction of gradient broadcast axes. Admission accounts
+for expanded reverse gradients, not only the forward output shape.
+Equal/greater remain discrete operations without gradient support; native
+accelerator and higher-order graph gradients are not established.

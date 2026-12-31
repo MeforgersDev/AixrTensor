@@ -1,21 +1,14 @@
 use super::*;
 use aixr_graph::schema::Node;
 
-pub(crate) fn admit(node: &Node, validated: &ValidatedGraph) -> Result<()> {
+pub(crate) fn admit(node: &Node, _validated: &ValidatedGraph) -> Result<()> {
     use Operation::*;
     let reason = match node.op {
-        Matmul
-            if node
-                .inputs
-                .iter()
-                .any(|id| validated.values[id].shape.len() != 2) =>
-        {
-            Some("matmul VJP requires rank-two matrices")
-        }
-        Add | Sub | Mul | Div | Matmul | Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Silu
-        | Tanh | Sum | Mean | Max | Min | Softmax | LogSoftmax | LogSumExp | Concat | Stack
-        | IndexSelect | Gather | ScatterAdd | Reshape | Permute | Transpose | BroadcastTo
-        | Slice | Contiguous | Cast | Conv2d | MaxPool2d | AvgPool2d | Attention => None,
+        Add | Sub | Mul | Div | Maximum | Minimum | Matmul | Neg | Abs | Exp | Log | Sqrt
+        | Relu | Sigmoid | Silu | Tanh | Clamp | LayerNorm | RmsNorm | Sum | Mean | Max | Min
+        | Softmax | LogSoftmax | LogSumExp | Concat | Stack | IndexSelect | Gather | ScatterAdd
+        | Reshape | Permute | Transpose | BroadcastTo | Slice | Contiguous | Cast | Conv2d
+        | MaxPool2d | AvgPool2d | Attention => None,
         _ => Some("no exact direct Tape lowering implemented"),
     };
     if let Some(reason) = reason {
@@ -47,6 +40,8 @@ pub(crate) fn lower(
         Sub => t.sub(a, &args[1]),
         Mul => t.mul(a, &args[1]),
         Div => t.div(a, &args[1]),
+        Maximum => t.maximum(a, &args[1]),
+        Minimum => t.minimum(a, &args[1]),
         Matmul => t.matmul(a, &args[1]),
         Neg => t.neg(a),
         Abs => t.abs(a),
@@ -57,6 +52,24 @@ pub(crate) fn lower(
         Sigmoid => t.sigmoid(a),
         Silu => t.silu(a),
         Tanh => t.tanh(a),
+        Clamp => t.clamp(
+            a,
+            attr.lo.expect("validated lower bound").value(),
+            attr.hi.expect("validated upper bound").value(),
+        ),
+        LayerNorm => t.layer_norm(
+            a,
+            attr.trailing_axes.expect("validated trailing axes"),
+            attr.epsilon.expect("validated epsilon"),
+            args.get(1),
+            args.get(2),
+        ),
+        RmsNorm => t.rms_norm(
+            a,
+            attr.trailing_axes.expect("validated trailing axes"),
+            attr.epsilon.expect("validated epsilon"),
+            args.get(1),
+        ),
         Sum | Mean | Max | Min | LogSumExp => {
             let axes = attr.axes.as_deref().expect("validated axes");
             let keep = attr.keepdim.unwrap_or(false);

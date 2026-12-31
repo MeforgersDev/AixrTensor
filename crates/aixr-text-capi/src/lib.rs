@@ -71,11 +71,75 @@ impl TextLimits {
             check(self.max_cache_elements, d.max_cache_elements)?;
         n.runtime.max_total_dot_terms = check(self.max_dot_terms, d.max_dot_terms)?;
         n.runtime.decoder.max_dot_terms = n.runtime.max_total_dot_terms;
-        // Per-session cache cap times at most max_sessions is the admitted
-        // conservative per-model live KV bound. Global model cap is 16.
+        // Aggregate reservation is enforced by the worker scheduler as well
+        // as independent per-session and global model caps.
         Ok(n)
     }
 }
+/// Optional aggregate limits for a model's native cooperative scheduler.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TextQueueLimits {
+    pub max_reserved_cache_bytes: u64,
+    pub max_reserved_dot_terms: u64,
+}
+impl Default for TextQueueLimits {
+    fn default() -> Self {
+        let native = Limits::default();
+        Self {
+            max_reserved_cache_bytes: native.max_batch_cache_bytes as u64,
+            max_reserved_dot_terms: native.max_batch_dot_terms as u64,
+        }
+    }
+}
+impl TextQueueLimits {
+    fn apply(self, native: &mut Limits) -> Result<()> {
+        let defaults = Self::default();
+        if self.max_reserved_cache_bytes > defaults.max_reserved_cache_bytes
+            || self.max_reserved_dot_terms > defaults.max_reserved_dot_terms
+        {
+            return Err(Code::Limit);
+        }
+        native.max_batch_cache_bytes =
+            usize::try_from(self.max_reserved_cache_bytes).map_err(|_| Code::Limit)?;
+        native.max_batch_dot_terms =
+            usize::try_from(self.max_reserved_dot_terms).map_err(|_| Code::Limit)?;
+        Ok(())
+    }
+}
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextTick {
+    pub session: u64,
+    pub has_sequence: u32,
+    pub has_token: u32,
+    pub token: u32,
+    pub status: u32,
+    /// Per-sequence step result. A native step failure cancels only the sequence.
+    pub result: Code,
+}
+impl Default for TextTick {
+    fn default() -> Self {
+        Self {
+            session: 0,
+            has_sequence: 0,
+            has_token: 0,
+            token: 0,
+            status: 0,
+            result: Code::Ok,
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextUsage {
+    pub live_sequences: u64,
+    pub running_sequences: u64,
+    pub reserved_cache_bytes: u64,
+    pub reserved_dot_terms: u64,
+    pub live_cache_bytes: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TextSampling {
@@ -275,21 +339,87 @@ pub unsafe extern "C" fn aixr_text_model_open(
     limits: *const TextLimits,
     out: *mut u64,
 ) -> Code {
+    boundary(|| unsafe { open_model(bytes, len, read(limits)?, TextQueueLimits::default(), out) })
+}
+unsafe fn open_model(
+    bytes: *const u8,
+    len: usize,
+    limits: TextLimits,
+    queue: TextQueueLimits,
+    out: *mut u64,
+) -> Result<()> {
+    if !valid(out, 1) {
+        return Err(Code::Invalid);
+    }
+    let mut native = limits.native()?;
+    queue.apply(&mut native)?;
+    let mut r = lock()?;
+    if r.models.len() >= 16 {
+        return Err(Code::Limit);
+    }
+    let data = unsafe { copy_in(bytes, len, limits.max_model_bytes as usize) }?;
+    let id = r.next()?;
+    let worker = Worker::spawn(data, limits, native)?;
+    r.models.insert(id, worker);
+    unsafe { write(out, id) }
+}
+/// # Safety
+/// Caller supplies writable aggregate limit output.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_default_queue_limits(out: *mut TextQueueLimits) -> Code {
+    boundary(|| unsafe { write(out, TextQueueLimits::default()) })
+}
+/// # Safety
+/// Caller supplies readable model bytes and both limit structs, writable handle.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_model_open_scheduled(
+    bytes: *const u8,
+    len: usize,
+    limits: *const TextLimits,
+    queue: *const TextQueueLimits,
+    out: *mut u64,
+) -> Code {
+    boundary(|| unsafe { open_model(bytes, len, read(limits)?, read(queue)?, out) })
+}
+/// # Safety
+/// Caller supplies a writable non-overlapping tick output.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_model_tick(model: u64, out: *mut TextTick) -> Code {
     boundary(|| {
         if !valid(out, 1) {
             return Err(Code::Invalid);
         }
-        let limits = unsafe { read(limits) }?;
-        let native = limits.native()?;
-        let mut r = lock()?;
-        if r.models.len() >= 16 {
-            return Err(Code::Limit);
+        let r = lock()?;
+        let Reply::Tick(tick) = r.model(model)?.call(Command::Tick)? else {
+            return Err(Code::Internal);
+        };
+        unsafe { write(out, tick) }
+    })
+}
+/// # Safety
+/// Caller supplies writable usage output.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_text_model_usage(model: u64, out: *mut TextUsage) -> Code {
+    boundary(|| {
+        if !valid(out, 1) {
+            return Err(Code::Invalid);
         }
-        let data = unsafe { copy_in(bytes, len, limits.max_model_bytes as usize) }?;
-        let id = r.next()?;
-        let worker = Worker::spawn(data, limits, native)?;
-        r.models.insert(id, worker);
-        unsafe { write(out, id) }
+        let r = lock()?;
+        let Reply::Usage(u) = r.model(model)?.call(Command::Usage)? else {
+            return Err(Code::Internal);
+        };
+        unsafe {
+            write(
+                out,
+                TextUsage {
+                    live_sequences: u.live_sequences as u64,
+                    running_sequences: u.running_sequences as u64,
+                    reserved_cache_bytes: u.reserved_cache_bytes as u64,
+                    reserved_dot_terms: u.reserved_dot_terms as u64,
+                    live_cache_bytes: u.live_cache_bytes as u64,
+                },
+            )
+        }
     })
 }
 #[no_mangle]

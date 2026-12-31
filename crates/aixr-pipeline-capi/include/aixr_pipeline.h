@@ -46,6 +46,15 @@ int32_t aixr_pipeline_result_copy(aixr_pipeline_runtime_t runtime,aixr_pipeline_
  uint8_t *out,size_t capacity,size_t *needed);
 int32_t aixr_pipeline_result_release(aixr_pipeline_runtime_t runtime,aixr_pipeline_session_t session,aixr_pipeline_result_t result);
 int32_t aixr_pipeline_stats(aixr_pipeline_runtime_t runtime,uint8_t *out,size_t capacity,size_t *needed);
+/* May wait for a current Vulkan stage; ordinary queue stats remain nonblocking. */
+int32_t aixr_pipeline_staging_stats(aixr_pipeline_runtime_t runtime,uint8_t *out,size_t capacity,size_t *needed);
+typedef struct { uint64_t removed_bytes; uint64_t removed_allocations; } aixr_pipeline_staging_purge_t;
+/* One explicit idle-pool purge. No two-pass mutation. Device ID is UTF-8. */
+int32_t aixr_pipeline_purge_staging(aixr_pipeline_runtime_t runtime,const uint8_t *device,size_t device_len,aixr_pipeline_staging_purge_t *out);
+typedef aixr_pipeline_staging_purge_t aixr_pipeline_device_pool_purge_t;
+int32_t aixr_pipeline_device_pool_stats(aixr_pipeline_runtime_t runtime,uint8_t *out,size_t capacity,size_t *needed);
+/* Clears idle device allocations; resident tensor buffers remain live. */
+int32_t aixr_pipeline_purge_device_pool(aixr_pipeline_runtime_t runtime,const uint8_t *device,size_t device_len,aixr_pipeline_device_pool_purge_t *out);
 int32_t aixr_pipeline_pause(aixr_pipeline_runtime_t runtime);
 int32_t aixr_pipeline_resume(aixr_pipeline_runtime_t runtime);
 int32_t aixr_pipeline_last_error(uint8_t *out,size_t capacity,size_t *needed);

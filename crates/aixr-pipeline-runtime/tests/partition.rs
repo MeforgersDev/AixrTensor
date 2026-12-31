@@ -169,6 +169,8 @@ fn actual_auto_partition_explicit_cpu_permission_matches_original_oracle() {
         allow_software: true,
         cache_bytes: 1024,
         cache_entries: 8,
+        device_pool: Default::default(),
+        staging_pool: Default::default(),
         memory_budget: None,
     };
     let l = PipelineLimits::default();

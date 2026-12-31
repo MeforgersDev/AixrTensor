@@ -1,0 +1,12 @@
+W14 measured CPU fixture; AMD EPYC 9V74 shared Linux x86_64 host; Rust 1.101.0; 1 native/reference thread; no physical GPU.
+PARITY PASS dtype=F32 m=1 k=1 n=1 max_native_oracle=0 max_ggml_oracle=0 max_parity=0 logical_input_bytes=8 logical_output_bytes=4 transfer_bytes=0
+PARITY PASS dtype=F32 m=2 k=3 n=4 max_native_oracle=0 max_ggml_oracle=0 max_parity=0 logical_input_bytes=72 logical_output_bytes=32 transfer_bytes=0
+PARITY PASS dtype=F32 m=7 k=11 n=9 max_native_oracle=0 max_ggml_oracle=0 max_parity=0 logical_input_bytes=704 logical_output_bytes=252 transfer_bytes=0
+PARITY PASS dtype=F32 m=17 k=63 n=3 max_native_oracle=0 max_ggml_oracle=0 max_parity=0 logical_input_bytes=5040 logical_output_bytes=204 transfer_bytes=0
+PARITY PASS dtype=F32 m=33 k=49 n=65 max_native_oracle=0 max_ggml_oracle=0 max_parity=0 logical_input_bytes=19208 logical_output_bytes=8580 transfer_bytes=0
+PARITY PASS dtype=F32 m=192 k=192 n=192 max_native_oracle=3.81469726562e-06 max_ggml_oracle=9.53674316406e-07 max_parity=3.81469726562e-06 logical_input_bytes=294912 logical_output_bytes=147456 transfer_bytes=0
+TIMING dtype=F32 m=192 k=192 n=192 scope=persistent_graph_compute samples=31 warmups=5 ggml_median_ms=0.502517 ggml_p95_ms=1.875087 work_buffer_bytes=0
+SAMPLE_NS engine=ggml values=468456,553174,868529,502517,1366400,1852622,476087,484471,480944,582267,471921,1038214,504261,457149,1273439,489658,460163,1284537,474154,1644890,470279,485191,2482853,565662,457810,874108,480875,451701,1218516,485682,1875087
+PARITY PASS dtype=F32 m=257 k=251 n=259 max_native_oracle=8.58306884766e-06 max_ggml_oracle=8.58306884766e-06 max_parity=7.62939453125e-06 logical_input_bytes=518064 logical_output_bytes=266252 transfer_bytes=0
+TIMING dtype=F32 m=257 k=251 n=259 scope=persistent_graph_compute samples=31 warmups=5 ggml_median_ms=3.235687 ggml_p95_ms=6.680249 work_buffer_bytes=0
+SAMPLE_NS engine=ggml values=3529921,3223318,4138869,5647582,5834605,6541580,3145752,5227549,7174444,3424261,3006702,6680249,3072221,5373180,5394301,3075476,5192306,3148345,3152561,3016677,3128485,3387876,3057509,3213173,3257120,3169577,3019011,3235687,3146542,3083738,3301447
