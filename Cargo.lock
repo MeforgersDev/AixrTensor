@@ -157,6 +157,9 @@ dependencies = [
  "aixr-autograd",
  "aixr-core",
  "aixr-graph",
+ "aixr-nn",
+ "aixr-spatial-sequence",
+ "aixr-transformer",
  "serde_json",
 ]
 
@@ -303,6 +306,14 @@ dependencies = [
  "aixr-autograd",
  "aixr-core",
  "aixr-nn",
+]
+
+[[package]]
+name = "aixr-text-capi"
+version = "0.1.0"
+dependencies = [
+ "aixr-text-session",
+ "aixr-tokenizer",
 ]
 
 [[package]]

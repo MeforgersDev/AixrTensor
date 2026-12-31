@@ -54,7 +54,7 @@ fn exhaustive_catalog_has_unique_schema_names_and_matching_arity() {
     assert_eq!(OPERATIONS.len(), 44);
     assert_eq!(
         operation_capability(Operation::LogSumExp).vulkan,
-        Support::Unsupported
+        Support::Native
     );
     assert_eq!(
         operation_capability(Operation::Transpose).vulkan,

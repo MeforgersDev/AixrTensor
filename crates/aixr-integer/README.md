@@ -81,3 +81,6 @@ Reproduction: create standalone Cargo project, copy reference source to
 `src/main.rs`, set path dependencies `aixr-integer` and `candle-core` to
 their respective checkouts, then run `cargo run --offline --release` with
 dependencies cached (otherwise omit --offline).
+
+Native batch/vector integer matmul, multi-axis reductions and typed joins:
+see [ND.md](ND.md).

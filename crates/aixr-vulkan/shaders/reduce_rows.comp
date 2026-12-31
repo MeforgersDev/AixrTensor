@@ -18,11 +18,12 @@ void main() {
     // This is a uniform branch per group; no barrier can diverge.
     if (row >= rows) return;
     if (cols == 0u) {
-        if (lane == 0u) z.values[row] = op == 0u ? 0u : QUIET_NAN_BITS;
+        if (lane == 0u) z.values[row] = op == 0u ? 0u : (op == 4u ? NEG_INF_BITS : QUIET_NAN_BITS);
         return;
     }
 
-    bool extreme = op == 2u || op == 3u;
+    bool logarithmic = op == 4u;
+    bool extreme = op == 2u || op == 3u || logarithmic;
     bool minimum = op == 3u;
     uint value = extreme ? (minimum ? POS_INF_BITS : NEG_INF_BITS) : 0u;
     uint flags = 0u;
@@ -50,6 +51,39 @@ void main() {
     flags = partial_flags[0];
     if ((flags & FLAG_NAN) != 0u) {
         if (lane == 0u) z.values[row] = QUIET_NAN_BITS;
+        return;
+    }
+    if (logarithmic) {
+        uint maximum=partial_value[0];
+        if (maximum==POS_INF_BITS || maximum==NEG_INF_BITS) {
+            if (lane==0u) z.values[row]=maximum;
+            return;
+        }
+        float max_value=uintBitsToFloat(maximum);
+        precise float sum_exp=0.0;
+        precise float correction=0.0;
+        for(uint col=lane;col<cols;col+=64u){
+            precise float term=exp_shifted(x.values[base+col],max_value);
+            precise float adjusted=term-correction;
+            precise float next_sum=sum_exp+adjusted;
+            correction=(next_sum-sum_exp)-adjusted;
+            sum_exp=next_sum;
+        }
+        partial_sum[lane]=sum_exp;
+        barrier();
+        for(uint step=32u;step>0u;step>>=1u){
+            if(lane<step) partial_sum[lane]+=partial_sum[lane+step];
+            barrier();
+        }
+        if(lane==0u){
+            // At least one input equals the maximum. If all other
+            // exp terms round to zero, log(1)=+0. Keep the maximum's
+            // raw finite bits even when subnormal, except -0 + +0 = +0.
+            float denom=partial_sum[0];
+            z.values[row]=denom==1.0
+                ? ((maximum&0x7fffffffu)==0u?0u:maximum)
+                : floatBitsToUint(max_value+log(denom));
+        }
         return;
     }
     if (extreme) {

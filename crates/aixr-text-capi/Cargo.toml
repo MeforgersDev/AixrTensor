@@ -1,0 +1,10 @@
+[package]
+name="aixr-text-capi"
+version="0.1.0"
+edition="2021"
+license="MIT"
+[lib]
+crate-type=["cdylib","staticlib","rlib"]
+[dependencies]
+aixr-text-session={path="../aixr-text-session"}
+aixr-tokenizer={path="../aixr-tokenizer"}

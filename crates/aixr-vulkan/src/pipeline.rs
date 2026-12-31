@@ -21,6 +21,7 @@ pub(crate) enum Kernel {
     ScatterAdd,
     Conv2d,
     Pool2d,
+    NormRowsAffine,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -42,6 +43,7 @@ impl Kernel {
             Self::ScatterAdd => include_bytes!("../shaders/spv/scatter_add.comp.spv"),
             Self::Conv2d => include_bytes!("../shaders/spv/conv2d.comp.spv"),
             Self::Pool2d => include_bytes!("../shaders/spv/pool2d.comp.spv"),
+            Self::NormRowsAffine => include_bytes!("../shaders/spv/norm_rows_affine.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {
@@ -50,6 +52,7 @@ impl Kernel {
             Self::QuantizedMatmul => 5,
             Self::ScatterAdd => 5,
             Self::Conv2d => 5,
+            Self::NormRowsAffine => 5,
             _ => 4,
         }
     }
@@ -314,6 +317,7 @@ mod tests {
             Kernel::ScatterAdd,
             Kernel::Conv2d,
             Kernel::Pool2d,
+            Kernel::NormRowsAffine,
         ] {
             assert!(parse_spirv(kernel.code()).unwrap().len() > 5);
         }

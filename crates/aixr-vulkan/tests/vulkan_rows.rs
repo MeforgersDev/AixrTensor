@@ -65,6 +65,21 @@ fn reduce_oracle(row: &[f32], op: RowReduction) -> f64 {
             .iter()
             .map(|&x| f64::from(x))
             .fold(f64::INFINITY, f64::min),
+        RowReduction::LogSumExp => {
+            let m = row
+                .iter()
+                .map(|&x| f64::from(x))
+                .fold(f64::NEG_INFINITY, f64::max);
+            if m.is_infinite() {
+                m
+            } else {
+                m + row
+                    .iter()
+                    .map(|&x| (f64::from(x) - m).exp())
+                    .sum::<f64>()
+                    .ln()
+            }
+        }
     }
 }
 fn probability_oracle(row: &[f32], logarithmic: bool) -> Vec<f64> {
@@ -135,6 +150,7 @@ fn reduction_varied_shapes_and_multi_iteration_lanes() {
             RowReduction::Mean,
             RowReduction::Max,
             RowReduction::Min,
+            RowReduction::LogSumExp,
         ] {
             let output = gpu.reduce_rows_buffer(&input, rows, cols, op).unwrap();
             let expected = data
@@ -144,7 +160,7 @@ fn reduction_varied_shapes_and_multi_iteration_lanes() {
             values_match(&gpu.download(&output).unwrap(), &expected, 2e-4, 3e-6);
         }
     }
-    assert_eq!(gpu.stats().dispatches, 36);
+    assert_eq!(gpu.stats().dispatches, 45);
 }
 
 #[test]

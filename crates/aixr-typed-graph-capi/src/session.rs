@@ -1,6 +1,7 @@
 use crate::error::*;
 use aixr_typed_graph::{
-    DType, Data, ExecutionReport, Graph, Limits, Literal, TensorSet, ValidatedGraph,
+    CancellationToken, DType, Data, ExecutionReport, Graph, Limits, Literal, SessionConfig,
+    SessionError, TensorSet, TypedSession, WorkerConfig,
 };
 use serde::de::{Error as DeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -10,12 +11,14 @@ pub const INPUT_CAP: usize = 32 * 1024 * 1024;
 pub const GRAPH_LOGICAL_CAP: usize = 128 * 1024 * 1024;
 pub const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 pub struct Session {
-    graph: ValidatedGraph,
+    pub worker: TypedSession,
     pub output_names: Vec<String>,
     pub charge: usize,
     pub result_charge: usize,
 }
 pub struct OwnedResult {
+    pub native_job_id: u64,
+    pub worker_thread: String,
     pub names: Vec<String>,
     pub report: ExecutionReport,
     pub charge: usize,
@@ -92,8 +95,20 @@ impl Session {
             return Err(Failure::new(VALIDATION, "NUL in graph id"));
         }
         let names = g.outputs.clone();
-        let graph =
-            aixr_typed_graph::validate(&g, &limits(budget)).map_err(|e| err(VALIDATION, e))?;
+        let worker = TypedSession::new(
+            &g,
+            &limits(budget),
+            SessionConfig {
+                workers: WorkerConfig {
+                    workers: 2,
+                    queue_capacity: 6,
+                },
+                max_inflight_jobs: 8,
+                max_inflight_logical_bytes: 512 * 1024 * 1024,
+            },
+        )
+        .map_err(native_error)?;
+        let graph = worker.graph();
         if graph
             .values()
             .values()
@@ -116,19 +131,19 @@ impl Session {
             return Err(Failure::new(LIMIT, "result logical byte cap"));
         }
         Ok(Self {
-            graph,
+            worker,
             output_names: names,
             charge,
             result_charge,
         })
     }
-    pub fn run(&self, input: &[u8]) -> Result<OwnedResult> {
+    pub fn run(&self, input: &[u8], cancel: &CancellationToken) -> Result<OwnedResult> {
         if input.len() > INPUT_CAP || input.is_empty() {
             return Err(Failure::new(LIMIT, "input byte cap or empty input"));
         }
         let UniqueInputs(inputs) = serde_json::from_slice(input).map_err(|e| err(PARSE, e))?;
-        let report = aixr_typed_graph::execute_validated(&self.graph, &inputs)
-            .map_err(|e| err(EXECUTION, e))?;
+        let job = self.worker.run(inputs, cancel).map_err(native_error)?;
+        let report = job.execution;
         if report.device != "cpu:typed_native" || report.fallback_used {
             return Err(Failure::new(
                 INTERNAL,
@@ -156,6 +171,8 @@ impl Session {
             ));
         }
         Ok(OwnedResult {
+            native_job_id: job.job_id,
+            worker_thread: job.worker_thread,
             names: self.output_names.clone(),
             report,
             charge: actual,
@@ -257,4 +274,16 @@ pub fn copy_data(
         }
     }
     Ok(())
+}
+fn native_error(e: SessionError) -> Failure {
+    let status = match &e {
+        SessionError::InvalidConfig(_) | SessionError::Capacity { .. } => LIMIT,
+        SessionError::Preflight(_) => VALIDATION,
+        SessionError::Overflow => OVERFLOW,
+        SessionError::InvalidInput(_) | SessionError::Execution(_) => EXECUTION,
+        SessionError::Cancelled => CANCELLED,
+        SessionError::Executor(_) => EXECUTION,
+        SessionError::Internal(_) => INTERNAL,
+    };
+    err(status, e)
 }

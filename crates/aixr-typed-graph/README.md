@@ -52,7 +52,7 @@ cancellation or concurrency support in the unprepared execute path. See SESSION.
 | float_binary | F32/F64 | add/sub/mul/div/min/max, same dtype, broadcast |
 | float_unary | F32/F64 | neg/abs/relu/exp/log/sqrt |
 | float_reduce | F32/F64 | sum/mean/min/max, one axis or all |
-| float_matmul | F32/F64 | rank-two same dtype |
+| float_matmul | F32/F64 | rank>=1 vector/batch same dtype (see ND.md) |
 | integer_binary | I32/I64/U8 | add/sub/mul/div/rem/min/max, required overflow mode |
 | integer_unary | I32/I64/U8 | neg/abs, required overflow mode |
 | integer_reduce | I32/I64/U8 | sum/product/min/max, required overflow mode |
@@ -83,7 +83,7 @@ Cast modes:
 No implicit promotion (even F32/F64 arithmetic or mixed integer widths
 requires explicit graph cast), no implicit Boolean numeric arithmetic.
 Float→Bool and Bool→float require supported explicit intermediate cast.
-No quantized/GPU/complex dtypes, general batched matmul, fusion, gradients,
+No quantized/GPU/complex dtypes, fusion, gradients,
 in-place mutation, or claims of ONNX compatibility.
 
 ## Verification
@@ -112,3 +112,6 @@ promotion. Source-only inspection, no current-wave Candle execution,
 no vendor copy or external dependency. Executed comparisons use independent
 native host scalar loops, not claims about Candle behavior beyond inspected
 source.
+
+Additive n-D operations (integer matmul, batch/vector float matmul,
+multi-axis reductions, joins, slicing and Bool equality): see [ND.md](ND.md).

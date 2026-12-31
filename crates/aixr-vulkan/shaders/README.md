@@ -1,6 +1,6 @@
 # Reproducible native Vulkan kernels
 
-The seventeen SPIR-V modules in spv/ are generated directly from the GLSL
+The eighteen SPIR-V modules in spv/ are generated directly from the GLSL
 compute sources in this directory. The runtime embeds these modules; Cargo
 does not require Python, GLSL tooling, an external tensor engine, or a driver
 just to compile the crate.
@@ -143,3 +143,17 @@ dy,dx,pad_top,pad_left,has_bias,0,0]. Pool has four SSBOs (second input
 unused alias), 16 parameter words [count,channels,ih,iw,oh,ow,kh,kw,sy,sx,
 dy,dx,pad_top,pad_left,average_flag,count_include_pad]. Explicit checked
 host shape/work limits apply. See SPATIAL_OPERATIONS.md.
+
+## LogSumExp and affine normalization (Wave 12)
+
+reduce_rows.comp adds tag 4 for stable logsumexp: raw maximum and
+NaN/Inf classification, compensated max-shift exponential sum and
+fixed workgroup tree. Empty lanes yield -Inf. The ABI remains four
+u32 words and four SSBOs. norm_rows_body.glsl is the shared scaled
+Welford/Chan or RMS normalization implementation, with an unchanged
+unweighted wrapper and new norm_rows_affine.comp wrapper. The affine
+kernel uses five SSBOs and eight parameters
+[rows,cols,rms,epsilon_bits,flags,0,0,0], optional scale and bias flags
+1 and 2. It computes the affine transform within the same native
+dispatch using explicit exceptional-value product/add rules, no
+intermediate readback. See AFFINE_NORMALIZATION.md.

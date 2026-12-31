@@ -14,8 +14,10 @@ use std::{
     fmt,
 };
 
+mod advanced;
 mod checkpoint;
 mod lowering;
+pub use advanced::Expansion;
 mod trainer;
 pub use trainer::{SgdConfig, Step, Trainer};
 
@@ -115,6 +117,10 @@ pub(crate) fn to_data(t: &Tensor) -> Result<TensorData> {
 pub struct Limits {
     pub graph: aixr_graph::Limits,
     pub max_trainable_elements: usize,
+    pub max_advanced_elements: usize,
+    pub max_expanded_tape_nodes: usize,
+    pub max_spatial_groups: usize,
+    pub max_attention_batches: usize,
     pub max_reverse_passes: usize,
     /// Forward-equivalent scalar-work estimate, not actual hardware FLOPs.
     pub max_training_work: u64,
@@ -126,6 +132,10 @@ impl Default for Limits {
         Self {
             graph: aixr_graph::Limits::default(),
             max_trainable_elements: 4_194_304,
+            max_advanced_elements: 16_777_216,
+            max_expanded_tape_nodes: 100_000,
+            max_spatial_groups: 4096,
+            max_attention_batches: 1024,
             max_reverse_passes: 16,
             max_training_work: 8_000_000_000,
             max_checkpoint_bytes: 64 * 1024 * 1024,
@@ -140,6 +150,7 @@ impl Default for Limits {
 pub struct GraphGrad {
     graph: Graph,
     validated: ValidatedGraph,
+    expansion: Expansion,
     trainable: BTreeSet<String>,
     limits: Limits,
     fingerprint: u64,
@@ -191,10 +202,12 @@ impl GraphGrad {
         }
         // Work estimate covers declared graph values as well as operations
         // (important for view-only graphs and graph-input outputs).
+        let expansion = advanced::plan(&graph, &validated, &limits)?;
         let plan = Self {
             fingerprint: checkpoint::fingerprint(&graph, &trainable_set, &limits)?,
             graph,
             validated,
+            expansion,
             trainable: trainable_set,
             limits,
         };
@@ -206,6 +219,9 @@ impl GraphGrad {
     }
     pub fn validation(&self) -> &ValidatedGraph {
         &self.validated
+    }
+    pub fn expansion(&self) -> Expansion {
+        self.expansion
     }
     pub fn trainable_ids(&self) -> impl Iterator<Item = &str> {
         self.trainable.iter().map(String::as_str)
@@ -221,6 +237,7 @@ impl GraphGrad {
                 u64::try_from(self.validated.total_logical_elements)
                     .map_err(|_| Error::Overflow)?,
             )
+            .and_then(|v| v.checked_add(u64::try_from(self.expansion.logical_elements).ok()?))
             .ok_or(Error::Overflow)?;
         let factor = u64::try_from(passes)
             .map_err(|_| Error::Overflow)?
@@ -257,7 +274,10 @@ impl GraphGrad {
                         .ok_or_else(|| invalid("missing lowered operand"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let v = lowering::lower(&mut tape, n, &args)?;
+            let v = lowering::lower(&mut tape, n, &args, &self.validated, &self.limits)?;
+            if tape.len() > self.expansion.tape_nodes {
+                return Err(Error::Limit("expanded tape estimate exceeded"));
+            }
             let t = tape.value(&v)?;
             let expected = &self.validated.values[&n.id];
             if t.shape() != expected.shape

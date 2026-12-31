@@ -57,3 +57,59 @@ scheduled aixr-graph CPU executor against lowered native tape output bits,
 analytic layout/indexing VJPs, an independent scalar finite-difference
 objective for broadcast+matmul+tanh+fanout, F32 and mixed precision,
 same-input SGD and exact checkpoint continuation, and limits/corruption.
+
+## Advanced graph training extension (W12)
+
+The previous 33 direct mappings are retained; Conv2d, MaxPool2d, AvgPool2d,
+and Attention are now admitted via actual native Tape compositions from
+`aixr-spatial-sequence` and `aixr-transformer` (37 graph operation kinds).
+The earlier no-convolution/attention statement applies only to the W10
+baseline. Spatial and transformer implementations are reused as crate dependencies, not duplicated.
+Grouped/dilated/asymmetrically padded NCHW cross-correlation materializes
+unfolded patches and rank-two matmuls; pool uses overlapping gather and
+reduction VJPs, max ties split equally. Finite inputs, nonempty
+shapes, max/exclude-padding pooling must have at least one real sample per
+window. Include-padding average allows fully padded zero windows.
+
+Attention supports broadcast leading batch/head axes, rectangular Q/K/V,
+broadcasted boolean allow-mask and top-left causal masking. Broadcasts are
+native Tape views with sum-to-shape VJPs, decomposed into rank-two native
+masked dot-product attention; finite input/score/output, strictly positive
+representable scale, positive dimensions. All-masked rows and their gradient
+contributions are zero. Zero scale, nonfinite logits and empty shapes are
+explicitly unsupported, even when the inference graph can evaluate them.
+Mixed dtypes are promoted by native casts; gradients return to input dtype.
+No stochastic dropout, optimized streaming training, native GPU gradient,
+normalization or higher-order claims. Graph CPU streaming attention and
+materialized Tape softmax are mathematically the same for admitted ordinary
+finite inputs, but rounding order differs; parity uses appropriate tolerances,
+not bit-identity guarantees.
+
+Expanded static estimates bound aggregate logical advanced tensor volume and
+Tape node counts over all nodes, spatial group count and attention batch
+count, with actual Tape count checked. These estimates are not RSS or exact
+allocator usage, and include views/repeated materialized intermediates.
+Native spatial per-op limits remain enabled. Unsupported/oversized graph
+admission fails before Tape construction. Existing checkpoint format remains
+data-only and graph-bound.
+
+### Additional pinned source-only inspection
+
+Same upstream PyTorch commit `f2e53d14a867e50cca386b5723c83f0b75d1e36f`,
+[aten/src/ATen/native/ConvolutionMM2d.cpp](https://github.com/pytorch/pytorch/blob/f2e53d14a867e50cca386b5723c83f0b75d1e36f/aten/src/ATen/native/ConvolutionMM2d.cpp),
+blob `a7b99aa23712ebeb8433c5896afcde9957b6e98d`. Inspected
+compute_columns2d (29 onward), slow_conv2d_backward_out_cpu_template (360
+onward), slow_conv2d_backward_weight_out_cpu_template (484 onward). Source
+shows input columnization and weight/input gradient work; our grouped,
+dilated composition is independent native Tape code and uses existing
+AixrTensor spatial operations. BSD-style upstream license as above;
+no PyTorch code copied or third-party execution/performance/parity claim.
+
+Also inspected
+[aten/src/ATen/native/transformers/attention.cpp](https://github.com/pytorch/pytorch/blob/f2e53d14a867e50cca386b5723c83f0b75d1e36f/aten/src/ATen/native/transformers/attention.cpp),
+blob `d0cce95a2bb15dab2298c08eb190d9c6f902492a`, specifically _safe_softmax
+(770–780) and _scaled_dot_product_attention_math (947 onward). The source
+uses a safe softmax for fully masked rows and scales operands before matmul;
+the native W12 path preserves the existing AixrTensor masked Tape
+composition and its post-dot scaling/finite checks. These are related
+mathematical strategies, not a claim of identical rounding or implementation.

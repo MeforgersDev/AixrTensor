@@ -1,7 +1,7 @@
 # Native typed graph C ABI
 
 The synchronous C interface executes the actual `aixr-typed-graph` validated
-CPU DAG. No fallback, external engine, GPU, async queue, or implicit promotion.
+CPU DAG. No fallback, external engine, GPU, C async API, or implicit promotion.
 The graph dialect is documented in that crate. Example:
 
 ```json
@@ -25,8 +25,8 @@ floats. BOOL outputs use native C uint8_t bytes 0 or 1.
 * Context, session, result handles are monotonic numeric tokens, disjoint
   by registry and scoped to their context. Releasing a session keeps its
   owned results valid until result release or context destruction. All
-  operations are mutex-serialized, not a parallel execution claim.
-* Up to 8 contexts, 64 sessions and 256 results per context. Budget is
+  registry mutations are mutex-serialized; execution runs outside the registry on persistent CPU workers.
+* Up to 8 contexts, 64 registered sessions globally, 256 results and 256 request tokens per context. Budget is
   1..256 MiB proxy charge per context: graph JSON byte count plus cumulative
   validated logical tensor bytes per session (up to 128 MiB graph logical),
   plus logical output bytes per retained result (up to 64 MiB result).
@@ -61,3 +61,61 @@ values, lifetime, metadata, size queries, stale/wrong-context rejection,
 and header/export symbol equality. Optional ORT fixture executes independent
 typed ONNX Add/Greater model. No ORT dependency in this crate, no Windows
 C harness execution claimed.
+
+## Persistent native sessions and cancellation (W12)
+
+The original ABI version and 15 existing function signatures are retained.
+Both the existing blocking `aixr_tgraph_run` and the new blocking
+`aixr_tgraph_run_request` call actual `TypedSession::run` on the native
+persistent CPU executor, with two workers and six queue slots per session.
+Each session admits up to eight jobs, with a 512 MiB native per-session
+inflight logical reservation cap; one job reservation includes cumulative
+graph-native logical bytes, separately owned external input logical bytes
+and separately owned output logical bytes. The C boundary additionally
+admits at most eight active calls per session and 32 globally, including
+JSON copies/parses; C admission also reserves result count and future
+retained-result logical bytes before the worker call. These limits are
+separate from the retained context proxy budget and do not imply an RSS cap.
+
+`aixr_tgraph_session_admission` exposes C active/reserved-result counters
+and actual native admission/worker counters, plus per-job native/external/
+output/total reservations. Old `context_stats.charged_bytes` continues to
+report retained graph + result charge only; reserved result bytes are
+shown separately. Native counters may not include C-level admission,
+parse errors, or C publication cancellation. Native worker snapshot
+completion can lag result delivery, as in TypedSession.
+
+Request lifecycle:
+1. Create token for a particular context+session. The token does not start
+   work or reserve graph bytes.
+2. Call `run_request` synchronously (can do so on a C pthread). Once
+   admitted, token is one-shot; another thread can call request_cancel.
+   Pre-cancel is allowed. Requests not yet admitted on C budget/descriptor
+   failure may be retried. A successfully admitted request transitions
+   to done on any outcome; cancellation of a done request is invalid.
+3. Release request token. Active request/session/context release returns
+   BUSY and does not invalidate handles. Session release invalidates its
+   inactive request tokens but retains owned results, as before. Session
+   and context worker shutdown happens outside registry lock. C run owns
+   its input copy and holds a scoped RAII reservation/result ID until
+   success or failure; the registry mutex is not held while copying input,
+   parsing, native execution/draining, or deadline waiting.
+4. `timeout_ms = UINT64_MAX` disables timeout; zero cancels immediately;
+   positive values up to one day are cooperative relative deadlines from
+   admitted C call, including JSON decode. Deadline timer signals native
+   cancellation; API waits for admitted work to drain and returns TIMEOUT
+   without publishing a result. Cancellation is cooperative at native
+   graph boundaries, cannot interrupt an individual kernel, and may
+   return after the deadline. Caller-supplied foreign buffers must remain
+   valid for the entire synchronous call, even after requesting cancel.
+   A single timer thread per timed active C call is bounded by admission.
+5. `result_worker` returns native completed job ID and actual Rust worker
+   thread string (not OS/GPU hardware ID); result metadata/values and
+   worker identity survive releasing its session.
+
+The C harness also launches pthreads, waits for actual native admission
+on an 8,388,608-element broadcast/reduction graph, observes BUSY releases,
+cancels via another thread while another session executes I64 Add and BOOL
+Greater, confirms no partial result, cooperative timeout, restored counters,
+and exact result lifetime/read. No node-parallel, hard preemption, or
+GPU capability claims.

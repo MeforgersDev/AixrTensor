@@ -2,6 +2,8 @@
 mod cast;
 mod indexing;
 mod math;
+mod nd;
+pub use nd::{concat_shape, matmul_shape, reduce_shape, stack_shape};
 mod tensor;
 pub use aixr_core::{Error, Result};
 pub use math::{Arithmetic, BoolOp, Compare, Int, OverflowPolicy, Reduction};

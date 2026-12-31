@@ -15,7 +15,7 @@ pub(crate) fn admit(node: &Node, validated: &ValidatedGraph) -> Result<()> {
         Add | Sub | Mul | Div | Matmul | Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Silu
         | Tanh | Sum | Mean | Max | Min | Softmax | LogSoftmax | LogSumExp | Concat | Stack
         | IndexSelect | Gather | ScatterAdd | Reshape | Permute | Transpose | BroadcastTo
-        | Slice | Contiguous | Cast => None,
+        | Slice | Contiguous | Cast | Conv2d | MaxPool2d | AvgPool2d | Attention => None,
         _ => Some("no exact direct Tape lowering implemented"),
     };
     if let Some(reason) = reason {
@@ -27,12 +27,21 @@ pub(crate) fn admit(node: &Node, validated: &ValidatedGraph) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn lower(t: &mut Tape, n: &Node, args: &[Var]) -> Result<Var> {
+pub(crate) fn lower(
+    t: &mut Tape,
+    n: &Node,
+    args: &[Var],
+    v: &ValidatedGraph,
+    limits: &Limits,
+) -> Result<Var> {
     use Operation::*;
     let a = &args[0];
     let attr = &n.attrs;
     // Attributes here are prevalidated by aixr-graph and the owned static
     // graph cannot mutate. Every match maps exactly to a native Tape op.
+    if matches!(n.op, Conv2d | MaxPool2d | AvgPool2d | Attention) {
+        return advanced::lower(t, n, args, v, limits);
+    }
     let v = match n.op {
         Add => t.add(a, &args[1]),
         Sub => t.sub(a, &args[1]),

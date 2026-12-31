@@ -577,7 +577,11 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
             Operation::Sqrt => Command::Unary(UnaryOp::Sqrt),
             Operation::Tanh => Command::Unary(UnaryOp::Tanh),
             Operation::Sigmoid => Command::Unary(UnaryOp::Sigmoid),
-            Operation::Sum | Operation::Mean | Operation::Max | Operation::Min => {
+            Operation::Sum
+            | Operation::Mean
+            | Operation::Max
+            | Operation::Min
+            | Operation::LogSumExp => {
                 let rank = a.shape.len();
                 if rank == 0 || node.attrs.axes.as_deref() != Some(&[rank - 1][..]) {
                     return Err(unsupported(
@@ -592,7 +596,8 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
                         Operation::Sum => RowReduction::Sum,
                         Operation::Mean => RowReduction::Mean,
                         Operation::Max => RowReduction::Max,
-                        _ => RowReduction::Min,
+                        Operation::Min => RowReduction::Min,
+                        _ => RowReduction::LogSumExp,
                     },
                 }
             }
@@ -611,12 +616,6 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
                 }
             }
             Operation::LayerNorm | Operation::RmsNorm => {
-                if node.inputs.len() != 1 {
-                    return Err(unsupported(
-                        &node.id,
-                        "Vulkan normalization currently supports no affine scale or bias",
-                    ));
-                }
                 let axes = node
                     .attrs
                     .trailing_axes
@@ -640,7 +639,6 @@ fn commands(graph: &Graph, plan: &ValidatedGraph, limits: &Limits) -> Result<Vec
                     rms: node.op == Operation::RmsNorm,
                 }
             }
-            other => return Err(unsupported(&node.id, other.name())),
         };
         estimated_work = estimated_work
             .checked_add(extra_work)
@@ -1063,9 +1061,22 @@ fn execute_prepared(
                     rms,
                 } => {
                     if rms {
-                        backend.rms_norm_rows_buffer(args[0], rows, cols, epsilon)
+                        backend.rms_norm_rows_affine_buffer(
+                            args[0],
+                            rows,
+                            cols,
+                            epsilon,
+                            args.get(1).copied(),
+                        )
                     } else {
-                        backend.layer_norm_rows_buffer(args[0], rows, cols, epsilon)
+                        backend.layer_norm_rows_affine_buffer(
+                            args[0],
+                            rows,
+                            cols,
+                            epsilon,
+                            args.get(1).copied(),
+                            args.get(2).copied(),
+                        )
                     }
                 }
             }
@@ -1256,7 +1267,7 @@ mod tests {
         let mut g = test_graph();
         g.nodes[2].op = Operation::LogSumExp;
         g.nodes[2].attrs = Attributes {
-            axes: Some(vec![1]),
+            axes: Some(vec![0]),
             ..Default::default()
         };
         let err = execute_vulkan(&g, &TensorSet::new(), &Limits::default(), usize::MAX, false)

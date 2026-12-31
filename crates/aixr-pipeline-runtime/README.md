@@ -155,3 +155,83 @@ select provider subgraphs and may fuse them for provider compilation;
 our planner intentionally groups explicit static placements without
 provider priority or graph fusion. No source is copied, no ORT partition
 compatibility is asserted, and no external-runtime timing is compared.
+
+## Bounded asynchronous pipeline sessions
+
+The asynchronous module owns a persistent PipelineRuntime and exactly one
+native dispatch thread. Multiple callers can submit work concurrently, but
+complete pipelines are intentionally serialized: this matches the underlying
+native pipeline/session execution contract, not an assertion of hardware
+queue overlap. The registered Vulkan contexts and immutable inline-input
+caches are reused across jobs.
+
+QueueLimits bounds open sessions, global and per-session active jobs,
+retained terminal job records, global and per-session logical payload
+charges. Submission consumes the owned Pipeline and TensorSet after
+validating every stage, device registration, input and binding. Its logical
+charge is eight bytes per cumulative logical graph element (maximum native
+dtype width), including source inputs and named final publication copies.
+It is a conservative payload admission estimate, **not** actual Rust
+Scalar Vec capacity, process RSS, GPU allocations, metadata or transfer
+protocol overhead. A successful terminal record retains only its
+validated logical output charge. Failed/cancelled terminal records retain
+no output bytes, but still occupy a bounded record slot.
+
+Open a session, submit a pipeline, poll or wait with an explicit timeout.
+Cancel queued work releases its owned inputs immediately; running work
+uses a shared native cancellation token. CPU stages and submitted Vulkan
+operations are not forcibly interrupted. A completion racing cancellation
+cannot publish partial or late results when cancellation wins the worker's
+terminal-state lock. Failed/cancelled native job traces can still contain
+real completed-stage/transfer evidence. Queued cancellation has no native
+report. A wait timeout only stops waiting.
+
+Take_result consumes a terminal record and moves the unique owned report
+to the caller, releasing queue charge; release discards it instead. The
+original handle becomes stale. Caller-owned result memory after take is
+outside runtime accounting. Handles are scoped to a nonreused runtime,
+resource session and job sequence. Close_session immediately invalidates
+all session handles and cancels its queued/running jobs. Running charges
+remain until dispatch returns. Shutdown stops admission, cancels remaining
+work and joins the dispatcher; terminal results remain available for
+explicit take/release or close. Native contexts remain owned by the queue
+object until drop. A panic cannot publish results; a poisoned underlying
+native session is not retried with another backend.
+
+Pause/resume controls queue dispatch only, useful for deterministic
+queued cancellation and admission tests. No pause implies forced
+suspension of a running kernel.
+
+Example CLI for repeated independent queued jobs:
+
+    cargo run -p aixr-pipeline-runtime --features vulkan --bin aixr-pipeline -- queue-verify crates/aixr-pipeline-runtime/fixtures/heterogeneous.pipeline.json crates/aixr-pipeline-runtime/fixtures/inputs.json 2 devices.json
+
+The command enqueues all jobs, resumes dispatch, verifies outputs using
+independent scalar math, transfers each completed report to the caller,
+and prints the final zero-charge queue statistics. Device configuration
+is identical to synchronous execution.
+
+The async tests cover concurrent submitting threads, deterministic timeout
+and queued cancellation, session/global logical admission, retained output
+charging and ownership, stale/foreign IDs, real running CPU cancellation
+and recovery, genuine mid-stage Vulkan budget failure, and repeated actual
+software Vulkan hybrid partition work compared to independent original
+unsplit graph math. Native transfers remain explicitly host-staged.
+
+### Async source reference
+
+Pinned ONNX Runtime v1.22.0 commit
+f217402897f40ebba457e2421bc0a4702771968e (MIT), same local Git source as
+the partition review above:
+
+- include/onnxruntime/core/session/onnxruntime_c_api.h:
+  RunAsyncCallbackFn / RunAsync describe callback completion and output
+  ownership; RunOptionsSetTerminate requests termination.
+- onnxruntime/core/session/inference_session.cc:
+  InferenceSession::RunAsync delegates asynchronous work to its intra-op
+  pool and reports completion via callback.
+
+Our queue is a bounded native persistent dispatcher with explicit poll/wait
+handles and logical-byte admission, not ORT's callback ABI. No external
+runtime code or dependency is used, and no equivalence of interruption
+latency, allocator usage or execution throughput is claimed.

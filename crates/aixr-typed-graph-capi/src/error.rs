@@ -81,3 +81,6 @@ pub fn query(f: impl FnOnce() -> Result<()>) -> Status {
 pub const PARSE: Status = 15;
 pub const VALIDATION: Status = 16;
 pub const EXECUTION: Status = 17;
+pub const BUSY: Status = 18;
+pub const CANCELLED: Status = 19;
+pub const TIMEOUT: Status = 20;

@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "spatial_common.glsl"
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X { uint values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Scale { uint values[]; } scale;
+layout(set=0,binding=2,std430) readonly buffer Bias { uint values[]; } bias;
+layout(set=0,binding=3,std430) writeonly buffer Z { uint values[]; } z;
+layout(set=0,binding=4,std430) readonly buffer Params { uint values[]; } params;
+
+void store_normalized(uint base,uint col,float centered,float denominator) {
+    uint bits;
+    if (denominator==0.0) {
+        // Core's all-constant guard for the zero-numerator case.
+        bits=centered==0.0?0u:((floatBitsToUint(centered)&0x80000000u)|POS_INF_BITS);
+    } else if (centered==0.0) {
+        // RMS zero has the sign of the original input when denominator
+        // is positive. Layer norm follows the centered zero sign.
+        bits=params.values[2]!=0u ? x.values[base+col]&0x80000000u
+                                  : floatBitsToUint(centered)&0x80000000u;
+    } else {
+        bits=floatBitsToUint(centered/denominator);
+    }
+    uint flags=params.values[4];
+    if((flags&1u)!=0u) bits=product_bits(bits,scale.values[col]);
+    if((flags&2u)!=0u) bits=sum_bits(bits,bias.values[col]);
+    z.values[base+col]=bits;
+}
+#include "norm_rows_body.glsl"

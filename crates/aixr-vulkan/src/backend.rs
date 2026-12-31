@@ -49,6 +49,7 @@ pub enum RowReduction {
     Mean = 1,
     Max = 2,
     Min = 3,
+    LogSumExp = 4,
 }
 
 /// Explicit contiguous Q[batches,query_rows,head_width],
@@ -1409,7 +1410,7 @@ impl VulkanBackend {
     /// Reduce each row of a contiguous F32 matrix to one result. Sum and mean
     /// use scaled compensated accumulation and a fixed workgroup reduction.
     /// NaNs contaminate the lane; mixed infinities in sum/mean give NaN.
-    /// Empty sums are +0, empty means NaN, and nonempty sets of empty max/min
+    /// Empty sums are +0, empty means NaN, empty log-sum-exp is -Inf; max/min
     /// lanes are invalid. No strided or non-last-axis layout is accepted by
     /// this raw-buffer API; the caller must materialize or reject it explicitly.
     pub fn reduce_rows_buffer(
@@ -1441,6 +1442,105 @@ impl VulkanBackend {
             groups,
         )?;
         Ok(out)
+    }
+
+    /// Stable last-axis log(sum(exp(x))), including empty rows -> -Inf.
+    pub fn logsumexp_rows_buffer(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.reduce_rows_buffer(input, rows, cols, RowReduction::LogSumExp)
+    }
+
+    /// Layer normalization with optional resident per-column scale and bias.
+    /// Flatten equal trailing normalized axes to cols at the caller; both
+    /// affine tensors, when present, must have exactly cols elements.
+    pub fn layer_norm_rows_affine_buffer(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+        epsilon: f32,
+        scale: Option<&GpuBuffer>,
+        bias: Option<&GpuBuffer>,
+    ) -> Result<GpuBuffer> {
+        self.normalize_rows_affine(input, rows, cols, epsilon, false, scale, bias)
+    }
+
+    /// RMS normalization with optional resident per-column scale (no bias).
+    pub fn rms_norm_rows_affine_buffer(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+        epsilon: f32,
+        scale: Option<&GpuBuffer>,
+    ) -> Result<GpuBuffer> {
+        self.normalize_rows_affine(input, rows, cols, epsilon, true, scale, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn normalize_rows_affine(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+        epsilon: f32,
+        rms: bool,
+        scale: Option<&GpuBuffer>,
+        bias: Option<&GpuBuffer>,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        if epsilon <= 0.0 || !epsilon.is_normal() {
+            return Err(Error::InvalidShape(
+                "norm epsilon must be positive normal F32".into(),
+            ));
+        }
+        let shape = RowShape::new(input.len(), rows, cols)?;
+        if shape.rows != 0 && shape.cols == 0 {
+            return Err(Error::InvalidShape("cannot normalize an empty row".into()));
+        }
+        for (field, buffer) in [("scale", scale), ("bias", bias)] {
+            if let Some(b) = buffer {
+                self.check(b)?;
+                if b.len() != cols {
+                    return Err(Error::InvalidShape(format!(
+                        "norm {field} len {}, expected {cols}",
+                        b.len()
+                    )));
+                }
+            }
+        }
+        let groups = [shape.rows, 1, 1];
+        if shape.count != 0 {
+            Kernel::NormRowsAffine.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let output = self.empty_or_output(shape.count)?;
+        let flags = u32::from(scale.is_some()) | (u32::from(bias.is_some()) << 1);
+        self.dispatch_allocations(
+            Kernel::NormRowsAffine,
+            &[
+                &input.allocation,
+                &scale.unwrap_or(input).allocation,
+                &bias.unwrap_or(input).allocation,
+            ],
+            &output,
+            &[
+                shape.rows,
+                shape.cols,
+                u32::from(rms),
+                epsilon.to_bits(),
+                flags,
+                0,
+                0,
+                0,
+            ],
+            groups,
+        )?;
+        Ok(output)
     }
 
     /// Stable last-dimension softmax. All-negative-infinity and NaN lanes yield

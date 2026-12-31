@@ -214,6 +214,37 @@ pub enum Op {
         axis: Option<usize>,
     },
     FloatMatmul,
+    IntegerMatmul {
+        overflow: Overflow,
+    },
+    FloatReduceAxes {
+        op: FloatReduce,
+        axes: Vec<usize>,
+        keepdim: bool,
+    },
+    IntegerReduceAxes {
+        op: IntegerReduce,
+        axes: Vec<usize>,
+        keepdim: bool,
+        overflow: Overflow,
+    },
+    BoolReduceAxes {
+        op: BoolReduce,
+        axes: Vec<usize>,
+        keepdim: bool,
+    },
+    Concat {
+        axis: usize,
+    },
+    Stack {
+        axis: usize,
+    },
+    Slice {
+        axis: usize,
+        start: usize,
+        end: usize,
+        step: usize,
+    },
     IntegerBinary {
         op: IntegerBinary,
         overflow: Overflow,

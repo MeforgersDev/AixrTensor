@@ -222,6 +222,41 @@ macro_rules! shape_op {
         }
     };
 }
+fn join(args: &[&Value], axis: usize, stack: bool) -> Result<Value> {
+    macro_rules! typed {
+        ($variant:ident,$ty:ty) => {{
+            let values: Vec<_> = args
+                .iter()
+                .map(|v| {
+                    if let Value::$variant(x) = v {
+                        Ok(x)
+                    } else {
+                        Err(mismatch())
+                    }
+                })
+                .collect::<Result<_>>()?;
+            Value::$variant(if stack {
+                <$ty>::stack(&values, axis)?
+            } else {
+                <$ty>::concat(&values, axis)?
+            })
+        }};
+    }
+    Ok(match args[0] {
+        Value::Float(_) => {
+            let values = args.iter().map(|v| floats(v)).collect::<Result<Vec<_>>>()?;
+            Value::Float(if stack {
+                ops::stack(&values, axis)?
+            } else {
+                ops::concat(&values, axis)?
+            })
+        }
+        Value::I32(_) => typed!(I32, I32Tensor),
+        Value::I64(_) => typed!(I64, I64Tensor),
+        Value::U8(_) => typed!(U8, U8Tensor),
+        Value::Bool(_) => typed!(Bool, BoolTensor),
+    })
+}
 fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
     use Op::*;
     let a = args[0];
@@ -263,6 +298,55 @@ fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
             }?)
         }
         FloatMatmul => Value::Float(ops::matmul(floats(a)?, floats(args[1])?)?),
+        IntegerMatmul { overflow } => binary_int!(a, args[1], matmul, overflow.native()),
+        FloatReduceAxes {
+            op,
+            ref axes,
+            keepdim,
+        } => {
+            let a = floats(a)?;
+            Value::Float(match op {
+                crate::FloatReduce::Sum => ops::sum(a, axes, keepdim),
+                crate::FloatReduce::Mean => ops::mean(a, axes, keepdim),
+                crate::FloatReduce::Min => ops::min(a, axes, keepdim),
+                crate::FloatReduce::Max => ops::max(a, axes, keepdim),
+            }?)
+        }
+        IntegerReduceAxes {
+            op,
+            ref axes,
+            keepdim,
+            overflow,
+        } => unary_int!(
+            a,
+            reduce_axes,
+            axes,
+            keepdim,
+            int_reduce(op),
+            overflow.native()
+        ),
+        BoolReduceAxes {
+            op,
+            ref axes,
+            keepdim,
+        } => Value::Bool(match op {
+            crate::BoolReduce::All => bools(a)?.all_axes(axes, keepdim)?,
+            crate::BoolReduce::Any => bools(a)?.any_axes(axes, keepdim)?,
+        }),
+        Concat { axis } => join(args, axis, false)?,
+        Stack { axis } => join(args, axis, true)?,
+        Slice {
+            axis,
+            start,
+            end,
+            step,
+        } => match a {
+            Value::Float(x) => Value::Float(x.slice(axis, start, end, step)?),
+            Value::I32(x) => Value::I32(x.slice(axis, start, end, step)?),
+            Value::I64(x) => Value::I64(x.slice(axis, start, end, step)?),
+            Value::U8(x) => Value::U8(x.slice(axis, start, end, step)?),
+            Value::Bool(x) => Value::Bool(x.slice(axis, start, end, step)?),
+        },
         IntegerBinary { op, overflow } => {
             binary_int!(a, args[1], arithmetic, int_binary(op), overflow.native())
         }
@@ -278,6 +362,11 @@ fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
             (Value::I32(x), Value::I32(y)) => x.compare(y, compare(op))?,
             (Value::I64(x), Value::I64(y)) => x.compare(y, compare(op))?,
             (Value::U8(x), Value::U8(y)) => x.compare(y, compare(op))?,
+            (Value::Bool(x), Value::Bool(y)) => match op {
+                crate::Compare::Eq => x.logical(y, BoolOp::Xor)?.not()?,
+                crate::Compare::Ne => x.logical(y, BoolOp::Xor)?,
+                _ => return Err(mismatch()),
+            },
             _ => return Err(mismatch()),
         }),
         Logical { op } => Value::Bool(bools(a)?.logical(

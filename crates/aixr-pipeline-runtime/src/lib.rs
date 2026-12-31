@@ -903,4 +903,5 @@ pub fn reference(p: &Pipeline, x: &TensorSet, l: &PipelineLimits) -> Result<Tens
         .map(|o| Ok((o.id.clone(), get(&o.from, x, &values)?.clone())))
         .collect()
 }
+pub mod asynchronous;
 pub mod partition;

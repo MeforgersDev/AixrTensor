@@ -7,7 +7,19 @@ struct C(Context);
 impl C {
     fn new(budget: usize) -> Self {
         let mut c = Context::default();
-        assert_eq!(unsafe { aixr_tgraph_context_create(budget, &mut c) }, OK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let code = unsafe { aixr_tgraph_context_create(budget, &mut c) };
+            if code == OK {
+                break;
+            }
+            assert_eq!(code, LIMIT);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "context cap did not clear"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         Self(c)
     }
     fn session(&self, graph: &[u8]) -> SessionHandle {
@@ -175,4 +187,131 @@ fn concurrent_session_reuse_exact_native_results() {
         }
     });
     assert_eq!(c.stats().results, 0);
+}
+const HEAVY:&[u8]=br#"{"version":1,"inputs":[{"id":"a","shape":[],"dtype":"i64","constant":{"dtype":"i64","values":[1]}}],"nodes":[{"id":"b","inputs":["a"],"op":{"kind":"broadcast","shape":[8388608]}},{"id":"c","inputs":["b"],"op":{"kind":"integer_reduce","op":"sum","axis":null,"overflow":"checked"}}],"outputs":["c"]}"#;
+fn admission(c: Context, s: SessionHandle) -> AdmissionStats {
+    let mut stats = AdmissionStats::default();
+    assert_eq!(
+        unsafe { aixr_tgraph_session_admission(c, s, &mut stats) },
+        OK
+    );
+    stats
+}
+fn request(c: Context, s: SessionHandle) -> RequestHandle {
+    let mut r = RequestHandle::default();
+    assert_eq!(unsafe { aixr_tgraph_request_create(c, s, &mut r) }, OK);
+    r
+}
+#[test]
+fn native_request_precancel_timeout_and_reuse() {
+    let c = C::new(128 * 1024 * 1024);
+    let s = c.session(HEAVY);
+    let mut result = ResultHandle { token: 999 };
+    let r = request(c.0, s);
+    assert_eq!(aixr_tgraph_request_cancel(c.0, r), OK);
+    assert_eq!(
+        unsafe { aixr_tgraph_run_request(c.0, s, r, b"{}".as_ptr(), 2, u64::MAX, &mut result) },
+        CANCELLED
+    );
+    assert_eq!(result.token, 999);
+    assert_eq!(aixr_tgraph_request_cancel(c.0, r), INVALID_ARGUMENT);
+    assert_eq!(aixr_tgraph_request_release(c.0, r), OK);
+    let r = request(c.0, s);
+    assert_eq!(
+        unsafe { aixr_tgraph_run_request(c.0, s, r, b"{}".as_ptr(), 2, 0, &mut result) },
+        TIMEOUT
+    );
+    assert_eq!(result.token, 999);
+    assert_eq!(aixr_tgraph_request_release(c.0, r), OK);
+    let r = request(c.0, s);
+    assert_eq!(
+        unsafe { aixr_tgraph_run_request(c.0, s, r, b"{}".as_ptr(), 2, 1, &mut result) },
+        TIMEOUT
+    );
+    assert_eq!(result.token, 999);
+    assert_eq!(aixr_tgraph_request_release(c.0, r), OK);
+    let a = admission(c.0, s);
+    assert_eq!(a.active_c_calls, 0);
+    assert_eq!(a.inflight_jobs, 0);
+    assert_eq!(a.reserved_result_bytes, 0);
+    assert!(a.cancelled_before_admission >= 2);
+    let light = c.session(GRAPH);
+    let r = request(c.0, light);
+    assert_eq!(
+        unsafe {
+            aixr_tgraph_run_request(
+                c.0,
+                light,
+                r,
+                INPUT.as_ptr(),
+                INPUT.len(),
+                10000,
+                &mut result,
+            )
+        },
+        OK
+    );
+    assert_eq!(c.read::<i64>(result, 0, 2, 2), [9007199254740994, -3]);
+    assert_eq!(c.read::<u8>(result, 1, 4, 2), [1, 0]);
+    let mut job = 0;
+    let mut worker = [0u8; 64];
+    let mut need = 0;
+    assert_eq!(
+        unsafe {
+            aixr_tgraph_result_worker(
+                c.0,
+                result,
+                &mut job,
+                worker.as_mut_ptr(),
+                worker.len(),
+                &mut need,
+            )
+        },
+        OK
+    );
+    assert!(job > 0 && need > 1);
+    assert_eq!(aixr_tgraph_request_release(c.0, r), OK);
+}
+#[test]
+fn concurrent_cancel_active_busy_and_registry_available() {
+    let c = C::new(128 * 1024 * 1024);
+    let s = c.session(HEAVY);
+    let r = request(c.0, s);
+    std::thread::scope(|scope| {
+        let cx = c.0;
+        let t = scope.spawn(move || {
+            let mut result = ResultHandle { token: 999 };
+            let status = unsafe {
+                aixr_tgraph_run_request(cx, s, r, b"{}".as_ptr(), 2, u64::MAX, &mut result)
+            };
+            (status, result)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let a = admission(c.0, s);
+            if a.inflight_jobs == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not reach native admission"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(aixr_tgraph_request_release(c.0, r), BUSY);
+        assert_eq!(aixr_tgraph_session_release(c.0, s), BUSY);
+        assert_eq!(aixr_tgraph_context_release(c.0), BUSY);
+        assert_eq!(aixr_tgraph_request_cancel(c.0, r), OK);
+        let (status, result) = t.join().unwrap();
+        assert_eq!(status, CANCELLED);
+        assert_eq!(result.token, 999);
+    });
+    let a = admission(c.0, s);
+    assert_eq!(a.active_c_calls, 0);
+    assert_eq!(a.inflight_jobs, 0);
+    assert_eq!(a.reserved_result_bytes, 0);
+    assert_eq!(a.cancelled_jobs, 1);
+    assert_eq!(aixr_tgraph_request_release(c.0, r), OK);
+    assert_eq!(aixr_tgraph_session_release(c.0, s), OK);
+    assert_eq!(c.stats().charged_bytes, 0);
 }

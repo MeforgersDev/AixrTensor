@@ -85,6 +85,7 @@ fn arity(op: &Op) -> usize {
         FloatBinary { .. }
         | IntegerBinary { .. }
         | FloatMatmul
+        | IntegerMatmul { .. }
         | Compare { .. }
         | Logical { .. }
         | Gather { .. } => 2,
@@ -161,7 +162,12 @@ fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
             let valid = match op {
                 FloatBinary { .. } => dt.is_float(),
                 IntegerBinary { .. } => dt.is_integer(),
-                Compare { .. } => dt.is_float() || dt.is_integer(),
+                Compare { op } => {
+                    dt.is_float()
+                        || dt.is_integer()
+                        || (dt == DType::Bool
+                            && matches!(op, crate::Compare::Eq | crate::Compare::Ne))
+                }
                 Logical { .. } => dt == DType::Bool,
                 _ => false,
             };
@@ -214,19 +220,77 @@ fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
             }
             (s, dt)
         }
-        FloatMatmul => {
+        FloatMatmul | IntegerMatmul { .. } => {
             let b = args[1];
-            if !dt.is_float()
-                || dt != b.dtype
-                || a.shape.len() != 2
-                || b.shape.len() != 2
-                || a.shape[1] != b.shape[0]
-            {
-                return Err(bad(
-                    "float matmul requires same dtype rank-two compatible operands",
-                ));
+            let valid = if matches!(op, FloatMatmul) {
+                dt.is_float()
+            } else {
+                dt.is_integer()
+            };
+            if !valid || dt != b.dtype {
+                return Err(bad("matmul requires same compatible dtype"));
             }
-            (vec![a.shape[0], b.shape[1]], dt)
+            (aixr_integer::matmul_shape(&a.shape, &b.shape)?, dt)
+        }
+        FloatReduceAxes { axes, keepdim, .. }
+        | IntegerReduceAxes { axes, keepdim, .. }
+        | BoolReduceAxes { axes, keepdim, .. } => {
+            let valid = match op {
+                FloatReduceAxes { .. } => dt.is_float(),
+                IntegerReduceAxes { .. } => dt.is_integer(),
+                BoolReduceAxes { .. } => dt == DType::Bool,
+                _ => false,
+            };
+            if !valid {
+                return Err(bad("reduction dtype mismatch"));
+            }
+            let s = aixr_integer::reduce_shape(&a.shape, axes, *keepdim)?;
+            if dt.is_float() {
+                let selected: Vec<_> = axes.iter().map(|&axis| a.shape[axis]).collect();
+                Layout::checked_numel(&selected)?;
+            }
+            let extreme = matches!(
+                op,
+                FloatReduceAxes {
+                    op: crate::FloatReduce::Min | crate::FloatReduce::Max,
+                    ..
+                } | IntegerReduceAxes {
+                    op: crate::IntegerReduce::Min | crate::IntegerReduce::Max,
+                    ..
+                }
+            );
+            if extreme
+                && axes.iter().any(|&axis| a.shape[axis] == 0)
+                && Layout::checked_numel(&s)? > 0
+            {
+                return Err(bad("empty extrema have no identity"));
+            }
+            (s, dt)
+        }
+        Concat { axis } | Stack { axis } => {
+            if args.iter().any(|v| v.dtype != dt) {
+                return Err(bad("join requires same dtype"));
+            }
+            let shapes: Vec<_> = args.iter().map(|v| v.shape.as_slice()).collect();
+            let s = if matches!(op, Concat { .. }) {
+                aixr_integer::concat_shape(&shapes, *axis)?
+            } else {
+                aixr_integer::stack_shape(&shapes, *axis)?
+            };
+            (s, dt)
+        }
+        Slice {
+            axis,
+            start,
+            end,
+            step,
+        } => {
+            if *axis >= a.shape.len() || *step == 0 || start > end || *end > a.shape[*axis] {
+                return Err(bad("invalid slice"));
+            }
+            let mut s = a.shape.clone();
+            s[*axis] = (end - start).div_ceil(*step);
+            (s, dt)
         }
         Cast { to, mode } => {
             if !cast_allowed(dt, *to, *mode) {
@@ -327,7 +391,10 @@ pub fn validate(g: &Graph, l: &Limits) -> Result<ValidatedGraph> {
     let mut children = vec![Vec::new(); g.nodes.len()];
     let mut edges = 0usize;
     for (i, n) in g.nodes.iter().enumerate() {
-        if n.inputs.len() != arity(&n.op) {
+        if (matches!(n.op, Op::Concat { .. } | Op::Stack { .. }) && n.inputs.is_empty())
+            || (!matches!(n.op, Op::Concat { .. } | Op::Stack { .. })
+                && n.inputs.len() != arity(&n.op))
+        {
             return Err(bad(format!("node {} arity mismatch", n.id)));
         }
         edges = edges

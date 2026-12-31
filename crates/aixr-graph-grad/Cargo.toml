@@ -9,3 +9,6 @@ aixr-core = { path = "../aixr-core" }
 aixr-graph = { path = "../aixr-graph" }
 aixr-autograd = { path = "../aixr-autograd" }
 serde_json = "1"
+aixr-spatial-sequence = { path = "../aixr-spatial-sequence" }
+aixr-transformer = { path = "../aixr-transformer" }
+aixr-nn = { path = "../aixr-nn" }
