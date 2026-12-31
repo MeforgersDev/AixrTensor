@@ -20,6 +20,13 @@ computed values, not plans or approximations presented as verified results.
 - **aixr-formula** evaluates restricted pointwise formulas through native tensor
   operators and computes forward directional derivatives (JVP).
 - **aixr-bench** provides reproducible execution benchmarks and reference checks.
+- **aixr-memory** implements the real bounded host storage pool; planner
+  decisions and physical allocation are not interchangeable.
+- **aixr-quant** owns compact weight formats and fused CPU multiplication.
+- **aixr-opt** verifies and transforms a functional graph, preserving named
+  inputs/outputs and validating the transformed program.
+- **aixr-nn** binds typed native parameters, module training and checkpoint
+  state to the reverse-mode tape.
 
 The first CPU implementation does not depend on another tensor framework.
 GPU and CPU backends use different native execution mechanisms. A software

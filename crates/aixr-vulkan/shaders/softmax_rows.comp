@@ -1,0 +1,94 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "row_common.glsl"
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X { uint values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Y { uint values[]; } y;
+layout(set=0,binding=2,std430) writeonly buffer Z { uint values[]; } z;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
+shared uint partial_max[64];
+shared uint partial_flags[64];
+shared uint partial_posinf[64];
+shared float partial_exp[64];
+void main() {
+    uint row = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    uint rows = params.values[0], cols = params.values[1];
+    bool logarithmic = params.values[2] != 0u;
+    if (row >= rows || cols == 0u) return;
+    uint base = row * cols;
+    uint maximum = NEG_INF_BITS, flags = 0u, positives = 0u;
+    for (uint col = lane; col < cols; col += 64u) {
+        uint bits = x.values[base+col];
+        flags |= class_flag(bits);
+        positives += uint(bits == POS_INF_BITS);
+        if (!nan_bits(bits)) maximum = select_extreme(maximum,bits,false);
+    }
+    partial_max[lane] = maximum;
+    partial_flags[lane] = flags;
+    partial_posinf[lane] = positives;
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (lane < step) {
+            partial_max[lane] = select_extreme(partial_max[lane],partial_max[lane+step],false);
+            partial_flags[lane] |= partial_flags[lane+step];
+            partial_posinf[lane] += partial_posinf[lane+step];
+        }
+        barrier();
+    }
+    maximum = partial_max[0];
+    if ((partial_flags[0] & FLAG_NAN) != 0u || maximum == NEG_INF_BITS) {
+        for (uint col = lane; col < cols; col += 64u)
+            z.values[base + col] = QUIET_NAN_BITS;
+        return;
+    }
+    if (maximum == POS_INF_BITS) {
+        float count = float(partial_posinf[0]);
+        uint equal_weight = floatBitsToUint(logarithmic ? -log(count) : 1.0 / count);
+        uint remainder = logarithmic ? NEG_INF_BITS : 0u;
+        for (uint col = lane; col < cols; col += 64u) {
+            z.values[base + col] = x.values[base + col] == POS_INF_BITS ? equal_weight : remainder;
+        }
+        return;
+    }
+    float max_value = uintBitsToFloat(maximum);
+    precise float sum_exp = 0.0;
+    precise float correction = 0.0;
+    for (uint col = lane; col < cols; col += 64u) {
+        precise float term = exp_shifted(x.values[base + col],max_value);
+        precise float adjusted = term - correction;
+        precise float next_sum = sum_exp + adjusted;
+        correction = (next_sum - sum_exp) - adjusted;
+        sum_exp = next_sum;
+    }
+    partial_exp[lane] = sum_exp;
+    barrier();
+    for (uint step=32u;step>0u;step>>=1u) {
+        if (lane < step) partial_exp[lane] += partial_exp[lane+step];
+        barrier();
+    }
+    float denominator = partial_exp[0];
+    // At least one input equals the finite maximum, so denominator >= 1.
+    float log_denom = log(denominator);
+    for (uint col = lane; col < cols; col += 64u) {
+        uint bits = x.values[base + col];
+        if (!logarithmic) {
+            z.values[base+col] = floatBitsToUint(exp_shifted(bits,max_value) / denominator);
+        } else if (bits == NEG_INF_BITS) {
+            z.values[base+col] = NEG_INF_BITS;
+        } else {
+            float value = uintBitsToFloat(bits);
+            if (difference_overflows(value, max_value)) {
+                z.values[base+col] = NEG_INF_BITS;
+            } else {
+                precise float shifted = value - max_value;
+                // Do not evaluate log(softmax(x)); probability underflow
+                // must not destroy a finite log-probability.
+                if (difference_overflows(shifted,log_denom)) {
+                    z.values[base+col] = NEG_INF_BITS;
+                } else {
+                    z.values[base+col] = floatBitsToUint(shifted - log_denom);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "aixr-quant"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native symmetric quantized tensor storage and fused CPU arithmetic"
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+
+
+[dev-dependencies]
+aixr-memory = { path = "../aixr-memory" }

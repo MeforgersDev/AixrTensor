@@ -5,6 +5,9 @@ use crate::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "validate_advanced.rs"]
+mod advanced;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ValueInfo {
     pub shape: Vec<usize>,
@@ -211,8 +214,9 @@ fn infer(node: &Node, args: &[&ValueInfo], limits: &Limits) -> Result<(ValueInfo
     let mut dtype = a.dtype;
     let mut contraction = None;
     let mut view_strides = None;
+    let mut explicit_work = None;
     let shape = match node.op {
-        Add | Sub | Mul | Div => {
+        Add | Sub | Mul | Div | Maximum | Minimum | Equal | Greater => {
             field_rules(node, &[], &[])?;
             dtype = FloatType::promote(a.dtype, args[1].dtype);
             broadcast_shape(&a.shape, &args[1].shape)?
@@ -224,14 +228,16 @@ fn infer(node: &Node, args: &[&ValueInfo], limits: &Limits) -> Result<(ValueInfo
             contraction = Some(k);
             shape
         }
-        Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Tanh | Contiguous => {
+        Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Tanh | Silu | Contiguous => {
             field_rules(node, &[], &[])?;
             a.shape.clone()
         }
-        Sum | Mean | Max | Min => {
+        Sum | Mean | Max | Min | LogSumExp => {
             field_rules(node, &["axes"], &["keepdim"])?;
             let axes = attrs.axes.as_ref().ok_or_else(|| bad("missing axes"))?;
             let out = reduced_shape(&a.shape, axes, attrs.keepdim.unwrap_or(false))?;
+            let selected: Vec<_> = axes.iter().map(|&axis| a.shape[axis]).collect();
+            advanced::checked_product(&selected, "reduction lane")?;
             if matches!(node.op, Max | Min)
                 && !out.contains(&0)
                 && axes.iter().any(|&i| a.shape.get(i) == Some(&0))
@@ -240,7 +246,7 @@ fn infer(node: &Node, args: &[&ValueInfo], limits: &Limits) -> Result<(ValueInfo
             }
             out
         }
-        Softmax => {
+        Softmax | LogSoftmax => {
             field_rules(node, &["axis"], &[])?;
             let axis = attrs.axis.ok_or_else(|| bad("missing axis"))?;
             if axis >= a.shape.len() {
@@ -330,13 +336,22 @@ fn infer(node: &Node, args: &[&ValueInfo], limits: &Limits) -> Result<(ValueInfo
             }
             a.shape.clone()
         }
+        Clamp | Concat | Stack | IndexSelect | Gather | ScatterAdd | LayerNorm | RmsNorm
+        | Conv2d | MaxPool2d | AvgPool2d | Attention => {
+            let (s, d, w) = advanced::infer(node, args, limits)?;
+            dtype = d;
+            explicit_work = Some(w);
+            s
+        }
     };
     let elements = shape_elements(&shape, limits)?;
     let output_work =
         u64::try_from(elements).map_err(|_| limit("element count conversion overflow"))?;
     let input_work =
         u64::try_from(a.elements).map_err(|_| limit("element count conversion overflow"))?;
-    let work = if let Some(k) = contraction {
+    let work = if let Some(w) = explicit_work {
+        w
+    } else if let Some(k) = contraction {
         // Scalar multiplications and additions are conservatively counted.
         output_work
             .checked_mul(u64::try_from(k).map_err(|_| limit("contraction conversion"))?)
@@ -344,14 +359,14 @@ fn infer(node: &Node, args: &[&ValueInfo], limits: &Limits) -> Result<(ValueInfo
             .ok_or_else(|| limit("matmul work overflow"))?
     } else {
         match node.op {
-            Sum | Mean | Max | Min | Softmax => input_work
+            Sum | Mean | Max | Min | LogSumExp | Softmax | LogSoftmax => input_work
                 .checked_mul(4)
                 .ok_or_else(|| limit("work overflow"))?
                 .max(output_work),
             _ => input_work.max(output_work),
         }
     };
-    if matches!(node.op, Sum | Mean | Max | Min)
+    if matches!(node.op, Sum | Mean | Max | Min | LogSumExp)
         && attrs.axes.as_deref() == Some(&[][..])
         && a.contiguous
     {
@@ -423,9 +438,12 @@ pub fn validate(graph: &Graph, limits: &Limits) -> Result<ValidatedGraph> {
         if !valid_id(&node.id) || !ids.insert(node.id.clone()) {
             return Err(bad(format!("invalid or duplicate id {}", node.id)));
         }
-        if node.inputs.len() != node.op.arity() {
+        if node.inputs.len() > limits.max_inputs {
+            return Err(limit(format!("node {} has too many input edges", node.id)));
+        }
+        if !node.op.accepts_arity(node.inputs.len()) {
             return Err(bad(format!(
-                "node {} requires {} inputs, got {}",
+                "node {} requires valid input arity (minimum {}), got {}",
                 node.id,
                 node.op.arity(),
                 node.inputs.len()

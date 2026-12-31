@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "inputs": [{"id":"A","shape":[2,2,3],"dtype":"f32","data":[1,2,3,4,5,6,-1,-2,-3,0,1,0]}],
+  "nodes": [
+    {"id":"sum","op":"sum","inputs":["A"],"attrs":{"axes":[2]}},
+    {"id":"mean","op":"mean","inputs":["A"],"attrs":{"axes":[2],"keepdim":true}},
+    {"id":"max","op":"max","inputs":["A"],"attrs":{"axes":[2]}},
+    {"id":"min","op":"min","inputs":["A"],"attrs":{"axes":[2]}},
+    {"id":"softmax","op":"softmax","inputs":["A"],"attrs":{"axis":2}},
+    {"id":"log_softmax","op":"log_softmax","inputs":["A"],"attrs":{"axis":2}},
+    {"id":"layer","op":"layer_norm","inputs":["A"],"attrs":{"trailing_axes":2,"epsilon":0.00001}},
+    {"id":"rms","op":"rms_norm","inputs":["A"],"attrs":{"trailing_axes":1,"epsilon":0.00001}}
+  ],
+  "outputs":["sum","mean","max","min","softmax","log_softmax","layer","rms"]
+}

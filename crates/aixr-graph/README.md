@@ -78,9 +78,9 @@ Use the adapter index reported by devices. By default, only physical integrated
 or discrete GPU adapters are allowed. For Mesa Lavapipe or another software
 Vulkan adapter, append --allow-software-vulkan explicitly. A software adapter
 is NOT physical GPU qualification or performance evidence. Vulkan supports
-F32 contiguous values, rank-2 matmul, equal-shape binary ops, a real matrix+bias
-add shader, and unary ops only. All other graphs fail before device creation;
-there is no CPU fallback.
+F32 contiguous values, rank-2 matmul, equal-shape binary ops, matrix+bias add,
+unary ops, last-axis reductions and softmax, and unweighted trailing-axis
+normalization. Other graphs fail before device creation; no CPU fallback.
 
 The run report includes actual adapter identity/type/UUID, dispatch count,
 tensor/parameter upload and output download bytes, submissions, host queue
@@ -106,3 +106,52 @@ logical sizes; it does not claim measured physical GPU memory use. CPU and
 Vulkan execution release values at their last graph consumer while preserving
 requested outputs. Exit code 0 = successful, 2 = invalid/unsupported/runtime
 error, 3 = independent verification mismatch.
+
+## Expanded native CPU graph operators
+
+The version-1 graph schema additionally accepts:
+
+| Operator | Inputs | Attributes |
+| --- | --- | --- |
+| maximum, minimum, equal, greater | two | none; comparison returns numeric float masks |
+| silu | one | none |
+| clamp | one | lo, hi (number or explicit infinity) |
+| log_softmax | one | axis |
+| logsumexp | one | axes; optional keepdim |
+| concat, stack | one or more | axis; non-concatenated dimensions/equal shapes required |
+| index_select | one | axis, integer indices |
+| gather | one | axis, integer indices, index_shape |
+| scatter_add | base, updates | axis, integer indices (updates-shaped) |
+| layer_norm | input, optional scale, optional bias | trailing_axes, epsilon |
+| rms_norm | input, optional scale | trailing_axes, epsilon |
+| conv2d | NCHW input, OIHW weights, optional bias | optional stride, dilation, padding, groups |
+| max_pool2d | NCHW input | kernel; optional stride, dilation, padding |
+| avg_pool2d | NCHW input | kernel; optional stride, dilation, padding, count_include_pad |
+| attention | query, key, value | optional causal, scale, mask |
+
+Spatial stride/dilation [height,width], padding [[top,bottom],[left,right]].
+Convolution defaults stride and dilation [1,1], groups=1, zero padding.
+Pooling defaults stride [2,2], dilation [1,1], zero padding; kernel required.
+Attention mask is {"shape":[...],"values":[true,false,...]} in row-major order
+broadcastable to batch + [query length,key length]. Causal masking is top-left
+aligned; omitted scale uses 1/sqrt(query depth). All-masked output rows are
+zero. Each new CPU operator has an independently structured scalar F64 oracle
+and golden/shape validation tests.
+
+The optional Vulkan subset also executes last-axis sum/mean/max/min, softmax
+and log_softmax, and unweighted layer_norm/rms_norm over a trailing suffix
+(flattened to rows). It rejects arbitrary reduction axes, affine GPU norm,
+and unsupported operations before creating the device. Example:
+
+~~~sh
+cargo run -p aixr-graph --features vulkan -- verify crates/aixr-graph/fixtures/row_ops.axt.json --candidate vulkan:0 --allow-software-vulkan
+cargo run -p aixr-graph --features vulkan -- bench matmul --m 64 --n 64 --k 64 --device vulkan:0 --allow-software-vulkan --warmup 3 --iterations 10
+~~~
+
+For Vulkan benchmarking, input tensors are uploaded once; cold dispatch and
+first readback are timed separately, and both first and last output are
+independently verified. The repeated measurements require zero tensor upload
+and zero download bytes; backend parameter uploads remain separately accounted.
+Host operator wall time includes allocation, queue submission and fence,
+not GPU timestamps. A software Vulkan adapter is explicitly marked correctness
+only and receives no physical GPU throughput figure.

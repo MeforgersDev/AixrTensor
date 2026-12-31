@@ -17,15 +17,24 @@ Python, NumPy, PyTorch or another tensor execution framework.
 - Reverse-mode differentiation for the documented operator subset, gradient
   accumulation and native optimizer updates.
 - Restricted tensor formulas with forward-mode directional derivatives.
+- Native Q4/Q8 packed weights and fused CPU matrix products, with numerical
+  error auditing and explicit storage accounting.
+- Real bounded host byte-buffer allocation, immutable aliases, copy-on-write,
+  and event-gated reuse; this is not pinned or device-local GPU memory.
+- Native sequential dense/activation/dropout training, SGD/AdamW, and bounded
+  data-only training checkpoints.
+- Verified functional graph optimization with conservative constant folding,
+  common-subexpression elimination and liveness analysis.
 - Measured-topology scheduling and budgeted arena/placement primitives;
   the cost-model tests are not physical multi-GPU performance evidence.
 - Native Vulkan compute backend targeting a tested F32 operator subset, with
-  explicit staging, shader dispatch and readback; driver support is checked.
+  explicit staging, shader dispatch, stable row reductions/normalization,
+  and readback; driver support is checked.
 - Deterministic input benchmarks, numerical checks and measured timing.
 
 The project is in early development. In particular, a physical Intel Arc or
 NVIDIA qualification, full model training/inference coverage, fused graphs,
-general quantized kernels and distributed execution should not be inferred
+general accelerator quantized kernels and distributed execution should not be inferred
 from this list. See [architecture](docs/ARCHITECTURE.md) and
 [validation](docs/VALIDATION.md).
 
@@ -46,6 +55,18 @@ The last example evaluates the known softsign function and its directional
 derivative through AixrTensor CPU tensor operations. Its expected values are
 [-2/3, -1/2, 0, 1/2, 2/3], and its derivative for a unit direction is
 [1/9, 1/4, 1, 1/4, 1/9].
+
+Other examples:
+
+```sh
+cargo run --release -p aixr-quant --example quant_audit
+cargo run -p aixr-memory --example host_pool
+cargo run --release -p aixr-nn --example train_xor -- ./xor.axnn
+```
+
+The training example uses a tiny synthetic XOR data set, not a benchmark of
+large model training. The packed-weight audit measures storage and numerical
+errors; it does not claim a speedup.
 
 The Vulkan crate uses a real Vulkan loader and embedded validated compute
 shaders. Its build and software-adapter validation are separate from physical

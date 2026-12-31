@@ -1,6 +1,6 @@
 # Reproducible native Vulkan kernels
 
-The four small SPIR-V modules in spv/ are generated directly from the GLSL
+The seven SPIR-V modules in spv/ are generated directly from the GLSL
 compute sources in this directory. The runtime embeds these modules; Cargo
 does not require Python, GLSL tooling, an external tensor engine, or a driver
 just to compile the crate.
@@ -33,3 +33,22 @@ The tested numeric domain currently consists of finite ordinary values
 (including negative values for the ReLU path and positive inputs for log/sqrt).
 Strict IEEE special-value/subnormal preservation across devices is not
 qualified; do not infer it from successful finite-value tests.
+
+## Row compute kernels (Wave 2)
+
+reduce_rows.comp, softmax_rows.comp and norm_rows.comp use one 64-lane
+workgroup per contiguous row, with raw uint storage bits for explicit
+NaN/infinity/signed-zero classification. They share row_common.glsl. The
+largest workgroup scratch requirement is 1,280 bytes for normalization.
+Each shader uses uniform row decisions and full-workgroup barriers for each
+reduction stage; no cross-workgroup synchronization is needed. The Rust
+backend checks row/column products, Vulkan buffer ranges and one-dimensional
+workgroup limits before dispatch.
+
+The generated hash manifest includes the common GLSL include. The storage
+descriptor ABI is unchanged. Row shaders interpret parameter words as
+[rows, cols, operation/mode, epsilon_bits_or_zero]. All row math runs on the
+selected Vulkan device. Exceptional rows are assigned explicit bit patterns
+rather than depending on floating-point NaN arithmetic. F32 arithmetic
+accuracy for subnormal inputs/results and overflow cancellation remains
+driver-dependent; do not claim strict IEEE conformance for all devices.

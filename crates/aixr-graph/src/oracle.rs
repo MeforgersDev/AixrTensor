@@ -10,6 +10,9 @@ use crate::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "oracle_advanced.rs"]
+mod advanced;
+
 #[derive(Clone)]
 struct Dense {
     shape: Vec<usize>,
@@ -112,7 +115,7 @@ fn reduce(a: &Dense, output: &ValueInfo, op: Operation, axes: &[usize], keepdim:
     }
     let selected: BTreeSet<_> = axes.iter().copied().collect();
     let initial = match op {
-        Operation::Max => f64::NEG_INFINITY,
+        Operation::Max | Operation::LogSumExp => f64::NEG_INFINITY,
         Operation::Min => f64::INFINITY,
         _ => 0.0,
     };
@@ -133,7 +136,7 @@ fn reduce(a: &Dense, output: &ValueInfo, op: Operation, axes: &[usize], keepdim:
             .collect();
         let dest = offset(&output.shape, &reduced);
         out[dest] = match op {
-            Operation::Max => max_ieee(out[dest], value),
+            Operation::Max | Operation::LogSumExp => max_ieee(out[dest], value),
             Operation::Min => min_ieee(out[dest], value),
             _ => out[dest] + value,
         };
@@ -148,10 +151,35 @@ fn reduce(a: &Dense, output: &ValueInfo, op: Operation, axes: &[usize], keepdim:
             };
         }
     }
+    if op == Operation::LogSumExp {
+        let mut sums = vec![0.0; output.elements];
+        for (index, &value) in a.values.iter().enumerate() {
+            let reduced: Vec<_> = coord(index, &a.shape)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, d)| {
+                    if selected.contains(&i) {
+                        keepdim.then_some(0)
+                    } else {
+                        Some(d)
+                    }
+                })
+                .collect();
+            let dest = offset(&output.shape, &reduced);
+            if out[dest].is_finite() {
+                sums[dest] += (value - out[dest]).exp();
+            }
+        }
+        for (value, sum) in out.iter_mut().zip(sums) {
+            if value.is_finite() {
+                *value += sum.ln();
+            }
+        }
+    }
     out
 }
 
-fn softmax(a: &Dense, axis: usize) -> Vec<f64> {
+fn softmax(a: &Dense, axis: usize, logarithmic: bool) -> Vec<f64> {
     if a.values.is_empty() {
         return Vec::new();
     }
@@ -183,9 +211,17 @@ fn softmax(a: &Dense, axis: usize) -> Vec<f64> {
                 .count() as f64;
             for i in positions {
                 result[i] = if a.values[i] == f64::INFINITY {
-                    1.0 / count
+                    if logarithmic {
+                        -count.ln()
+                    } else {
+                        1.0 / count
+                    }
                 } else {
-                    0.0
+                    if logarithmic {
+                        f64::NEG_INFINITY
+                    } else {
+                        0.0
+                    }
                 };
             }
         } else {
@@ -194,7 +230,11 @@ fn softmax(a: &Dense, axis: usize) -> Vec<f64> {
                 .map(|&i| (a.values[i] - max).exp())
                 .sum::<f64>();
             for i in positions {
-                result[i] = (a.values[i] - max).exp() / normalizer;
+                result[i] = if logarithmic {
+                    a.values[i] - max - normalizer.ln()
+                } else {
+                    (a.values[i] - max).exp() / normalizer
+                };
             }
         }
     }
@@ -207,7 +247,7 @@ fn node_values(node: &Node, args: &[&Dense], output: &ValueInfo) -> Result<Vec<f
     let attr = &node.attrs;
     let missing = |field: &str| E::Validation(format!("oracle missing {field} in {}", node.id));
     let values = match node.op {
-        Add | Sub | Mul | Div => {
+        Add | Sub | Mul | Div | Maximum | Minimum | Equal | Greater => {
             let b = args[1];
             (0..output.elements)
                 .map(|i| {
@@ -218,13 +258,29 @@ fn node_values(node: &Node, args: &[&Dense], output: &ValueInfo) -> Result<Vec<f
                         Add => x + y,
                         Sub => x - y,
                         Mul => x * y,
+                        Maximum => max_ieee(x, y),
+                        Minimum => min_ieee(x, y),
+                        Equal => {
+                            if x == y {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        Greater => {
+                            if x > y {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
                         _ => x / y,
                     }
                 })
                 .collect()
         }
         Matmul => matmul(a, args[1], output),
-        Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Tanh => a
+        Neg | Abs | Exp | Log | Sqrt | Relu | Sigmoid | Tanh | Silu => a
             .values
             .iter()
             .map(|&x| match node.op {
@@ -242,17 +298,31 @@ fn node_values(node: &Node, args: &[&Dense], output: &ValueInfo) -> Result<Vec<f
                         e / (1.0 + e)
                     }
                 }
+                Silu => {
+                    if x == f64::NEG_INFINITY {
+                        -0.0
+                    } else if x >= 0.0 {
+                        x / (1.0 + (-x).exp())
+                    } else {
+                        let e = x.exp();
+                        x * (e / (1.0 + e))
+                    }
+                }
                 _ => x.tanh(),
             })
             .collect(),
-        Sum | Mean | Max | Min => reduce(
+        Sum | Mean | Max | Min | LogSumExp => reduce(
             a,
             output,
             node.op,
             attr.axes.as_deref().ok_or_else(|| missing("axes"))?,
             attr.keepdim.unwrap_or(false),
         ),
-        Softmax => softmax(a, attr.axis.ok_or_else(|| missing("axis"))?),
+        Softmax | LogSoftmax => softmax(
+            a,
+            attr.axis.ok_or_else(|| missing("axis"))?,
+            node.op == LogSoftmax,
+        ),
         Reshape | Contiguous => a.values.clone(),
         Permute | Transpose => {
             let specified = attr.axes.as_deref().ok_or_else(|| missing("axes"))?;
@@ -296,6 +366,8 @@ fn node_values(node: &Node, args: &[&Dense], output: &ValueInfo) -> Result<Vec<f
             let dtype = attr.dtype.ok_or_else(|| missing("dtype"))?;
             a.values.iter().map(|&v| dtype.round(v)).collect()
         }
+        Clamp | Concat | Stack | IndexSelect | Gather | ScatterAdd | LayerNorm | RmsNorm
+        | Conv2d | MaxPool2d | AvgPool2d | Attention => advanced::evaluate(node, args, output)?,
     };
     Ok(values)
 }

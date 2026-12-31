@@ -11,3 +11,5 @@ pub use schema::{Graph, Limits, TensorData};
 pub use validate::{validate, ValidatedGraph};
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
+#[cfg(feature = "vulkan")]
+pub mod vulkan_bench;

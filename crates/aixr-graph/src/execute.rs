@@ -156,6 +156,10 @@ fn execute_node(node: &Node, args: &[&Tensor]) -> Result<Tensor> {
         Sub => ops::sub(a, args[1]),
         Mul => ops::mul(a, args[1]),
         Div => ops::div(a, args[1]),
+        Maximum => ops::maximum(a, args[1]),
+        Minimum => ops::minimum(a, args[1]),
+        Equal => ops::equal(a, args[1]),
+        Greater => ops::greater(a, args[1]),
         Matmul => ops::matmul(a, args[1]),
         Neg => ops::neg(a),
         Abs => ops::abs(a),
@@ -164,6 +168,12 @@ fn execute_node(node: &Node, args: &[&Tensor]) -> Result<Tensor> {
         Sqrt => ops::sqrt(a),
         Relu => ops::relu(a),
         Sigmoid => ops::sigmoid(a),
+        Silu => ops::silu(a),
+        Clamp => ops::clamp(
+            a,
+            attr.lo.ok_or_else(|| missing("lo"))?.value(),
+            attr.hi.ok_or_else(|| missing("hi"))?.value(),
+        ),
         Tanh => ops::tanh(a),
         Sum => ops::sum(
             a,
@@ -186,6 +196,84 @@ fn execute_node(node: &Node, args: &[&Tensor]) -> Result<Tensor> {
             attr.keepdim.unwrap_or(false),
         ),
         Softmax => ops::softmax(a, attr.axis.ok_or_else(|| missing("axis"))?),
+        LogSoftmax => ops::log_softmax(a, attr.axis.ok_or_else(|| missing("axis"))?),
+        LogSumExp => ops::logsumexp(
+            a,
+            attr.axes.as_deref().ok_or_else(|| missing("axes"))?,
+            attr.keepdim.unwrap_or(false),
+        ),
+        Concat => ops::concat(args, attr.axis.ok_or_else(|| missing("axis"))?),
+        Stack => ops::stack(args, attr.axis.ok_or_else(|| missing("axis"))?),
+        IndexSelect => ops::index_select(
+            a,
+            attr.axis.ok_or_else(|| missing("axis"))?,
+            attr.indices.as_deref().ok_or_else(|| missing("indices"))?,
+        ),
+        Gather => ops::gather(
+            a,
+            attr.axis.ok_or_else(|| missing("axis"))?,
+            attr.indices.as_deref().ok_or_else(|| missing("indices"))?,
+            attr.index_shape
+                .as_deref()
+                .ok_or_else(|| missing("index_shape"))?,
+        ),
+        ScatterAdd => ops::scatter_add(
+            a,
+            attr.axis.ok_or_else(|| missing("axis"))?,
+            attr.indices.as_deref().ok_or_else(|| missing("indices"))?,
+            args[1],
+        ),
+        LayerNorm => ops::layer_norm(
+            a,
+            attr.trailing_axes.ok_or_else(|| missing("trailing_axes"))?,
+            attr.epsilon.ok_or_else(|| missing("epsilon"))?,
+            args.get(1).copied(),
+            args.get(2).copied(),
+        ),
+        RmsNorm => ops::rms_norm(
+            a,
+            attr.trailing_axes.ok_or_else(|| missing("trailing_axes"))?,
+            attr.epsilon.ok_or_else(|| missing("epsilon"))?,
+            args.get(1).copied(),
+        ),
+        Conv2d => ops::conv2d(
+            a,
+            args[1],
+            args.get(2).copied(),
+            ops::Conv2dOptions {
+                stride: attr.stride.unwrap_or([1, 1]),
+                dilation: attr.dilation.unwrap_or([1, 1]),
+                padding: attr.padding.unwrap_or([[0, 0], [0, 0]]),
+                groups: attr.groups.unwrap_or(1),
+            },
+        ),
+        MaxPool2d | AvgPool2d => {
+            let options = ops::Pool2dOptions {
+                kernel: attr.kernel.ok_or_else(|| missing("kernel"))?,
+                stride: attr.stride.unwrap_or([2, 2]),
+                dilation: attr.dilation.unwrap_or([1, 1]),
+                padding: attr.padding.unwrap_or([[0, 0], [0, 0]]),
+                count_include_pad: attr.count_include_pad.unwrap_or(false),
+            };
+            if node.op == MaxPool2d {
+                ops::max_pool2d(a, options)
+            } else {
+                ops::avg_pool2d(a, options)
+            }
+        }
+        Attention => ops::scaled_dot_product_attention(
+            a,
+            args[1],
+            args[2],
+            ops::AttentionOptions {
+                causal: attr.causal.unwrap_or(false),
+                scale: attr.scale,
+                mask: attr.mask.as_ref().map(|m| ops::AttentionMask {
+                    values: &m.values,
+                    shape: &m.shape,
+                }),
+            },
+        ),
         Reshape => a.reshape(attr.shape.as_deref().ok_or_else(|| missing("shape"))?),
         Permute => a.permute(attr.axes.as_deref().ok_or_else(|| missing("axes"))?),
         Transpose => {

@@ -141,6 +141,10 @@ pub enum Operation {
     Sub,
     Mul,
     Div,
+    Maximum,
+    Minimum,
+    Equal,
+    Greater,
     Matmul,
     Neg,
     Abs,
@@ -149,12 +153,28 @@ pub enum Operation {
     Sqrt,
     Relu,
     Sigmoid,
+    Silu,
+    Clamp,
     Tanh,
     Sum,
     Mean,
     Max,
     Min,
     Softmax,
+    LogSoftmax,
+    #[serde(rename = "logsumexp", alias = "log_sum_exp")]
+    LogSumExp,
+    Concat,
+    Stack,
+    IndexSelect,
+    Gather,
+    ScatterAdd,
+    LayerNorm,
+    RmsNorm,
+    Conv2d,
+    MaxPool2d,
+    AvgPool2d,
+    Attention,
     Reshape,
     Permute,
     Transpose,
@@ -164,10 +184,31 @@ pub enum Operation {
     Cast,
 }
 impl Operation {
+    /// Minimum input arity. Use accepts_arity for variadic or optional inputs.
     pub fn arity(self) -> usize {
         match self {
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Matmul => 2,
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Matmul
+            | Self::Maximum
+            | Self::Minimum
+            | Self::Equal
+            | Self::Greater
+            | Self::ScatterAdd
+            | Self::Conv2d => 2,
+            Self::Attention => 3,
             _ => 1,
+        }
+    }
+    pub fn accepts_arity(self, count: usize) -> bool {
+        match self {
+            Self::Concat | Self::Stack => count >= 1,
+            Self::LayerNorm => (1..=3).contains(&count),
+            Self::RmsNorm => (1..=2).contains(&count),
+            Self::Conv2d => (2..=3).contains(&count),
+            _ => count == self.arity(),
         }
     }
     pub fn name(self) -> &'static str {
@@ -177,6 +218,10 @@ impl Operation {
             Sub => "sub",
             Mul => "mul",
             Div => "div",
+            Maximum => "maximum",
+            Minimum => "minimum",
+            Equal => "equal",
+            Greater => "greater",
             Matmul => "matmul",
             Neg => "neg",
             Abs => "abs",
@@ -185,12 +230,27 @@ impl Operation {
             Sqrt => "sqrt",
             Relu => "relu",
             Sigmoid => "sigmoid",
+            Silu => "silu",
+            Clamp => "clamp",
             Tanh => "tanh",
             Sum => "sum",
             Mean => "mean",
             Max => "max",
             Min => "min",
             Softmax => "softmax",
+            LogSoftmax => "log_softmax",
+            LogSumExp => "logsumexp",
+            Concat => "concat",
+            Stack => "stack",
+            IndexSelect => "index_select",
+            Gather => "gather",
+            ScatterAdd => "scatter_add",
+            LayerNorm => "layer_norm",
+            RmsNorm => "rms_norm",
+            Conv2d => "conv2d",
+            MaxPool2d => "max_pool2d",
+            AvgPool2d => "avg_pool2d",
+            Attention => "attention",
             Reshape => "reshape",
             Permute => "permute",
             Transpose => "transpose",
@@ -222,6 +282,43 @@ pub struct Attributes {
     pub end: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lo: Option<Scalar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hi: Option<Scalar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indices: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_shape: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_axes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epsilon: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stride: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dilation: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<[[usize; 2]; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_include_pad: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<AttentionMaskSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionMaskSpec {
+    pub shape: Vec<usize>,
+    pub values: Vec<bool>,
 }
 
 impl Attributes {
@@ -250,6 +347,51 @@ impl Attributes {
         }
         if self.step.is_some() {
             names.push("step");
+        }
+        if self.lo.is_some() {
+            names.push("lo");
+        }
+        if self.hi.is_some() {
+            names.push("hi");
+        }
+        if self.indices.is_some() {
+            names.push("indices");
+        }
+        if self.index_shape.is_some() {
+            names.push("index_shape");
+        }
+        if self.trailing_axes.is_some() {
+            names.push("trailing_axes");
+        }
+        if self.epsilon.is_some() {
+            names.push("epsilon");
+        }
+        if self.stride.is_some() {
+            names.push("stride");
+        }
+        if self.dilation.is_some() {
+            names.push("dilation");
+        }
+        if self.padding.is_some() {
+            names.push("padding");
+        }
+        if self.groups.is_some() {
+            names.push("groups");
+        }
+        if self.kernel.is_some() {
+            names.push("kernel");
+        }
+        if self.count_include_pad.is_some() {
+            names.push("count_include_pad");
+        }
+        if self.causal.is_some() {
+            names.push("causal");
+        }
+        if self.scale.is_some() {
+            names.push("scale");
+        }
+        if self.mask.is_some() {
+            names.push("mask");
         }
         names
     }

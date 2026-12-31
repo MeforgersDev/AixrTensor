@@ -8,6 +8,9 @@ pub(crate) enum Kernel {
     Unary,
     Matmul,
     BiasRelu,
+    ReduceRows,
+    SoftmaxRows,
+    NormRows,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -16,6 +19,9 @@ impl Kernel {
             Self::Unary => include_bytes!("../shaders/spv/unary.comp.spv"),
             Self::Matmul => include_bytes!("../shaders/spv/matmul.comp.spv"),
             Self::BiasRelu => include_bytes!("../shaders/spv/bias_relu.comp.spv"),
+            Self::ReduceRows => include_bytes!("../shaders/spv/reduce_rows.comp.spv"),
+            Self::SoftmaxRows => include_bytes!("../shaders/spv/softmax_rows.comp.spv"),
+            Self::NormRows => include_bytes!("../shaders/spv/norm_rows.comp.spv"),
         }
     }
 }
@@ -237,6 +243,9 @@ mod tests {
             Kernel::Unary,
             Kernel::Matmul,
             Kernel::BiasRelu,
+            Kernel::ReduceRows,
+            Kernel::SoftmaxRows,
+            Kernel::NormRows,
         ] {
             assert!(parse_spirv(kernel.code()).unwrap().len() > 5);
         }

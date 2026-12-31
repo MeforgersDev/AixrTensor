@@ -48,7 +48,7 @@ impl Context {
         if info.max_compute_work_group_invocations < 64
             || info.max_compute_work_group_size[0] < 64
             || info.max_compute_work_group_size[1] < 8
-            || info.max_compute_shared_memory_size < 512
+            || info.max_compute_shared_memory_size < 1280
         {
             return Err(Error::Unsupported(
                 "minimum compute workgroup size/shared memory not met".into(),

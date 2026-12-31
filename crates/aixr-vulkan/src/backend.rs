@@ -36,6 +36,16 @@ pub enum UnaryOp {
     Sigmoid = 7,
 }
 
+/// Reductions along the last dimension of a contiguous row-major matrix.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowReduction {
+    Sum = 0,
+    Mean = 1,
+    Max = 2,
+    Min = 3,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionStats {
     pub dispatches: u64,
@@ -414,6 +424,151 @@ impl VulkanBackend {
         Ok(out)
     }
 
+    /// Reduce each row of a contiguous F32 matrix to one result. Sum and mean
+    /// use scaled compensated accumulation and a fixed workgroup reduction.
+    /// NaNs contaminate the lane; mixed infinities in sum/mean give NaN.
+    /// Empty sums are +0, empty means NaN, and nonempty sets of empty max/min
+    /// lanes are invalid. No strided or non-last-axis layout is accepted by
+    /// this raw-buffer API; the caller must materialize or reject it explicitly.
+    pub fn reduce_rows_buffer(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+        op: RowReduction,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        let shape = RowShape::new(input.len(), rows, cols)?;
+        if shape.rows != 0 && shape.cols == 0 && matches!(op, RowReduction::Max | RowReduction::Min)
+        {
+            return Err(Error::InvalidShape(
+                "max/min of an empty row is undefined".into(),
+            ));
+        }
+        let groups = [shape.rows, 1, 1];
+        if shape.rows != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(rows)?;
+        self.dispatch(
+            Kernel::ReduceRows,
+            input,
+            input,
+            &out,
+            [shape.rows, shape.cols, op as u32, 0],
+            groups,
+        )?;
+        Ok(out)
+    }
+
+    /// Stable last-dimension softmax. All-negative-infinity and NaN lanes yield
+    /// canonical NaN; positive infinities share the total probability equally.
+    pub fn softmax_rows_buffer(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.normalize_probabilities(input, rows, cols, false)
+    }
+
+    /// Stable last-dimension log-softmax, computed in log space to avoid turning
+    /// a finite log-probability into -Inf through exp underflow.
+    pub fn log_softmax_rows_buffer(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.normalize_probabilities(input, rows, cols, true)
+    }
+
+    fn normalize_probabilities(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+        logarithmic: bool,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        let shape = RowShape::new(input.len(), rows, cols)?;
+        let groups = [shape.rows, 1, 1];
+        if shape.count != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(shape.count)?;
+        self.dispatch(
+            Kernel::SoftmaxRows,
+            input,
+            input,
+            &out,
+            [shape.rows, shape.cols, u32::from(logarithmic), 0],
+            groups,
+        )?;
+        Ok(out)
+    }
+
+    /// Unweighted layer normalization over the last dimension; population
+    /// variance and epsilon inside the square root. Affine parameters are not
+    /// part of this operation. Input must be contiguous F32. Any nonfinite
+    /// input value contaminates the row. Epsilon must be positive normal F32.
+    pub fn layer_norm_rows_buffer(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+        epsilon: f32,
+    ) -> Result<GpuBuffer> {
+        self.normalize_rows(input, rows, cols, epsilon, false)
+    }
+
+    /// Unweighted RMS normalization over the last dimension (no centering),
+    /// with epsilon inside the square root. Same layout and exceptional-value
+    /// restrictions as layer_norm_rows_buffer.
+    pub fn rms_norm_rows_buffer(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+        epsilon: f32,
+    ) -> Result<GpuBuffer> {
+        self.normalize_rows(input, rows, cols, epsilon, true)
+    }
+
+    fn normalize_rows(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+        epsilon: f32,
+        rms: bool,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        if epsilon <= 0.0 || !epsilon.is_normal() {
+            return Err(Error::InvalidShape(
+                "norm epsilon must be positive normal F32".into(),
+            ));
+        }
+        let shape = RowShape::new(input.len(), rows, cols)?;
+        if shape.rows != 0 && shape.cols == 0 {
+            return Err(Error::InvalidShape("cannot normalize an empty row".into()));
+        }
+        let groups = [shape.rows, 1, 1];
+        if shape.count != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(shape.count)?;
+        self.dispatch(
+            Kernel::NormRows,
+            input,
+            input,
+            &out,
+            [shape.rows, shape.cols, u32::from(rms), epsilon.to_bits()],
+            groups,
+        )?;
+        Ok(out)
+    }
+
     /// Convenience function for standalone contiguous host slices.
     pub fn matmul(
         &self,
@@ -449,6 +604,24 @@ impl VulkanBackend {
 fn checked_count(a: u32, b: u32) -> Result<usize> {
     let count = a.checked_mul(b).ok_or(Error::Overflow)?;
     usize::try_from(count).map_err(|_| Error::Overflow)
+}
+struct RowShape {
+    rows: u32,
+    cols: u32,
+    count: usize,
+}
+impl RowShape {
+    fn new(input_len: usize, rows: usize, cols: usize) -> Result<Self> {
+        let rows = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        let cols = u32::try_from(cols).map_err(|_| Error::Overflow)?;
+        let count = checked_count(rows, cols)?;
+        if input_len != count {
+            return Err(Error::InvalidShape(format!(
+                "row matrix len {input_len}, expected {count}"
+            )));
+        }
+        Ok(Self { rows, cols, count })
+    }
 }
 struct MatmulShape {
     rows: u32,

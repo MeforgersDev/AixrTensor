@@ -1,0 +1,16 @@
+[package]
+name = "aixr-opt"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MeforgersDev/AixrTensor"
+description = "Verified functional tensor graph optimization and liveness analysis"
+
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+aixr-graph = { path = "../aixr-graph" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

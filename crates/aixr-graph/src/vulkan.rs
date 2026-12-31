@@ -7,7 +7,9 @@ use crate::{
     schema::{FloatType, Graph, Limits, Operation, Scalar, TensorData, TensorSet},
     validate::{validate, ValidatedGraph},
 };
-use aixr_vulkan::{AdapterPolicy, BinaryOp, DeviceInfo, GpuBuffer, UnaryOp, VulkanBackend};
+use aixr_vulkan::{
+    AdapterPolicy, BinaryOp, DeviceInfo, GpuBuffer, RowReduction, UnaryOp, VulkanBackend,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
@@ -28,10 +30,36 @@ enum Command {
         rows: usize,
         cols: usize,
     },
+    Reduce {
+        rows: usize,
+        cols: usize,
+        op: RowReduction,
+    },
+    Softmax {
+        rows: usize,
+        cols: usize,
+        logarithmic: bool,
+    },
+    Norm {
+        rows: usize,
+        cols: usize,
+        epsilon: f32,
+        rms: bool,
+    },
 }
 
 fn unsupported(node: &str, reason: &str) -> E {
     E::Unsupported(format!("Vulkan node {node}: {reason}"))
+}
+
+fn dims_product(shape: &[usize]) -> Result<usize> {
+    if shape.contains(&0) {
+        return Ok(0);
+    }
+    shape
+        .iter()
+        .try_fold(1usize, |count, &n| count.checked_mul(n))
+        .ok_or_else(|| E::Limit("Vulkan row shape overflow".into()))
 }
 
 /// Preflight all graph operations before touching a device or uploading data.
@@ -119,6 +147,69 @@ fn commands(graph: &Graph, plan: &ValidatedGraph) -> Result<Vec<Command>> {
             Operation::Sqrt => Command::Unary(UnaryOp::Sqrt),
             Operation::Tanh => Command::Unary(UnaryOp::Tanh),
             Operation::Sigmoid => Command::Unary(UnaryOp::Sigmoid),
+            Operation::Sum | Operation::Mean | Operation::Max | Operation::Min => {
+                let rank = a.shape.len();
+                if rank == 0 || node.attrs.axes.as_deref() != Some(&[rank - 1][..]) {
+                    return Err(unsupported(
+                        &node.id,
+                        "Vulkan reductions support exactly the last axis",
+                    ));
+                }
+                Command::Reduce {
+                    rows: dims_product(&a.shape[..rank - 1])?,
+                    cols: a.shape[rank - 1],
+                    op: match node.op {
+                        Operation::Sum => RowReduction::Sum,
+                        Operation::Mean => RowReduction::Mean,
+                        Operation::Max => RowReduction::Max,
+                        _ => RowReduction::Min,
+                    },
+                }
+            }
+            Operation::Softmax | Operation::LogSoftmax => {
+                let rank = a.shape.len();
+                if rank == 0 || node.attrs.axis != Some(rank - 1) {
+                    return Err(unsupported(
+                        &node.id,
+                        "Vulkan softmax supports only the last axis",
+                    ));
+                }
+                Command::Softmax {
+                    rows: dims_product(&a.shape[..rank - 1])?,
+                    cols: a.shape[rank - 1],
+                    logarithmic: node.op == Operation::LogSoftmax,
+                }
+            }
+            Operation::LayerNorm | Operation::RmsNorm => {
+                if node.inputs.len() != 1 {
+                    return Err(unsupported(
+                        &node.id,
+                        "Vulkan normalization currently supports no affine scale or bias",
+                    ));
+                }
+                let axes = node
+                    .attrs
+                    .trailing_axes
+                    .ok_or_else(|| unsupported(&node.id, "missing norm trailing_axes"))?;
+                let cut = a.shape.len() - axes;
+                let epsilon = node
+                    .attrs
+                    .epsilon
+                    .ok_or_else(|| unsupported(&node.id, "missing norm epsilon"))?
+                    as f32;
+                if !epsilon.is_normal() || epsilon <= 0.0 {
+                    return Err(unsupported(
+                        &node.id,
+                        "Vulkan norm requires a positive normal F32 epsilon",
+                    ));
+                }
+                Command::Norm {
+                    rows: dims_product(&a.shape[..cut])?,
+                    cols: dims_product(&a.shape[cut..])?,
+                    epsilon,
+                    rms: node.op == Operation::RmsNorm,
+                }
+            }
             other => return Err(unsupported(&node.id, other.name())),
         };
         result.push(command);
@@ -204,6 +295,32 @@ pub fn execute_vulkan(
                 rows,
                 cols,
             } => backend.add_bias_buffers(args[matrix], args[bias], rows, cols),
+            Command::Reduce { rows, cols, op } => {
+                backend.reduce_rows_buffer(args[0], rows, cols, op)
+            }
+            Command::Softmax {
+                rows,
+                cols,
+                logarithmic,
+            } => {
+                if logarithmic {
+                    backend.log_softmax_rows_buffer(args[0], rows, cols)
+                } else {
+                    backend.softmax_rows_buffer(args[0], rows, cols)
+                }
+            }
+            Command::Norm {
+                rows,
+                cols,
+                epsilon,
+                rms,
+            } => {
+                if rms {
+                    backend.rms_norm_rows_buffer(args[0], rows, cols, epsilon)
+                } else {
+                    backend.layer_norm_rows_buffer(args[0], rows, cols, epsilon)
+                }
+            }
         }
         .map_err(|e| E::Execution {
             node: node.id.clone(),

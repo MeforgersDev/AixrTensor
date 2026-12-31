@@ -21,7 +21,7 @@ commands:\n\
   aixr inspect GRAPH [--weights INPUTS]\n\
   aixr run GRAPH [--inputs INPUTS] [--device cpu|vulkan:N] [--strict-device] [--allow-software-vulkan] [--output FILE] [--trace FILE]\n\
   aixr verify GRAPH [--inputs INPUTS] [--candidate cpu|vulkan:N] [--allow-software-vulkan] [--reference cpu-f64] [--atol N --rtol N]\n\
-  aixr bench matmul [--m N --n N --k N] [--dtype f32|f64] [--device cpu] [--warmup N] [--iterations N]\n\
+  aixr bench matmul [--m N --n N --k N] [--dtype f32|f64] [--device cpu|vulkan:N] [--allow-software-vulkan] [--warmup N] [--iterations N]\n\
 Inputs and outputs support JSON; .safetensors uses the native F32/F64 subset.\n\
 A run never silently falls back. Output files must not already exist.\n\
 All commands enforce bounded file, tensor, graph, and estimated scalar-work limits.\n";
@@ -400,7 +400,8 @@ struct BenchReport {
     iterations: usize,
     oracle_verified: bool,
     validation: aixr_graph::ValidatedGraph,
-    kernel_only: Timing,
+    operator_wall: Timing,
+    timing_scope: &'static str,
     graph_run: Timing,
     median_dense_gflops: Option<f64>,
 }
@@ -417,9 +418,13 @@ fn bench(rest: &[String], limits: &Limits) -> Result<bool> {
             "--warmup",
             "--iterations",
         ],
-        &[],
+        &["--allow-software-vulkan"],
     )?;
-    require_cpu(&args.value("--device", "cpu"))?;
+    let device = args.value("--device", "cpu");
+    let allow_software = args.flags.contains("--allow-software-vulkan");
+    if device == "cpu" && allow_software {
+        return Err(invalid("--allow-software-vulkan requires a Vulkan device"));
+    }
     if args.require_one("benchmark operation")? != "matmul" {
         return Err(E::Unsupported(
             "only matmul benchmark is currently supported".into(),
@@ -497,6 +502,43 @@ fn bench(rest: &[String], limits: &Limits) -> Result<bool> {
             },
         ),
     ]);
+    if let Some(index) = device.strip_prefix("vulkan:") {
+        let adapter_index: usize = index
+            .parse()
+            .map_err(|_| invalid("device must be vulkan:N with numeric index"))?;
+        if dtype != FloatType::F32 {
+            return Err(E::Unsupported(
+                "Vulkan resident benchmark supports F32 only".into(),
+            ));
+        }
+        #[cfg(feature = "vulkan")]
+        {
+            let result = aixr_graph::vulkan_bench::benchmark_resident_matmul(
+                &graph,
+                &data,
+                limits,
+                aixr_graph::vulkan_bench::ResidentConfig {
+                    adapter_index,
+                    allow_software,
+                    m,
+                    n,
+                    k,
+                    warmups: warmup,
+                    iterations,
+                },
+            )?;
+            print_json(&result, limits.input_file_bytes)?;
+            return Ok(true);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = adapter_index;
+            return Err(E::Unsupported(
+                "Vulkan requires aixr-graph build feature vulkan".into(),
+            ));
+        }
+    }
+    require_cpu(&device)?;
     let correctness = oracle::verify(&graph, &data, limits, None)?;
     if !correctness.passed {
         print_json(&correctness, limits.input_file_bytes)?;
@@ -528,7 +570,8 @@ fn bench(rest: &[String], limits: &Limits) -> Result<bool> {
         iterations,
         oracle_verified: true,
         validation: plan,
-        kernel_only: ks,
+        operator_wall: ks,
+        timing_scope: "host wall CPU operator including output allocation; graph_run includes native input construction and output collection",
         graph_run: timing(&total),
         median_dense_gflops: gflops,
     };

@@ -41,8 +41,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-memory"
+version = "0.1.0"
+
+[[package]]
+name = "aixr-nn"
+version = "0.1.0"
+dependencies = [
+ "aixr-autograd",
+ "aixr-core",
+]
+
+[[package]]
+name = "aixr-opt"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+ "aixr-graph",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aixr-plan"
 version = "0.1.0"
+
+[[package]]
+name = "aixr-quant"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+ "aixr-memory",
+]
 
 [[package]]
 name = "aixr-vulkan"

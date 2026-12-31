@@ -1,0 +1,11 @@
+[package]
+name = "aixr-nn"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MeforgersDev/AixrTensor"
+description = "Native CPU neural-network modules, mini-batch training and bounded checkpoints"
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+aixr-autograd = { path = "../aixr-autograd" }
