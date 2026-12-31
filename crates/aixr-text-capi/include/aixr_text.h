@@ -56,7 +56,7 @@ typedef struct {
 } aixr_text_usage;
 aixr_text_code aixr_text_default_queue_limits(aixr_text_queue_limits *out);
 aixr_text_code aixr_text_model_open_scheduled(const uint8_t *bytes,size_t len,const aixr_text_limits *limits,const aixr_text_queue_limits *queue,aixr_text_handle *out);
-enum { AIXR_TEXT_FAMILY_CUSTOM=0, AIXR_TEXT_FAMILY_LLAMA_SPM=1, AIXR_TEXT_FAMILY_LLAMA_BPE=2, AIXR_TEXT_FAMILY_QWEN2_BPE=3 };
+enum { AIXR_TEXT_FAMILY_CUSTOM=0, AIXR_TEXT_FAMILY_LLAMA_SPM=1, AIXR_TEXT_FAMILY_LLAMA_BPE=2, AIXR_TEXT_FAMILY_QWEN2_BPE=3, AIXR_TEXT_FAMILY_QWEN3_BPE=4, AIXR_TEXT_FAMILY_GEMMA_SPM=5, AIXR_TEXT_FAMILY_GEMMA_SPM_FP16_GELU=6 };
 /* Explicit family selection; no fallback to another model/tokenizer dialect. */
 aixr_text_code aixr_text_model_open_family(const uint8_t *bytes,size_t len,uint32_t family,const aixr_text_limits *limits,const aixr_text_queue_limits *queue,aixr_text_handle *out);
 /* One native generation step from the FIFO runnable queue. Empty queue:

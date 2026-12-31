@@ -187,10 +187,73 @@ pub struct VulkanContextStats {
     pub cumulative: VulkanCounters,
     pub cache: VulkanCacheTrace,
 }
+/// Explicit complete native fence-DAG limits. This opt-in never falls back to
+/// the synchronous Vulkan route or CPU; unsupported lowering is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeFenceLimits {
+    pub max_events: usize,
+    pub max_pending_submissions: usize,
+    pub max_retained_readback_bytes: u64,
+}
+impl Default for NativeFenceLimits {
+    fn default() -> Self {
+        Self {
+            max_events: 256,
+            max_pending_submissions: 32,
+            max_retained_readback_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+impl NativeFenceLimits {
+    pub(crate) fn validate(self) -> Result<()> {
+        if self.max_events == 0
+            || self.max_pending_submissions == 0
+            || self.max_pending_submissions > self.max_events
+        {
+            return Err(Error::InvalidConfig("invalid native fence limits"));
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeFenceCounters {
+    pub submissions: u64,
+    pub dispatches_submitted: u64,
+    pub fences_completed: u64,
+    pub fences_failed: u64,
+    pub fence_polls: u64,
+    pub fence_waits: u64,
+    pub fence_not_ready: u64,
+    pub unobserved_submissions: usize,
+    pub peak_unobserved_submissions: usize,
+    pub live_events: usize,
+    pub released_events: u64,
+    pub retained_readback_bytes: u64,
+    pub peak_retained_readback_bytes: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeFenceEvent {
+    pub event: u64,
+    pub role: &'static str,
+    pub value: String,
+    pub operation: &'static str,
+    pub dependencies: Vec<u64>,
+    pub native_submission: bool,
+    pub validation_readback: bool,
+    pub elements: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeFenceTrace {
+    pub issue_mode: &'static str,
+    pub submitted: NativeFenceCounters,
+    pub completed: NativeFenceCounters,
+    pub events: Vec<NativeFenceEvent>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulkanExecutionTrace {
     pub context_index: usize,
     pub context_job_id: u64,
+    pub native_fence: Option<NativeFenceTrace>,
     pub context_terminal: bool,
     pub before: VulkanCounters,
     pub after: VulkanCounters,

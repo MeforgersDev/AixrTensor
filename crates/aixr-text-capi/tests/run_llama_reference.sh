@@ -20,3 +20,7 @@ cargo run --locked --release -p aixr-model-loader --example create_bpe_fixture -
 cargo run --locked --release -p aixr-model-loader --example create_bpe_fixture -- "$tmp/qwen-bpe.gguf" qwen2
 "$tmp/harness" "$tmp/llama-bpe.gguf" 2
 "$tmp/harness" "$tmp/qwen-bpe.gguf" 3
+cargo run --locked --release -p aixr-model-loader --example create_explicit_family_fixture -- "$tmp/qwen3.gguf" qwen3 tied text
+cargo run --locked --release -p aixr-model-loader --example create_explicit_family_fixture -- "$tmp/gemma.gguf" gemma tied text
+"$tmp/harness" "$tmp/qwen3.gguf" 4
+"$tmp/harness" "$tmp/gemma.gguf" 6

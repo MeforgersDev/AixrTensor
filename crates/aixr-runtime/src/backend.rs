@@ -47,7 +47,13 @@ pub(crate) trait GraphBackend: Send + Sync {
         limits: &Limits,
         _owner: Option<crate::SessionId>,
         _cancel: &JobCancellation,
+        native_fence: Option<crate::NativeFenceLimits>,
     ) -> Result<DispatchOutcome> {
+        if native_fence.is_some() {
+            return Err(Error::UnsupportedDevice(
+                "native fence mode requires Vulkan".into(),
+            ));
+        }
         Ok(DispatchOutcome {
             cpu_arena: None,
             report: Some(self.dispatch(graph, inputs, limits)?),
@@ -64,6 +70,7 @@ pub(crate) trait GraphBackend: Send + Sync {
         &self,
         _graph: &aixr_typed_graph::ValidatedGraph,
         _max_resident_bytes: u64,
+        _native_fence: Option<crate::NativeFenceLimits>,
     ) -> Result<u64> {
         Err(Error::UnsupportedDevice("not a typed Vulkan device".into()))
     }
@@ -74,6 +81,7 @@ pub(crate) trait GraphBackend: Send + Sync {
         _external: &aixr_typed_graph::TensorSet,
         _max_resident_bytes: u64,
         _cancel: &aixr_typed_graph::CancellationToken,
+        _native_fence: Option<crate::NativeFenceLimits>,
     ) -> Result<(aixr_typed_graph::ExecutionReport, crate::TypedVulkanTrace)> {
         Err(Error::UnsupportedDevice("not a typed Vulkan device".into()))
     }
@@ -368,7 +376,7 @@ impl NativeVulkan {
 #[cfg(feature = "vulkan")]
 impl GraphBackend for NativeVulkan {
     fn dispatch(&self, graph: &Graph, inputs: &TensorSet, limits: &Limits) -> Result<RunReport> {
-        let r = self.dispatch_job(graph, inputs, limits, None, &JobCancellation::new())?;
+        let r = self.dispatch_job(graph, inputs, limits, None, &JobCancellation::new(), None)?;
         if let Some(e) = r.failure {
             return Err(e);
         }
@@ -385,6 +393,7 @@ impl GraphBackend for NativeVulkan {
         limits: &Limits,
         _owner: Option<crate::SessionId>,
         cancel: &JobCancellation,
+        native_fence: Option<crate::NativeFenceLimits>,
     ) -> Result<DispatchOutcome> {
         use aixr_graph::vulkan::{JobStatus, SessionState};
         let Some(lease) = self.acquire(|| cancel.requested())? else {
@@ -396,13 +405,27 @@ impl GraphBackend for NativeVulkan {
                 cancelled: true,
             });
         };
-        let job = self.contexts[lease.index]
-            .run(graph, inputs, limits, &cancel.token)
-            .map_err(graph_error)?;
+        let context = &self.contexts[lease.index];
+        let job = match native_fence {
+            Some(c) => context.run_native_fence(
+                graph,
+                inputs,
+                limits,
+                &cancel.token,
+                aixr_vulkan::AsyncLimits {
+                    max_events: c.max_events,
+                    max_pending_submissions: c.max_pending_submissions,
+                    max_retained_readback_bytes: c.max_retained_readback_bytes,
+                },
+            ),
+            None => context.run(graph, inputs, limits, &cancel.token),
+        }
+        .map_err(graph_error)?;
         if let Some(report) = &job.report {
             self.verify_report(report)?;
         }
         let trace = job.counters_delta.map(|d| VulkanExecutionTrace {
+            native_fence: job.native_fence.map(native_fence_trace),
             context_index: lease.index,
             context_job_id: job.id,
             context_terminal: job.state_after == SessionState::Terminal,
@@ -461,15 +484,20 @@ impl GraphBackend for NativeVulkan {
         &self,
         graph: &aixr_typed_graph::ValidatedGraph,
         max_resident_bytes: u64,
+        native_fence: Option<crate::NativeFenceLimits>,
     ) -> Result<u64> {
         // Every registered context shares adapter identity and device
         // capabilities. Validate each, so a terminal context cannot be
         // silently treated as ready during new session admission.
         let mut estimate = None;
         for context in &self.contexts {
-            let n = context
-                .validate_typed(graph, max_resident_bytes)
-                .map_err(graph_error)?;
+            let n = match native_fence {
+                Some(c) => {
+                    context.validate_typed_native_fence(graph, max_resident_bytes, fence_limits(c))
+                }
+                None => context.validate_typed(graph, max_resident_bytes),
+            }
+            .map_err(graph_error)?;
             if estimate.is_some_and(|v| v != n) {
                 return Err(Error::Internal(
                     "registered typed contexts disagree on preflight",
@@ -485,13 +513,23 @@ impl GraphBackend for NativeVulkan {
         external: &aixr_typed_graph::TensorSet,
         max_resident_bytes: u64,
         cancel: &aixr_typed_graph::CancellationToken,
+        native_fence: Option<crate::NativeFenceLimits>,
     ) -> Result<(aixr_typed_graph::ExecutionReport, crate::TypedVulkanTrace)> {
         let lease = self
             .acquire(|| cancel.is_cancelled())?
             .ok_or_else(|| Error::GraphExecution("typed Vulkan cancelled".into()))?;
-        let (id, report) = self.contexts[lease.index]
-            .run_typed(graph, external, max_resident_bytes, cancel)
-            .map_err(graph_error)?;
+        let context = &self.contexts[lease.index];
+        let (id, report) = match native_fence {
+            Some(c) => context.run_typed_native_fence(
+                graph,
+                external,
+                max_resident_bytes,
+                cancel,
+                fence_limits(c),
+            ),
+            None => context.run_typed(graph, external, max_resident_bytes, cancel),
+        }
+        .map_err(graph_error)?;
         if report.fallback_used
             || report.device != "vulkan:typed_native"
             || report.adapter_name != self.adapter.name
@@ -503,6 +541,7 @@ impl GraphBackend for NativeVulkan {
             ));
         }
         let trace = crate::TypedVulkanTrace {
+            native_fence: report.native_fence.map(typed_fence_trace),
             adapter: self.adapter.clone(),
             context_index: lease.index,
             context_job_id: id,
@@ -611,5 +650,102 @@ impl GraphBackend for NativeVulkan {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(feature = "vulkan")]
+fn native_fence_trace(
+    s: aixr_graph::vulkan::native_async::NativeFenceEvidence,
+) -> crate::NativeFenceTrace {
+    fn counter(
+        s: aixr_graph::vulkan::native_async::NativeGraphStatistics,
+    ) -> crate::NativeFenceCounters {
+        crate::NativeFenceCounters {
+            submissions: s.native_submissions,
+            dispatches_submitted: s.native_dispatches_submitted,
+            fences_completed: s.native_fences_completed,
+            fences_failed: s.native_fences_failed,
+            fence_polls: s.fence_polls,
+            fence_waits: s.fence_waits,
+            fence_not_ready: s.fence_not_ready,
+            unobserved_submissions: s.unobserved_submissions,
+            peak_unobserved_submissions: s.peak_unobserved_submissions,
+            live_events: s.live_events,
+            released_events: s.released_events,
+            retained_readback_bytes: s.retained_readback_bytes,
+            peak_retained_readback_bytes: s.peak_retained_readback_bytes,
+        }
+    }
+    crate::NativeFenceTrace {
+        issue_mode: s.issue_mode,
+        submitted: counter(s.submitted),
+        completed: counter(s.completed),
+        events: s
+            .events
+            .into_iter()
+            .map(|e| crate::NativeFenceEvent {
+                event: e.event,
+                role: e.role,
+                value: e.value,
+                operation: e.operation,
+                dependencies: e.dependencies,
+                native_submission: e.native_submission,
+                validation_readback: false,
+                elements: e.elements,
+            })
+            .collect(),
+    }
+}
+
+#[cfg(feature = "vulkan")]
+fn fence_limits(c: crate::NativeFenceLimits) -> aixr_vulkan::AsyncLimits {
+    aixr_vulkan::AsyncLimits {
+        max_events: c.max_events,
+        max_pending_submissions: c.max_pending_submissions,
+        max_retained_readback_bytes: c.max_retained_readback_bytes,
+    }
+}
+#[cfg(feature = "vulkan")]
+fn typed_fence_trace(s: aixr_typed_graph::TypedFenceEvidence) -> crate::NativeFenceTrace {
+    fn counter(s: aixr_typed_graph::TypedFenceStatistics) -> crate::NativeFenceCounters {
+        crate::NativeFenceCounters {
+            submissions: s.native_submissions,
+            dispatches_submitted: s.native_dispatches_submitted,
+            fences_completed: s.native_fences_completed,
+            fences_failed: s.native_fences_failed,
+            fence_polls: s.fence_polls,
+            fence_waits: s.fence_waits,
+            fence_not_ready: s.fence_not_ready,
+            unobserved_submissions: s.unobserved_submissions,
+            peak_unobserved_submissions: s.peak_unobserved_submissions,
+            live_events: s.live_events,
+            released_events: s.released_events,
+            retained_readback_bytes: s.retained_readback_bytes,
+            peak_retained_readback_bytes: s.peak_retained_readback_bytes,
+        }
+    }
+    crate::NativeFenceTrace {
+        issue_mode: "complete_without_waits",
+        submitted: counter(s.submitted),
+        completed: counter(s.completed),
+        events: s
+            .events
+            .into_iter()
+            .map(|e| crate::NativeFenceEvent {
+                event: e.event,
+                role: e.role,
+                value: e.value,
+                operation: e.operation,
+                dependencies: e.dependencies,
+                native_submission: e.native_submission,
+                validation_readback: e.validation_readback,
+                // Preflight checked shape products. Zero axes yield zero.
+                elements: if e.shape.contains(&0) {
+                    0
+                } else {
+                    e.shape.iter().product()
+                },
+            })
+            .collect(),
     }
 }

@@ -71,6 +71,10 @@ dependencies = [
  "aixr-core",
  "aixr-precision",
  "aixr-quant",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -120,6 +124,8 @@ version = "0.1.0"
 dependencies = [
  "aixr-core",
  "aixr-runtime",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -134,6 +140,7 @@ name = "aixr-gguf"
 version = "0.1.0"
 dependencies = [
  "aixr-precision",
+ "memmap2",
 ]
 
 [[package]]
@@ -170,6 +177,7 @@ name = "aixr-graph-grad"
 version = "0.1.0"
 dependencies = [
  "aixr-autograd",
+ "aixr-collective",
  "aixr-core",
  "aixr-graph",
  "aixr-nn",
@@ -205,6 +213,9 @@ dependencies = [
 [[package]]
 name = "aixr-memory"
 version = "0.1.0"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "aixr-model-loader"
@@ -227,6 +238,8 @@ name = "aixr-onnx"
 version = "0.1.0"
 dependencies = [
  "aixr-graph",
+ "aixr-typed-graph",
+ "serde",
  "serde_json",
 ]
 
@@ -296,6 +309,7 @@ name = "aixr-runtime"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-cpu-opt",
  "aixr-execution-plan",
  "aixr-graph",
  "aixr-memory",
@@ -523,6 +537,15 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "memmap2"
+version = "0.9.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "843a98750cd611cc2965a8213b53b43e715f13c37a9e096c6408e69990961db7"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "proc-macro2"

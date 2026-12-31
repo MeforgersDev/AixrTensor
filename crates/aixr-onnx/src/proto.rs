@@ -123,7 +123,7 @@ fn value_type(bytes: &[u8], limits: &Limits) -> Result<Spec> {
     }
     required(ty, "tensor_type")
 }
-fn metadata(bytes: &[u8]) -> Result<String> {
+pub(crate) fn metadata(bytes: &[u8]) -> Result<String> {
     let (mut key, mut value) = (None, None);
     let mut r = Reader::new(bytes);
     while let Some((f, w)) = r.next()? {
@@ -139,7 +139,7 @@ fn metadata(bytes: &[u8]) -> Result<String> {
     }
     Ok(key.to_owned())
 }
-fn add_metadata(keys: &mut BTreeSet<String>, w: Wire<'_>) -> Result<()> {
+pub(crate) fn add_metadata(keys: &mut BTreeSet<String>, w: Wire<'_>) -> Result<()> {
     if keys.len() >= 1024 || !keys.insert(metadata(w.bytes()?)?) {
         return Err(invalid("metadata count limit or duplicate key"));
     }
@@ -397,7 +397,7 @@ fn graph(bytes: &[u8], limits: &Limits) -> Result<Model> {
     }
     Ok(out)
 }
-fn opset(bytes: &[u8]) -> Result<i64> {
+pub(crate) fn opset(bytes: &[u8]) -> Result<i64> {
     let mut r = Reader::new(bytes);
     let (mut version, mut domain) = (None, None);
     while let Some((f, w)) = r.next()? {

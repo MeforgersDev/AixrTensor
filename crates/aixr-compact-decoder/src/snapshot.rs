@@ -30,17 +30,17 @@ impl Session<'_, '_> {
         out.extend(self.model.fingerprint);
         out.extend(u64size(self.position)?);
         out.extend(u64size(self.cache.len())?);
-        let width = self.model.config.kv_width()?;
+        let width = self.model.kv_width()?;
         out.extend(u64size(width)?);
         for cache in &self.cache {
-            let elems = mul(self.position, width)?;
-            if cache.keys.len() != elems || cache.values.len() != elems {
+            if cache.visible() != self.position {
                 return Err(Error::Snapshot("cache size"));
             }
-            finite(&cache.keys)?;
-            finite(&cache.values)?;
-            for &x in cache.keys.iter().chain(&cache.values) {
-                out.extend(x.to_le_bytes());
+            for row in cache.keys(width).chain(cache.values(width)) {
+                finite(row)?;
+                for &x in row {
+                    out.extend(x.to_le_bytes());
+                }
             }
         }
         let hash = Sha256::digest(&out);
@@ -67,7 +67,7 @@ impl<'a> Model<'a> {
         let width = read_size(bytes, 56)?;
         if position > self.config.max_sequence
             || layers != self.config.layers
-            || width != self.config.kv_width()?
+            || width != self.kv_width()?
         {
             return Err(Error::Snapshot("geometry"));
         }
@@ -86,25 +86,32 @@ impl<'a> Model<'a> {
             .try_reserve_exact(layers)
             .map_err(|_| Error::Allocation)?;
         let mut cursor = HEADER;
-        let mut vector = || -> Result<Vec<f32>> {
-            let mut out = Vec::new();
-            out.try_reserve_exact(per).map_err(|_| Error::Allocation)?;
-            let end = add(cursor, mul(per, 4)?)?;
-            for word in bytes[cursor..end].as_chunks::<4>().0 {
-                let x = f32::from_le_bytes(*word);
-                if !x.is_finite() {
-                    return Err(Error::Nonfinite);
-                }
-                out.push(x);
-            }
-            cursor = end;
-            Ok(out)
-        };
+        let plane_bytes = mul(per, 4)?;
+        let row_bytes = mul(width, 4)?;
         for _ in 0..layers {
-            cache.push(Cache {
-                keys: vector()?,
-                values: vector()?,
-            });
+            let keys = &bytes[cursor..add(cursor, plane_bytes)?];
+            cursor = add(cursor, plane_bytes)?;
+            let values = &bytes[cursor..add(cursor, plane_bytes)?];
+            cursor = add(cursor, plane_bytes)?;
+            let mut layer = Cache::empty();
+            layer.reserve_tokens(position)?;
+            let mut krow = crate::zeros(width)?;
+            let mut vrow = crate::zeros(width)?;
+            for (k, v) in keys
+                .chunks_exact(row_bytes)
+                .zip(values.chunks_exact(row_bytes))
+            {
+                for (value, word) in krow.iter_mut().zip(k.as_chunks::<4>().0) {
+                    *value = f32::from_le_bytes(*word);
+                }
+                for (value, word) in vrow.iter_mut().zip(v.as_chunks::<4>().0) {
+                    *value = f32::from_le_bytes(*word);
+                }
+                finite(&krow)?;
+                finite(&vrow)?;
+                layer.append(&krow, &vrow, width, self.config.max_sequence)?;
+            }
+            cache.push(layer);
         }
         Ok(Session {
             model: self,

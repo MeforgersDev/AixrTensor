@@ -8,6 +8,7 @@ description = "Native CPU graph queue, resource sessions and bounded host stagin
 
 [dependencies]
 aixr-execution-plan = { path = "../aixr-execution-plan" }
+aixr-cpu-opt = { path = "../aixr-cpu-opt" }
 serde_json = "1"
 aixr-core = { path = "../aixr-core" }
 aixr-typed-graph = { path = "../aixr-typed-graph" }

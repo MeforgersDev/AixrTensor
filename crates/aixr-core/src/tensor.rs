@@ -155,6 +155,32 @@ impl Tensor {
         self.storage.shared_with(&other.storage)
     }
 
+    /// Sum the represented backing lengths of distinct live allocations.
+    /// Views and aliased handles are counted only once; allocator capacity,
+    /// Arc bookkeeping, other allocations, and process RSS are not included.
+    /// Internal identities are used only while the input borrows are live.
+    pub fn unique_storage_bytes<'a>(
+        tensors: impl IntoIterator<Item = &'a Tensor>,
+    ) -> Result<usize> {
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = 0usize;
+        for tensor in tensors {
+            let identity = match &tensor.storage {
+                Storage::F32(values) => (DType::F32, Arc::as_ptr(values).cast::<()>()),
+                Storage::F64(values) => (DType::F64, Arc::as_ptr(values).cast::<()>()),
+            };
+            if !seen.contains(&identity) {
+                seen.try_reserve(1)
+                    .map_err(|_| Error::Allocation("storage measurement identities".into()))?;
+                seen.insert(identity);
+                bytes = bytes
+                    .checked_add(tensor.storage_bytes())
+                    .ok_or(Error::Overflow)?;
+            }
+        }
+        Ok(bytes)
+    }
+
     /// Obtain an immutable slice only if the logical layout is contiguous
     /// and the physical storage dtype is exactly F32.
     pub fn as_f32_slice(&self) -> Result<Option<&[f32]>> {

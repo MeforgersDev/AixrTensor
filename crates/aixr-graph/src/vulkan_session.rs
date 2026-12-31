@@ -136,6 +136,8 @@ pub struct SessionJob {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suballocation: Option<SuballocationJobTrace>,
     pub cache: CacheReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_fence: Option<super::native_async::NativeFenceEvidence>,
 }
 #[derive(Debug, Serialize)]
 pub struct SessionStatistics {
@@ -643,6 +645,24 @@ impl VulkanGraphSession {
             .map_err(|e| E::Unsupported(e.to_string()))
     }
 
+    /// Strict native signed fence admission on the registered context.
+    pub fn validate_typed_native_fence(
+        &self,
+        graph: &aixr_typed_graph::ValidatedGraph,
+        max_resident_bytes: u64,
+        limits: aixr_vulkan::AsyncLimits,
+    ) -> Result<u64> {
+        let inner = self.lock()?;
+        if let Some(reason) = &inner.terminal_reason {
+            return Err(E::Execution {
+                node: "Vulkan session terminal".into(),
+                detail: reason.clone(),
+            });
+        }
+        aixr_typed_graph::validate_vulkan_fence(graph, &inner.backend, max_resident_bytes, limits)
+            .map_err(|e| E::Unsupported(e.to_string()))
+    }
+
     /// Execute strict integer/Boolean tensors in the same serialized logical
     /// context and physical memory ledger used for floating graphs. The
     /// backend and its native storage cannot escape this lock. Cancellation
@@ -653,6 +673,26 @@ impl VulkanGraphSession {
         external: &aixr_typed_graph::TensorSet,
         max_resident_bytes: u64,
         cancel: &aixr_typed_graph::CancellationToken,
+    ) -> Result<(u64, aixr_typed_graph::TypedVulkanReport)> {
+        self.run_typed_mode(graph, external, max_resident_bytes, cancel, None)
+    }
+    pub fn run_typed_native_fence(
+        &self,
+        graph: &aixr_typed_graph::ValidatedGraph,
+        external: &aixr_typed_graph::TensorSet,
+        max_resident_bytes: u64,
+        cancel: &aixr_typed_graph::CancellationToken,
+        limits: aixr_vulkan::AsyncLimits,
+    ) -> Result<(u64, aixr_typed_graph::TypedVulkanReport)> {
+        self.run_typed_mode(graph, external, max_resident_bytes, cancel, Some(limits))
+    }
+    fn run_typed_mode(
+        &self,
+        graph: &aixr_typed_graph::ValidatedGraph,
+        external: &aixr_typed_graph::TensorSet,
+        max_resident_bytes: u64,
+        cancel: &aixr_typed_graph::CancellationToken,
+        native_fence: Option<aixr_vulkan::AsyncLimits>,
     ) -> Result<(u64, aixr_typed_graph::TypedVulkanReport)> {
         let mut inner = self.lock()?;
         if let Some(reason) = &inner.terminal_reason {
@@ -677,13 +717,23 @@ impl VulkanGraphSession {
             .checked_add(1)
             .ok_or_else(|| E::Limit("session job sequence overflow".into()))?;
         let id = inner.jobs_started;
-        let result = aixr_typed_graph::execute_vulkan_cancelled(
-            graph,
-            external,
-            &inner.backend,
-            max_resident_bytes,
-            cancel,
-        );
+        let result = match native_fence {
+            Some(limits) => aixr_typed_graph::execute_vulkan_fence(
+                graph,
+                external,
+                &inner.backend,
+                max_resident_bytes,
+                limits,
+                cancel,
+            ),
+            None => aixr_typed_graph::execute_vulkan_cancelled(
+                graph,
+                external,
+                &inner.backend,
+                max_resident_bytes,
+                cancel,
+            ),
+        };
         if let Err(error) = inner.backend.check_health() {
             inner.terminal_reason = Some(error.to_string());
             inner.cache.clear();
@@ -728,6 +778,31 @@ impl VulkanGraphSession {
         limits: &Limits,
         token: &CancellationToken,
     ) -> Result<SessionJob> {
+        self.run_mode(graph, external, limits, token, None)
+    }
+
+    /// Opt-in native fence DAG on this exact persistent registered context.
+    /// All supported commands are issued without intermediate host waits;
+    /// context ownership persists until native completion/drain.
+    pub fn run_native_fence(
+        &self,
+        graph: &Graph,
+        external: &TensorSet,
+        limits: &Limits,
+        token: &CancellationToken,
+        async_limits: aixr_vulkan::AsyncLimits,
+    ) -> Result<SessionJob> {
+        self.run_mode(graph, external, limits, token, Some(async_limits))
+    }
+
+    fn run_mode(
+        &self,
+        graph: &Graph,
+        external: &TensorSet,
+        limits: &Limits,
+        token: &CancellationToken,
+        async_limits: Option<aixr_vulkan::AsyncLimits>,
+    ) -> Result<SessionJob> {
         let mut inner = self.lock()?;
         if let Some(reason) = &inner.terminal_reason {
             return Err(E::Execution {
@@ -768,11 +843,64 @@ impl VulkanGraphSession {
             observed_cancel: false,
             report: CacheReport::default(),
         };
+        let mut native_fence = None;
         let result = (|| {
             hooks.check_cancel()?;
-            let prepared = prepare(graph, external, limits)?;
-            hooks.check_cancel()?;
-            execute_prepared(graph, prepared, backend, device, start, &mut hooks)
+            if let Some(async_limits) = async_limits {
+                use super::native_async::{submit_native_graph, NativeGraphStatus};
+                let mut job = submit_native_graph(backend, graph, external, limits, async_limits)?;
+                loop {
+                    if token.is_cancelled() && !hooks.observed_cancel {
+                        hooks.observed_cancel = true;
+                        job.cancel()?;
+                    }
+                    let status = job.wait(std::time::Duration::from_millis(2))?;
+                    if matches!(
+                        status,
+                        NativeGraphStatus::Ready
+                            | NativeGraphStatus::Failed
+                            | NativeGraphStatus::Cancelled
+                    ) {
+                        break;
+                    }
+                }
+                // Handle cancellation between the final fence and publication.
+                if token.is_cancelled() && !hooks.observed_cancel {
+                    hooks.observed_cancel = true;
+                    job.cancel()?;
+                }
+                native_fence = Some(job.evidence());
+                let native = job.report()?;
+                let snapshot = StatsSnapshot::from(backend.stats()).checked_delta(before)?;
+                // Per-node host or GPU duration is not observed in the
+                // batched native fence route. Preserve exact DAG events in
+                // native_fence rather than fabricate node elapsed fields.
+                Ok(RunReport {
+                    schema_version: 1,
+                    device,
+                    fallback_used: false,
+                    vulkan: Some(crate::execute::VulkanReport {
+                        adapter: native.adapter,
+                        dispatches: snapshot.dispatches,
+                        tensor_upload_bytes: snapshot.tensor_upload_bytes,
+                        parameter_upload_bytes: snapshot.parameter_upload_bytes,
+                        download_bytes: snapshot.download_bytes,
+                        mask_upload_bytes: 0,
+                        index_upload_bytes: 0,
+                        validation_download_bytes: snapshot.validation_download_bytes,
+                        submissions: snapshot.submissions,
+                        host_submit_wait_ns: snapshot.host_submit_wait_ns,
+                    }),
+                    validation: native.validation,
+                    outputs: native.output,
+                    trace: Vec::new(),
+                    elapsed_ns: start.elapsed().as_nanos(),
+                })
+            } else {
+                let prepared = prepare(graph, external, limits)?;
+                hooks.check_cancel()?;
+                execute_prepared(graph, prepared, backend, device, start, &mut hooks)
+            }
         })();
         let observed_cancel = hooks.observed_cancel;
         let mut cache_report = hooks.finish_cache();
@@ -896,6 +1024,7 @@ impl VulkanGraphSession {
             device_pool,
             suballocation,
             cache: cache_report,
+            native_fence,
         })
     }
 }

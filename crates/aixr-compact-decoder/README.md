@@ -139,3 +139,34 @@ the native cache without running projections or prefill. This is a trusted
 data-only snapshot, not an authentication mechanism. It does not store token
 history or prior logits; text sessions have an explicit combined native-state
 format.
+
+## Explicit-head standard models, numbered shards and resident CPU paging
+
+The native compact loader adds original Gemma (not Gemma2/3/4) and dense
+Qwen3 token-ID subsets with explicit head dimensions, split-half rotary,
+family-specific activation/normalization and tied output rules.
+`load_gemma` uses native FP32 GELU; opt in to
+`with_gemma_fp16_gelu()` for the binary16 GELU rounding of pinned GGML's
+CPU table. The different policy has a different snapshot identity.
+`load_qwen3` requires Q/K head norm tensors and validates geometry before
+loading any weights. No arbitrary checkpoint compatibility is inferred.
+
+`load_shards` consumes an exact ordered numbered GGUF set using borrowed
+per-file payloads, not a concatenated copy. For immutable caller-owned
+files, `aixr_gguf::MappedFiles::open_immutable` offers bounded read-only
+mappings under an explicit unsafe immutability contract. Prefer owned reads
+for untrusted/mutable files. See the `decode_shards` example.
+
+A session's native F32 CPU KV cache consists of 16-token reference-counted
+pages. Fork is no-replay, with COW for partial tails; rewind exposes only
+the committed prefix. `page_report` separates logical payload from
+retained backing. `PrefixStore` performs exact model-bound longest-prefix
+reuse with bounded RAM LRU and optional private disk spill of native
+snapshots; checksum integrity is not authentication. No external adapter
+is accepted, and scratch files are not a portable/persistent model cache.
+
+`Model::append_batch` executes actual ragged native projections over all
+active sequences, packed causal attention scores and isolated native KV
+pages; reports actual dispatch/decode/dot counts, with checked total work
+and transactional rollback across sessions. This is CPU execution, not a
+physical accelerator or multi-model serving performance claim.

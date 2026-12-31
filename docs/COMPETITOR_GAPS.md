@@ -200,3 +200,14 @@ this milestone). Physical hardware qualifications remain separate.
 
 Evidence is linked per row in the qualification record and in
 [W16 milestone](MILESTONE_16.md); related open gates remain explicit.
+
+## W17 qualification
+
+The fixed W15 [qualification record](competitive-audit/qualification.json)
+now has 69 newly satisfied bounded acceptance rows (630 accumulated
+relative-index points of the original 1,354 open points, 46.5%). W17 adds
+36 rows / 424 points; 62 rows / 724 points remain, and 47 more points
+are necessary for the interim half-index milestone. These are overlapping
+engineering acceptance entries, not hours or total competitor parity.
+See [W17 milestone](MILESTONE_17.md) and linked per-row technical evidence.
+The denominator and original criteria have not changed.

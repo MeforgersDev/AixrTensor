@@ -24,6 +24,7 @@ pub(crate) struct VulkanExecutor {
     reservation: LogicalReservation,
     backend: Arc<dyn GraphBackend>,
     max_resident_bytes: u64,
+    native_fence: Option<crate::NativeFenceLimits>,
     admitted_resident_bytes: u64,
     stats: Mutex<SessionStats>,
 }
@@ -40,6 +41,7 @@ impl TypedExecutor {
         config: SessionConfig,
         backend: Arc<dyn GraphBackend>,
         max_resident_bytes: u64,
+        native_fence: Option<crate::NativeFenceLimits>,
     ) -> Result<Self> {
         let reservation = aixr_typed_graph::reservation(&graph)
             .map_err(|e| Error::GraphValidation(e.to_string()))?;
@@ -48,13 +50,15 @@ impl TypedExecutor {
         {
             return Err(Error::InvalidConfig("typed Vulkan session job/byte limits"));
         }
-        let admitted_resident_bytes = backend.typed_preflight(&graph, max_resident_bytes)?;
+        let admitted_resident_bytes =
+            backend.typed_preflight(&graph, max_resident_bytes, native_fence)?;
         Ok(Self::Vulkan(VulkanExecutor {
             graph,
             config,
             reservation,
             backend,
             max_resident_bytes,
+            native_fence,
             admitted_resident_bytes,
             stats: Mutex::default(),
         }))
@@ -164,9 +168,13 @@ impl VulkanExecutor {
             bytes,
             outcome: Outcome::Failure,
         };
-        let result =
-            self.backend
-                .dispatch_typed(&self.graph, &external, self.max_resident_bytes, cancel);
+        let result = self.backend.dispatch_typed(
+            &self.graph,
+            &external,
+            self.max_resident_bytes,
+            cancel,
+            self.native_fence,
+        );
         drop(external);
         if cancel.is_cancelled() {
             permit.outcome = Outcome::Cancelled;

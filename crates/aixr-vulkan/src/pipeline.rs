@@ -25,6 +25,7 @@ pub(crate) enum Kernel {
     TypedWords,
     TypedI64,
     TypedReduce,
+    TypedScatter,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -50,11 +51,12 @@ impl Kernel {
             Self::TypedWords => include_bytes!("../shaders/spv/typed_words.comp.spv"),
             Self::TypedI64 => include_bytes!("../shaders/spv/typed_i64.comp.spv"),
             Self::TypedReduce => include_bytes!("../shaders/spv/typed_reduce.comp.spv"),
+            Self::TypedScatter => include_bytes!("../shaders/spv/typed_scatter.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {
         match self {
-            Self::Attention => 6,
+            Self::Attention | Self::TypedScatter => 6,
             Self::QuantizedMatmul => 5,
             Self::ScatterAdd => 5,
             Self::Conv2d => 5,
@@ -322,6 +324,8 @@ mod tests {
             Kernel::Pool2d,
             Kernel::NormRowsAffine,
             Kernel::TypedWords,
+            Kernel::TypedI64,
+            Kernel::TypedScatter,
             Kernel::TypedReduce,
         ] {
             assert!(parse_spirv(kernel.code()).unwrap().len() > 5);

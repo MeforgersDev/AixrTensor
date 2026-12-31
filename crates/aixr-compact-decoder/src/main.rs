@@ -1,13 +1,16 @@
-use aixr_compact_decoder::{load, load_llama, load_qwen2, Limits};
+use aixr_compact_decoder::{load, load_gemma, load_llama, load_qwen2, load_qwen3, Limits};
 use std::io::Read;
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next().ok_or(
-        "usage: aixr-compact-decoder [--llama-token-ids|--qwen2-token-ids] FILE TOKEN [TOKEN...]",
+        "usage: aixr-compact-decoder [--llama-token-ids|--qwen2-token-ids|--qwen3-token-ids|--gemma-token-ids|--gemma-fp16-gelu-token-ids] FILE TOKEN [TOKEN...]",
     )?;
     let standard_llama = first == "--llama-token-ids";
     let standard_qwen2 = first == "--qwen2-token-ids";
-    let path = if standard_llama || standard_qwen2 {
+    let standard_qwen3 = first == "--qwen3-token-ids";
+    let gemma_half = first == "--gemma-fp16-gelu-token-ids";
+    let standard_gemma = first == "--gemma-token-ids" || gemma_half;
+    let path = if standard_llama || standard_qwen2 || standard_qwen3 || standard_gemma {
         args.next().ok_or("missing model file")?
     } else {
         first
@@ -31,7 +34,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if tokens.is_empty() {
         return Err("provide integer token IDs".into());
     }
-    let m = if standard_qwen2 {
+    let m = if standard_qwen3 {
+        load_qwen3(&bytes, &l)?
+    } else if standard_gemma {
+        let model = load_gemma(&bytes, &l)?;
+        if gemma_half {
+            model.with_gemma_fp16_gelu()?
+        } else {
+            model
+        }
+    } else if standard_qwen2 {
         load_qwen2(&bytes, &l)?
     } else if standard_llama {
         load_llama(&bytes, &l)?

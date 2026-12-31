@@ -15,6 +15,7 @@ const LANES: usize = 8;
 pub enum CompressedFormat {
     Float(FloatFormat),
     Symmetric(QuantFormat),
+    AffineU8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -26,13 +27,30 @@ pub enum CompressedLeft<'a> {
         format: FloatFormat,
         bits: &'a [u16],
     },
+    WordsLe {
+        format: FloatFormat,
+        bytes: &'a [u8],
+    },
+    Strided(crate::WeightByteView<'a>),
 }
 
 impl CompressedLeft<'_> {
+    fn is_compact(self) -> bool {
+        match self {
+            Self::Words { .. } | Self::WordsLe { .. } => true,
+            Self::Strided(v) => matches!(v.element(), crate::ViewElement::Compact(_)),
+            Self::F32(_) => false,
+        }
+    }
     fn check(self, count: usize) -> Result<()> {
         let valid = match self {
             Self::F32(bytes) => bytes.len() == mul(count, 4)?,
             Self::Words { bits, .. } => bits.len() == count,
+            Self::WordsLe { bytes, .. } => bytes.len() == mul(count, 2)?,
+            Self::Strided(view) => {
+                view.element() != crate::ViewElement::F64
+                    && mul(view.shape()[0], view.shape()[1])? == count
+            }
         };
         if !valid {
             return Err(CpuError::Shape("compressed left extent".into()));
@@ -49,12 +67,21 @@ impl CompressedLeft<'_> {
                     .expect("validated F32 extent"),
             ),
             Self::Words { format, bits } => format.decode_f32(bits[index]),
+            Self::WordsLe { format, bytes } => {
+                format.decode_f32(u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]))
+            }
+            Self::Strided(view) => view.f32(index),
         }
     }
 }
 
 #[derive(Debug)]
 enum Payload {
+    Affine {
+        codes: Vec<u8>,
+        scales: Vec<f32>,
+        zero_points: Vec<u8>,
+    },
     Float {
         format: FloatFormat,
         words: Vec<u16>,
@@ -231,6 +258,51 @@ impl ResidentCompressedRhs {
         })
     }
 
+    /// Per-channel affine U8 [N,K] source, packed into native column groups.
+    pub fn from_affine(
+        weights: &crate::AffineWeights,
+        budget: usize,
+        policy: KernelPolicy,
+    ) -> Result<Self> {
+        let [n, k] = weights.shape();
+        let lanes = mul(n.div_ceil(LANES), LANES)?;
+        let code_count = mul(lanes, k)?;
+        let meta = mul(lanes, 5)?;
+        if add(code_count, meta)? > budget {
+            return Err(bad("affine pack byte budget"));
+        }
+        let kernel = resolve(policy)?;
+        let mut codes = reserve(code_count, 0u8, budget)?;
+        let mut scales = reserve(lanes, 1f32, budget - codes.capacity())?;
+        let mut zero_points = reserve(
+            lanes,
+            0u8,
+            budget - codes.capacity() - scales.capacity() * 4,
+        )?;
+        for c in 0..n {
+            scales[c] = weights.scales()[c];
+            zero_points[c] = weights.zero_points()[c];
+            for p in 0..k {
+                codes[(c / LANES * k + p) * LANES + c % LANES] = weights.codes()[c * k + p];
+            }
+        }
+        let capacity_bytes = add(
+            codes.capacity(),
+            add(mul(scales.capacity(), 4)?, zero_points.capacity())?,
+        )?;
+        Ok(Self {
+            k,
+            n,
+            kernel,
+            payload: Payload::Affine {
+                codes,
+                scales,
+                zero_points,
+            },
+            capacity_bytes,
+        })
+    }
+
     pub fn shape(&self) -> [usize; 2] {
         [self.k, self.n]
     }
@@ -242,6 +314,7 @@ impl ResidentCompressedRhs {
     }
     pub fn format(&self) -> CompressedFormat {
         match self.payload {
+            Payload::Affine { .. } => CompressedFormat::AffineU8,
             Payload::Float { format, .. } => CompressedFormat::Float(format),
             Payload::Quantized { format, .. } => CompressedFormat::Symmetric(format),
         }
@@ -301,7 +374,7 @@ impl ResidentCompressedRhs {
                     stats.vector_groups += 4;
                     stats.multirow_blocks += 1;
                     stats.decoded_weight_values += LANES * self.k;
-                    if matches!(left, CompressedLeft::Words { .. }) {
+                    if left.is_compact() {
                         stats.compact_left_reads += 4 * self.k;
                     }
                 }
@@ -318,7 +391,7 @@ impl ResidentCompressedRhs {
                         out[p..p + 4].copy_from_slice(&acc.to_le_bytes());
                         stats.scalar_outputs += 1;
                         stats.decoded_weight_values += self.k;
-                        if matches!(left, CompressedLeft::Words { .. }) {
+                        if left.is_compact() {
                             stats.compact_left_reads += self.k;
                         }
                     }
@@ -339,7 +412,7 @@ impl ResidentCompressedRhs {
                 }
                 stats.vector_groups += 1;
                 stats.decoded_weight_values += LANES * self.k;
-                if matches!(left, CompressedLeft::Words { .. }) {
+                if left.is_compact() {
                     stats.compact_left_reads += self.k;
                 }
                 i += LANES;
@@ -355,7 +428,7 @@ impl ResidentCompressedRhs {
             out[dst..dst + 4].copy_from_slice(&acc.to_le_bytes());
             stats.scalar_outputs += 1;
             stats.decoded_weight_values += self.k;
-            if matches!(left, CompressedLeft::Words { .. }) {
+            if left.is_compact() {
                 stats.compact_left_reads += self.k;
             }
             i += 1;
@@ -372,6 +445,14 @@ impl ResidentCompressedRhs {
         let group = col / LANES;
         let lane = col % LANES;
         match &self.payload {
+            Payload::Affine {
+                codes,
+                scales,
+                zero_points,
+            } => {
+                let q = codes[(group * self.k + p) * LANES + lane];
+                scales[col] * f32::from(i16::from(q) - i16::from(zero_points[col]))
+            }
             Payload::Float { format, words } => {
                 format.decode_f32(words[(group * self.k + p) * LANES + lane])
             }
@@ -418,6 +499,20 @@ unsafe fn vector(
             return Err(CpuError::Cancelled);
         }
         let weights = match &rhs.payload {
+            Payload::Affine {
+                codes,
+                scales,
+                zero_points,
+            } => {
+                let raw = unsafe {
+                    _mm_loadl_epi64(codes.as_ptr().add((group * rhs.k + p) * LANES).cast())
+                };
+                let zeros =
+                    unsafe { _mm_loadl_epi64(zero_points.as_ptr().add(group * LANES).cast()) };
+                let q = _mm256_sub_epi32(_mm256_cvtepu8_epi32(raw), _mm256_cvtepu8_epi32(zeros));
+                let scale = unsafe { _mm256_loadu_ps(scales.as_ptr().add(group * LANES)) };
+                _mm256_mul_ps(_mm256_cvtepi32_ps(q), scale)
+            }
             Payload::Float {
                 format: FloatFormat::Bf16,
                 words,

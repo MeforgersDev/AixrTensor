@@ -18,14 +18,23 @@ mod accumulation;
 pub use accumulation::{
     AccumulatedStep, AccumulatingTrainer, AccumulationConfig, AccumulationLimits,
     AccumulationStatistics, BatchSample, BatchSource, DatasetConfig, DatasetLimits, DatasetMetrics,
-    DatasetStep, DatasetTrainer, GraphOptimizer, InMemorySource, JsonLinesLimits, JsonLinesSource,
-    LearningRateSchedule, LossScaleConfig, LossScaleState, ManagedStep, ManagedTrainer, Microbatch,
-    ParameterStorage, PrecisionStatistics, TailPolicy, TrainingCancellation, TrainingPolicy,
+    DatasetStep, DatasetTrainer, DistributedConfig, DistributedStatistics, DistributedStep,
+    GraphOptimizer, InMemorySource, JsonLinesLimits, JsonLinesSource, LearningRateSchedule,
+    LossScaleConfig, LossScaleState, ManagedStep, ManagedTrainer, Microbatch, ParameterStorage,
+    PrecisionStatistics, TailPolicy, TrainingCancellation, TrainingPolicy,
+};
+pub use accumulation::{
+    CheckpointEntry, CheckpointPolicy, CheckpointRanking, CheckpointVault, GroupAlgorithm,
+    GroupSlot, ParameterGroup, WindowConfig, WindowProgress, WindowTrainer,
 };
 mod advanced;
 mod checkpoint;
 mod lowering;
+mod rematerialize;
+pub use accumulation::{HalfAppend, HalfExecutionLimits, HalfStatistics, HalfWindowTrainer};
+pub use accumulation::{WindowDatasetProgress, WindowDatasetTrainer, WindowDatasetUpdate};
 pub use advanced::Expansion;
+pub use rematerialize::{RecomputeConfig, RecomputeStatistics, RecomputedGradients};
 mod trainer;
 pub use trainer::{SgdConfig, Step, Trainer};
 
@@ -34,6 +43,8 @@ pub enum Error {
     Graph(aixr_graph::GraphError),
     Core(aixr_core::Error),
     Json(serde_json::Error),
+    Io(std::io::Error),
+    Collective(aixr_collective::Error),
     Invalid(String),
     Unsupported {
         node: String,
@@ -53,6 +64,11 @@ impl From<aixr_graph::GraphError> for Error {
         Self::Graph(e)
     }
 }
+impl From<aixr_collective::Error> for Error {
+    fn from(e: aixr_collective::Error) -> Self {
+        Self::Collective(e)
+    }
+}
 impl From<aixr_core::Error> for Error {
     fn from(e: aixr_core::Error) -> Self {
         Self::Core(e)
@@ -69,6 +85,8 @@ impl fmt::Display for Error {
             Self::Graph(e) => e.fmt(f),
             Self::Core(e) => e.fmt(f),
             Self::Json(e) => e.fmt(f),
+            Self::Io(e) => e.fmt(f),
+            Self::Collective(e) => e.fmt(f),
             Self::Invalid(s) => write!(f, "graph grad invalid: {s}"),
             Self::Unsupported {
                 node,

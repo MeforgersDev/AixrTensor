@@ -116,17 +116,17 @@ jobs:
           cargo test --locked -p aixr-vulkan --test vulkan_suballocation -- --ignored --test-threads=1 --nocapture
           cargo test --locked -p aixr-vulkan --lib suballocation::tests::actual_native_binding_alignment_and_lease_pressure -- --ignored --test-threads=1 --nocapture
       - name: Native typed integer and Boolean Vulkan words
-        run: cargo test --locked -p aixr-vulkan --test vulkan_typed_words --test vulkan_typed_suballocation --test vulkan_typed_reductions --test vulkan_async --test vulkan_mapped_staging --test vulkan_pressure -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked -p aixr-vulkan --test vulkan_typed_words --test vulkan_typed_suballocation --test vulkan_typed_reductions --test vulkan_async --test vulkan_mapped_staging --test vulkan_pressure --test vulkan_signed_fence --test vulkan_typed_storage -- --ignored --test-threads=1 --nocapture
       - name: Strict typed Vulkan graph native execution
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"
           AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
-        run: cargo test --locked -p aixr-typed-graph --features vulkan --test typed_vulkan --test typed_vulkan_reductions --test typed_vulkan_i64 --test typed_vulkan_matrix_cast --test native_select -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked -p aixr-typed-graph --features vulkan --test typed_vulkan --test typed_vulkan_reductions --test typed_vulkan_i64 --test typed_vulkan_matrix_cast --test typed_vulkan_storage --test native_select -- --ignored --test-threads=1 --nocapture
       - name: Native Vulkan elementwise and spatial graph lowering
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"
           AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
-        run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_spatial_graph --test vulkan_affine_graph --test vulkan_matmul_broadcast --test native_async_graph -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_spatial_graph --test vulkan_affine_graph --test vulkan_matmul_broadcast --test native_async_graph --test native_fence_liveness -- --ignored --test-threads=1 --nocapture
       - name: Explicit heterogeneous pipeline and partition
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"
@@ -160,7 +160,8 @@ jobs:
           AIXR_VULKAN_TEST_DEVICE: "0"
           AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
         run: |
-          cargo test --locked -p aixr-runtime --features vulkan --test vulkan_runtime --test typed_vulkan_runtime -- --ignored --test-threads=1 --nocapture
+          cargo test --locked -p aixr-runtime --features vulkan --test vulkan_runtime --test typed_vulkan_runtime --test native_fence_runtime -- --ignored --test-threads=1 --nocapture
           UUID="$(cargo run --locked --quiet -p aixr-graph --features vulkan --bin aixr -- devices --json | jq -er ' .[] | select(.id == "vulkan:0" and .adapter.kind == "SoftwareCpu") | .adapter.uuid ')"
           test "${#UUID}" -eq 32
           AIXR_TYPED_VULKAN_TEST_UUID="$UUID" sh crates/aixr-runtime-capi/tests/run_typed_vulkan_c.sh debug
+          AIXR_TYPED_VULKAN_TEST_UUID="$UUID" sh crates/aixr-runtime-capi/tests/run_native_fence_c.sh debug

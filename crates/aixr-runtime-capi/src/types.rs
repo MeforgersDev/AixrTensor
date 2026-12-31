@@ -232,17 +232,27 @@ impl TryFrom<&rt::EventStatus> for JobInfo {
             rt::JobPhase::Cancelled => (CANCELLED, 0, OK),
         };
         let t = &s.trace;
-        if !matches!(
-            t.requested_backend,
-            "aixr-core native CPU" | "aixr-execution-plan native CPU arena"
-        ) || t.requested_adapter.is_some()
-            || t.vulkan.is_some()
-        {
-            return Err(err(INTERNAL, "unexpected non-CPU runtime event"));
-        }
+        let backend = if let Some(adapter) = &t.requested_adapter {
+            if adapter.physical_gpu {
+                2
+            } else if adapter.software_cpu {
+                3
+            } else {
+                return Err(err(INTERNAL, "unexpected runtime adapter kind"));
+            }
+        } else {
+            if !matches!(
+                t.requested_backend,
+                "aixr-core native CPU" | "aixr-execution-plan native CPU arena"
+            ) || t.vulkan.is_some()
+            {
+                return Err(err(INTERNAL, "unexpected runtime event backend"));
+            }
+            CPU
+        };
         Ok(Self {
             phase,
-            backend: CPU,
+            backend,
             failure_status,
             output_count,
             node_count: t.nodes.len(),

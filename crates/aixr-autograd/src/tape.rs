@@ -175,6 +175,16 @@ impl Tape {
         self.nodes.is_empty()
     }
 
+    /// Exact represented backing bytes for live tape values plus any
+    /// separately retained activations. Immutable aliases are deduplicated.
+    /// This samples live tensor storage, not transient kernel scratch/RSS.
+    pub fn retained_backing_bytes<'a>(
+        &'a self,
+        extra_values: impl IntoIterator<Item = &'a Tensor>,
+    ) -> Result<usize> {
+        Tensor::unique_storage_bytes(self.nodes.iter().map(|n| &n.value).chain(extra_values))
+    }
+
     /// Release the recorded graph, creating a fresh tape identity. Old Var
     /// handles cannot address newly created nodes, even if their index is
     /// reused. Previously returned Gradients still refer to old handles.

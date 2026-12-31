@@ -1,0 +1,98 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "typed_word_arithmetic.glsl"
+#include "typed_small_storage.glsl"
+#include "typed_i64_arithmetic.glsl"
+// Deterministic output-owner kernel. Each destination scalar scans the update
+// indices in original logical order (bounded by host checked work admission).
+// No unordered numeric atomics. Packed byte lanes use only disjoint-bit atomicOr.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X {uint words[];} x;
+layout(set=0,binding=1,std430) readonly buffer Indices {uint words[];} ids;
+layout(set=0,binding=2,std430) buffer Z {uint words[];} z;
+layout(set=0,binding=3,std430) buffer Status {uint flags;} status;
+layout(set=0,binding=4,std430) readonly buffer Params {uint words[];} params;
+layout(set=0,binding=5,std430) readonly buffer Updates {uint words[];} updates;
+
+bool wide(uint dtype){return dtype==3u||dtype==4u;}
+bool packed(uint dtype){return scalar_lanes(dtype)>1u;}
+uint64_t load_base(uint i,uint dtype) {
+    if(wide(dtype))return uint64_t(x.words[2u*i])|(uint64_t(x.words[2u*i+1u])<<32);
+    if(packed(dtype))return uint64_t(lane_read(x.words[i/scalar_lanes(dtype)],i,dtype));
+    return uint64_t(x.words[i]);
+}
+uint64_t load_update(uint i,uint dtype) {
+    if(wide(dtype))return uint64_t(updates.words[2u*i])|(uint64_t(updates.words[2u*i+1u])<<32);
+    if(packed(dtype))return uint64_t(lane_read(updates.words[i/scalar_lanes(dtype)],i,dtype));
+    return uint64_t(updates.words[i]);
+}
+uint64_t load_id(uint i) {return uint64_t(ids.words[2u*i])|(uint64_t(ids.words[2u*i+1u])<<32);}
+void write_result(uint i,uint dtype,uint64_t value) {
+    if(wide(dtype)) {z.words[2u*i]=uint(value);z.words[2u*i+1u]=uint(value>>32);}
+    else if(packed(dtype)) atomicOr(z.words[i/scalar_lanes(dtype)],(uint(value)&scalar_mask(dtype))<<lane_shift(i,dtype));
+    else z.words[i]=uint(value);
+}
+uint64_t combine(uint64_t a,uint64_t b,uint dtype,uint set_mode,uint policy,inout uint failure) {
+    if(set_mode!=0u) return b;
+    if(wide(dtype))return integer_math64(0u,a,b,policy,dtype,failure);
+    return uint64_t(small_math(0u,uint(a),uint(b),dtype,policy,failure));
+}
+bool same_address(uint update,uint rank,uint axis,out uint address) {
+    address=0u;
+    uint position=update;
+    for(uint k=0u;k<rank;k++) {
+        uint p=9u+3u*k,dim=params.words[p],coord=position%dim;
+        position/=dim;
+        if(rank-1u-k==axis) {
+            uint64_t index=load_id(update);
+            if(index>=uint64_t(params.words[p+2u]))return false;
+            address+=uint(index)*params.words[p+1u];
+        } else address+=coord*params.words[p+1u];
+    }
+    return true;
+}
+bool nd_address(uint query,uint tuple,uint batch_rank,bool validation_only,out uint address) {
+    address=0u;
+    for(uint t=0u;t<tuple;t++) {
+        uint p=9u+2u*t;uint64_t index=load_id(query*tuple+t);
+        if(index>=uint64_t(params.words[p]))return false;
+        if(!validation_only)address+=uint(index)*params.words[p+1u];
+    }
+    if(validation_only)return true;
+    uint p=9u+2u*tuple;
+    for(uint k=0u;k<batch_rank;k++) {
+        uint dim=params.words[p+3u*k],query_stride=params.words[p+3u*k+1u];
+        address+=((query/query_stride)%dim)*params.words[p+3u*k+2u];
+    }
+    return true;
+}
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=params.words[0])return;
+    uint dtype=params.words[1],set_mode=params.words[2],policy=params.words[3];
+    uint kind=params.words[4],validation_only=params.words[5],queries=params.words[6];
+    uint arg1=params.words[7],arg2=params.words[8];
+    uint failure=0u,address=0u;
+    if(validation_only!=0u){
+        bool valid=kind==0u?same_address(i,arg1,arg2,address):nd_address(i,arg1,arg2,true,address);
+        if(!valid)atomicOr(status.flags,4u);
+        return;
+    }
+    uint64_t value=load_base(i,dtype);
+    for(uint q=0u;q<queries;q++) {
+        if(kind==0u) {
+            if(!same_address(q,arg1,arg2,address)){failure|=4u;continue;}
+            if(address==i)value=combine(value,load_update(q,dtype),dtype,set_mode,policy,failure);
+        } else {
+            if(!nd_address(q,arg1,arg2,false,address)){failure|=4u;continue;}
+            // Each tuple has a complete contiguous suffix block. An output
+            // owns at most one update per tuple; tuple order is deterministic.
+            uint block=params.words[9u+2u*arg1+3u*arg2];
+            if(i>=address && i-address<block)
+                value=combine(value,load_update(q*block+i-address,dtype),dtype,set_mode,policy,failure);
+        }
+    }
+    write_result(i,dtype,value);
+    if(failure!=0u)atomicOr(status.flags,failure);
+}

@@ -161,7 +161,10 @@ fn native_i64_all_exact_arithmetic_comparison_unary_and_quotient_edges() {
     ] {
         let r = gpu.typed_compare(op, &a, &b).unwrap();
         assert_eq!(r.shape(), &[x.len(), x.len()]);
-        assert_eq!(r.resident_bytes(), (x.len() * x.len() * 4) as u64);
+        assert_eq!(
+            r.resident_bytes(),
+            (x.len() * x.len()).div_ceil(4) as u64 * 4
+        );
         let expected: Vec<_> = av
             .iter()
             .zip(&bv)

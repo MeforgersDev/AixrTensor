@@ -118,6 +118,8 @@ pub(crate) struct TypedOwner {
 /// on successful async completion, until one-time result transfer/discard.
 pub(crate) struct TypedJob {
     pub status: TypedJobStatus,
+    pub callback: Option<Box<dyn FnOnce(TypedJobStatus) + Send + 'static>>,
+    pub callback_registered: bool,
     pub cancel: CancellationToken,
     pub reservation: Option<Reservation>,
     pub output_slots: usize,
@@ -221,6 +223,7 @@ pub struct TypedVulkanTrace {
     pub adapter: crate::VulkanAdapterInfo,
     pub context_index: usize,
     pub context_job_id: u64,
+    pub native_fence: Option<crate::NativeFenceTrace>,
     pub admitted_resident_word_bytes: u64,
     pub dispatches: u64,
     pub tensor_upload_bytes: u64,

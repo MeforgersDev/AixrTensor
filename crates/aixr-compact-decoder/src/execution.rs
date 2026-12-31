@@ -1,14 +1,15 @@
-use crate::{add, finite, mul, zeros, Error, Model, Result};
+use crate::pages::{Cache, PAGE_TOKENS};
+use crate::{add, finite, mul, zeros, Error, Model, PageReport, Result};
+use std::sync::Arc;
+#[path = "batch.rs"]
+mod batch;
+pub use batch::{BatchLimits, BatchOutput, BatchStats};
 #[path = "snapshot.rs"]
 mod snapshot;
-struct Cache {
-    keys: Vec<f32>,
-    values: Vec<f32>,
-}
 pub struct Session<'model, 'data> {
-    model: &'model Model<'data>,
-    cache: Vec<Cache>,
-    position: usize,
+    pub(crate) model: &'model Model<'data>,
+    pub(crate) cache: Vec<Cache>,
+    pub(crate) position: usize,
 }
 impl<'model, 'data> Session<'model, 'data> {
     pub(crate) fn new(model: &'model Model<'data>) -> Result<Self> {
@@ -17,10 +18,7 @@ impl<'model, 'data> Session<'model, 'data> {
             .try_reserve_exact(model.config.layers)
             .map_err(|_| Error::Allocation)?;
         for _ in 0..model.config.layers {
-            cache.push(Cache {
-                keys: Vec::new(),
-                values: Vec::new(),
-            });
+            cache.push(Cache::empty());
         }
         Ok(Self {
             model,
@@ -34,7 +32,7 @@ impl<'model, 'data> Session<'model, 'data> {
     pub fn cache_bytes(&self) -> Result<usize> {
         mul(
             mul(
-                mul(mul(2, self.position)?, self.model.config.kv_width()?)?,
+                mul(mul(2, self.position)?, self.model.kv_width()?)?,
                 self.cache.len(),
             )?,
             4,
@@ -51,17 +49,44 @@ impl<'model, 'data> Session<'model, 'data> {
         Ok(())
     }
     fn truncate(&mut self, position: usize) {
-        let size = position
-            * self
-                .model
-                .config
-                .kv_width()
-                .expect("validated configuration");
         for c in &mut self.cache {
-            c.keys.truncate(size);
-            c.values.truncate(size);
+            c.truncate(position);
         }
         self.position = position;
+    }
+    /// Fork without replay or copying existing KV pages. Appending to a
+    /// shared partial page clones only that tail; complete pages remain shared.
+    pub fn fork(&self) -> Result<Self> {
+        let mut cache = Vec::new();
+        cache
+            .try_reserve_exact(self.cache.len())
+            .map_err(|_| Error::Allocation)?;
+        for c in &self.cache {
+            cache.push(c.fork()?);
+        }
+        Ok(Self {
+            model: self.model,
+            cache,
+            position: self.position,
+        })
+    }
+    pub fn page_report(&self) -> Result<PageReport> {
+        let mut report = PageReport {
+            page_tokens: PAGE_TOKENS,
+            page_count: 0,
+            shared_pages: 0,
+            backing_bytes: 0,
+            logical_payload_bytes: self.cache_bytes()?,
+        };
+        for page in self.cache.iter().flat_map(|c| c.pages()) {
+            report.page_count = add(report.page_count, 1)?;
+            report.shared_pages = add(
+                report.shared_pages,
+                usize::from(Arc::strong_count(page) > 1),
+            )?;
+            report.backing_bytes = add(report.backing_bytes, page.bytes()?)?;
+        }
+        Ok(report)
     }
     pub fn decode(&mut self, token: usize) -> Result<Vec<f32>> {
         Ok(self.append(&[token])?.pop().expect("one token"))
@@ -79,23 +104,15 @@ impl<'model, 'data> Session<'model, 'data> {
             }
         }
         let mut terms = mul(tokens.len(), self.model.projection_terms)?;
-        let attention_per_position = mul(mul(2, c.width)?, c.layers)?;
+        let attention_per_position = mul(mul(2, self.model.query_width()?)?, c.layers)?;
         for i in self.position..end {
             terms = add(terms, mul(i + 1, attention_per_position)?)?;
         }
         if terms > self.model.max_dot_terms {
             return Err(Error::Limit("dot terms"));
         }
-        let reserve = mul(tokens.len(), c.kv_width()?)?;
         for cache in &mut self.cache {
-            cache
-                .keys
-                .try_reserve_exact(reserve)
-                .map_err(|_| Error::Allocation)?;
-            cache
-                .values
-                .try_reserve_exact(reserve)
-                .map_err(|_| Error::Allocation)?;
+            cache.reserve_tokens(end)?;
         }
         let start = self.position;
         let mut out = Vec::new();
@@ -116,6 +133,12 @@ impl<'model, 'data> Session<'model, 'data> {
         let model = self.model;
         let c = &model.config;
         let mut x = model.embed(token)?;
+        if model.gemma {
+            for value in &mut x {
+                *value *= (c.width as f32).sqrt();
+            }
+            finite(&x)?;
+        }
         for (layer, cache) in model.layers.iter().zip(&mut self.cache) {
             let n = norm(&x, &layer.attention_norm, c.epsilon as f32)?;
             let mut q = model.project(&layer.query, &n)?;
@@ -124,23 +147,39 @@ impl<'model, 'data> Session<'model, 'data> {
             bias(&mut q, layer.query_bias.as_deref())?;
             bias(&mut k, layer.key_bias.as_deref())?;
             bias(&mut v, layer.value_bias.as_deref())?;
+            head_norm(
+                &mut q,
+                layer.query_norm.as_deref(),
+                model.head_dim,
+                c.epsilon as f32,
+            )?;
+            head_norm(
+                &mut k,
+                layer.key_norm.as_deref(),
+                model.head_dim,
+                c.epsilon as f32,
+            )?;
             rotate(
                 &mut q,
-                c.head_dim()?,
+                model.head_dim,
                 &model.frequencies,
                 self.position,
                 model.split_half_rope,
             )?;
             rotate(
                 &mut k,
-                c.head_dim()?,
+                model.head_dim,
                 &model.frequencies,
                 self.position,
                 model.split_half_rope,
             )?;
-            cache.keys.extend(k);
-            cache.values.extend(v);
-            let a = attention(c, &q, &cache.keys, &cache.values)?;
+            cache.append(&k, &v, model.kv_width()?, c.max_sequence)?;
+            if model.gemma {
+                for value in &mut q {
+                    *value *= 1. / (model.head_dim as f32).sqrt();
+                }
+            }
+            let a = attention(c, model.head_dim, model.gemma, &q, cache)?;
             let a = model.project(&layer.output, &a)?;
             for (x, a) in x.iter_mut().zip(a) {
                 *x += a;
@@ -150,6 +189,10 @@ impl<'model, 'data> Session<'model, 'data> {
             let mut gate = model.project(&layer.gate, &n)?;
             let up = model.project(&layer.up, &n)?;
             for (g, u) in gate.iter_mut().zip(up) {
+                if model.gemma {
+                    *g = gemma_gelu(*g, model.gemma_fp16_gelu) * u;
+                    continue;
+                }
                 let s = if *g >= 0. {
                     1. / (1. + (-*g).exp())
                 } else {
@@ -169,6 +212,27 @@ impl<'model, 'data> Session<'model, 'data> {
         bias(&mut logits, model.output_bias.as_deref())?;
         self.position += 1;
         Ok(logits)
+    }
+}
+fn gemma_gelu(input: f32, binary16: bool) -> f32 {
+    // GEMMA standard GEGLU with tanh approximation. The optional CPU
+    // compatibility policy reproduces the *precision* of GGML's lookup
+    // without copying or allocating its table.
+    let native = |x: f32| {
+        let a = 0.7978846 * x * (1. + 0.044715 * x * x);
+        x * 0.5 * (1. + a.tanh())
+    };
+    if binary16 {
+        if input <= -10. {
+            return 0.;
+        }
+        if input >= 10. {
+            return input;
+        }
+        let input = aixr_precision::F16::from_f32(input).to_f32();
+        aixr_precision::F16::from_f32(native(input)).to_f32()
+    } else {
+        native(input)
     }
 }
 fn bias(values: &mut [f32], bias: Option<&[f32]>) -> Result<()> {
@@ -199,6 +263,24 @@ fn norm(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>> {
     finite(&out)?;
     Ok(out)
 }
+fn head_norm(x: &mut [f32], weight: Option<&[f32]>, hd: usize, eps: f32) -> Result<()> {
+    if let Some(w) = weight {
+        if w.len() != hd || !x.len().is_multiple_of(hd) {
+            return Err(Error::Metadata("head norm shape"));
+        }
+        for chunk in x.chunks_exact_mut(hd) {
+            let ms = dot(chunk, chunk) / hd as f32 + eps;
+            if !ms.is_finite() {
+                return Err(Error::Nonfinite);
+            }
+            let inv = 1. / ms.sqrt();
+            for (value, &scale) in chunk.iter_mut().zip(w) {
+                *value = *value * inv * scale;
+            }
+        }
+    }
+    finite(x)
+}
 fn rotate(
     x: &mut [f32],
     head: usize,
@@ -228,20 +310,24 @@ fn rotate(
 }
 fn attention(
     c: &aixr_decoder::Config,
+    hd: usize,
+    pre_scaled_query: bool,
     q: &[f32],
-    keys: &[f32],
-    values: &[f32],
+    cache: &Cache,
 ) -> Result<Vec<f32>> {
-    let hd = c.head_dim()?;
-    let kw = c.kv_width()?;
-    let count = keys.len() / kw;
-    let mut result = zeros(c.width)?;
+    let kw = mul(hd, c.kv_heads)?;
+    let count = cache.visible();
+    let mut result = zeros(mul(hd, c.query_heads)?)?;
     let mut scores = zeros(count)?;
-    let scale = 1. / (hd as f32).sqrt();
+    let scale = if pre_scaled_query {
+        1.
+    } else {
+        1. / (hd as f32).sqrt()
+    };
     for h in 0..c.query_heads {
         let kh = h / (c.query_heads / c.kv_heads);
         let query = &q[h * hd..(h + 1) * hd];
-        for (s, k) in scores.iter_mut().zip(keys.chunks_exact(kw)) {
+        for (s, k) in scores.iter_mut().zip(cache.keys(kw)) {
             *s = dot(query, &k[kh * hd..(kh + 1) * hd]) * scale;
         }
         finite(&scores)?;
@@ -258,7 +344,7 @@ fn attention(
         if !sum.is_finite() || sum <= 0. {
             return Err(Error::Nonfinite);
         }
-        for (&s, v) in scores.iter().zip(values.chunks_exact(kw)) {
+        for (&s, v) in scores.iter().zip(cache.values(kw)) {
             let p = s / sum;
             for (out, &v) in result[h * hd..(h + 1) * hd]
                 .iter_mut()

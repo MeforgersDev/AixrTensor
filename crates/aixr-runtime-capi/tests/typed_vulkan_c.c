@@ -108,8 +108,8 @@ int main(void) {
     assert(trace.backend==AIXR_ASYNC_TYPED_VULKAN_SOFTWARE);
     assert(trace.adapter_index==v.adapter_index && !memcmp(trace.adapter_uuid,v.expected_uuid,16));
     assert(trace.dispatches==3 && trace.context_job_id==2);
-    assert(trace.tensor_upload_bytes==28 && trace.validation_download_bytes==4);
-    assert(trace.download_bytes==44 && trace.submissions>=3);
+    assert(trace.tensor_upload_bytes==24 && trace.validation_download_bytes==4);
+    assert(trace.download_bytes==28 && trace.submissions>=3);
     int32_t values[4];uint8_t mask[4],sat[2];size_t n=0;
     OK(aixr_async_typed_result_read_i32(result,0,values,4,&n));assert(n==4);
     int32_t expected[]={16777218,16777216,-16777216,-16777218};

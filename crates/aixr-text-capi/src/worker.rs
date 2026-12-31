@@ -93,6 +93,9 @@ impl Worker {
                     1 => Engine::load_llama(&bytes, native),
                     2 => Engine::load_llama_bpe(&bytes, native),
                     3 => Engine::load_qwen2(&bytes, native),
+                    4 => Engine::load_qwen3(&bytes, native),
+                    5 => Engine::load_gemma(&bytes, native),
+                    6 => Engine::load_gemma_fp16_gelu(&bytes, native),
                     _ => Err(aixr_text_session::Error::Invalid("family")),
                 } {
                     Ok(e) => e,

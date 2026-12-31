@@ -102,7 +102,7 @@ pub struct LossScaleConfig {
     pub backoff_exponents: u16,
 }
 impl LossScaleConfig {
-    fn validate(self) -> Result<()> {
+    pub(super) fn validate(self) -> Result<()> {
         if self.min_exponent < -126
             || self.max_exponent > 127
             || self.min_exponent > self.initial_exponent
@@ -138,7 +138,7 @@ impl LossScaleState {
     pub fn scale(self) -> f64 {
         2_f64.powi(i32::from(self.exponent))
     }
-    fn success(self, c: LossScaleConfig) -> Result<Self> {
+    pub(super) fn success(self, c: LossScaleConfig) -> Result<Self> {
         let streak = self
             .consecutive_successes
             .checked_add(1)
@@ -157,7 +157,7 @@ impl LossScaleState {
             }
         })
     }
-    fn overflow(self, c: LossScaleConfig) -> Result<Self> {
+    pub(super) fn overflow(self, c: LossScaleConfig) -> Result<Self> {
         Ok(Self {
             exponent: (i32::from(self.exponent) - i32::from(c.backoff_exponents))
                 .max(i32::from(c.min_exponent)) as i16,
@@ -483,7 +483,7 @@ impl ManagedTrainer {
     }
 }
 mod checkpoint;
-mod dataset;
+pub(super) mod dataset;
 pub use dataset::{
     BatchSample, BatchSource, DatasetConfig, DatasetLimits, DatasetMetrics, DatasetStep,
     DatasetTrainer, InMemorySource, JsonLinesLimits, JsonLinesSource, TailPolicy,

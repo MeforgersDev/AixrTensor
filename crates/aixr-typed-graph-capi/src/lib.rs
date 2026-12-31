@@ -366,6 +366,63 @@ pub unsafe extern "C" fn aixr_tgraph_result_worker(
         unsafe { pointers::write_one(job_id, r.native_job_id) }
     })
 }
+/// Synchronous bounded binary typed CPU graph entrypoint. No result token or
+/// borrowed foreign storage; both graph and input bytes are copied. Query
+/// mode executes the same graph to derive exact output byte length.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_tgraph_execute_binary(
+    graph: *const u8,
+    graph_len: usize,
+    input: *const u8,
+    input_len: usize,
+    output: *mut u8,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    boundary(|| {
+        if graph_len == 0 || graph_len > GRAPH_CAP || input_len > INPUT_CAP {
+            return Err(Failure::new(LIMIT, "binary graph/input file limit"));
+        }
+        pointers::validate(required, 1)?;
+        if capacity > 64 * 1024 * 1024 {
+            return Err(Failure::new(LIMIT, "binary output capacity limit"));
+        }
+        if output.is_null() && capacity != 0 {
+            return Err(Failure::new(NULL_POINTER, "null binary output"));
+        }
+        let graph_bytes = unsafe { pointers::copy_input(graph, graph_len)? };
+        let input_bytes = unsafe { pointers::copy_input(input, input_len)? };
+        let limits = aixr_typed_graph::Limits {
+            max_inputs: 256,
+            max_nodes: 1024,
+            max_outputs: 256,
+            max_edges: 4096,
+            max_rank: 16,
+            max_elements: 8_388_608,
+            max_logical_bytes: 128 * 1024 * 1024,
+            max_file_bytes: 64 * 1024 * 1024,
+            ..Default::default()
+        };
+        let g: aixr_typed_graph::Graph =
+            serde_json::from_slice(&graph_bytes).map_err(|e| Failure::new(PARSE, e.to_string()))?;
+        if g.inputs
+            .iter()
+            .any(|i| i.shape.iter().any(|&d| d > limits.max_elements))
+        {
+            return Err(Failure::new(LIMIT, "binary graph dimension limit"));
+        }
+        let external = aixr_typed_graph::decode_binary(&input_bytes, &limits)
+            .map_err(|e| Failure::new(PARSE, e.to_string()))?;
+        let validated = aixr_typed_graph::validate(&g, &limits)
+            .map_err(|e| Failure::new(VALIDATION, e.to_string()))?;
+        let outputs = aixr_typed_graph::execute_binary_validated(&validated, &external, &limits)
+            .map_err(|e| Failure::new(EXECUTION, e.to_string()))?;
+        let bytes = aixr_typed_graph::encode_binary(&outputs, &limits)
+            .map_err(|e| Failure::new(LIMIT, e.to_string()))?;
+        unsafe { pointers::copy_output(&bytes, output, capacity, required) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

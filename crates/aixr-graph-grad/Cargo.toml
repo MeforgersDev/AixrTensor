@@ -14,3 +14,4 @@ aixr-spatial-sequence = { path = "../aixr-spatial-sequence" }
 aixr-transformer = { path = "../aixr-transformer" }
 aixr-nn = { path = "../aixr-nn" }
 aixr-precision = { path = "../aixr-precision" }
+aixr-collective = { path = "../aixr-collective" }

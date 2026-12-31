@@ -69,6 +69,7 @@ pub struct FormulaGraphPlan {
     rows: usize,
     signature: Vec<InputSpec>,
     guard_count: usize,
+    primal_ids: Vec<String>,
     result_ids: Vec<String>,
     output_types: Vec<Type>,
     result_copy_bytes: usize,
@@ -413,6 +414,7 @@ impl CompiledFormula {
             rows,
             signature: self.inputs.clone(),
             guard_count,
+            primal_ids: values,
             result_ids,
             output_types,
             result_copy_bytes,
@@ -752,3 +754,8 @@ impl Drop for FormulaGraphSession<'_> {
         }
     }
 }
+
+mod derivative_native;
+pub use derivative_native::{
+    DerivativeGraphExecution, DerivativeGraphPlan, DerivativeGraphSession, DerivativeMode,
+};

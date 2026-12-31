@@ -65,3 +65,13 @@ scalar fixtures but weren't differentially executed against GGML conversion
 routines in this pass. Real fixture validates only five reported parser
 fields; metadata value-by-value parity and real model tensor decoding remain
 to be tested. No performance or complete format parity claim.
+
+Native K format reader: Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K with exact 256-value
+wire blocks, independent scalar access and actual borrowed compact matrix
+execution. Q8_K validates cached sums for nonzero blocks; the upstream
+zero-scale path leaves sum metadata unspecified. The Q8_K model-weight
+route is native only (pinned GGML uses it as intermediate).
+Numbered shard sets borrow each file's original tensor bytes, reject
+duplicate/missing/misordered tensors, bound aggregate metadata/file sizes
+and strip split bookkeeping from model metadata. Read-only mmap input is
+an explicitly unsafe immutable-file contract, not automatic file locking.

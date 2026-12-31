@@ -615,7 +615,7 @@ getter!(aixr_text_session_bytes, u8, Bytes, Bytes);
 getter!(aixr_text_session_checkpoint, u8, Checkpoint, Bytes);
 
 /// Open a model in an explicitly selected architecture/tokenizer family.
-/// Family 0 custom; 1 Llama scored SPM; 2 Llama ranked byte BPE; 3 Qwen2 ranked byte BPE.
+/// Family 0 custom; 1 Llama scored SPM; 2 Llama ranked byte BPE; 3 Qwen2 ranked byte BPE; 4 Qwen3 ranked byte BPE; 5 original Gemma scored SPM (FP32 GELU); 6 original Gemma (explicit GGML FP16 GELU).
 /// # Safety
 /// Caller supplies readable bytes, limits, queue limits and writable handle.
 #[no_mangle]
@@ -628,7 +628,7 @@ pub unsafe extern "C" fn aixr_text_model_open_family(
     out: *mut u64,
 ) -> Code {
     boundary(|| unsafe {
-        if family > 3 {
+        if family > 6 {
             return Err(Code::Invalid);
         }
         open_model(bytes, len, read(limits)?, read(queue)?, family, out)

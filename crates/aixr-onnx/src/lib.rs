@@ -1,7 +1,16 @@
 //! Static ONNX opset-13 importer. Does not invoke an external runtime.
 mod lower;
 mod proto;
+mod typed;
+mod typed_proto;
 mod wire;
+pub use typed::{
+    import_control, load_control, RegionLimits, RegionReport, RegionTrace, TypedControlModel,
+};
+pub use typed::{
+    import_typed, load_typed, PlanLimits, PlanStats, ShapeBounds, TypedOnnxModel, TypedOnnxSession,
+};
+pub use typed_proto::{Declaration, Dimension};
 
 use aixr_graph::{Graph, Limits};
 use std::{error::Error, fmt, path::Path};

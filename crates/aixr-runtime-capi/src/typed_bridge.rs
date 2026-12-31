@@ -76,7 +76,7 @@ fn typed_job(s: &State, owner: SessionId, id: JobId) -> Result<rt::TypedJobId> {
 }
 impl Bridge {
     pub(crate) fn open_typed(&self, graph: &[u8], config: TypedSessionConfig) -> Result<SessionId> {
-        self.open_typed_device(graph, config, self.runtime.cpu_device(), 0)
+        self.open_typed_device(graph, config, self.runtime.cpu_device(), 0, None)
     }
     pub(crate) fn open_typed_vulkan(
         &self,
@@ -88,7 +88,20 @@ impl Bridge {
         let device = self
             .runtime
             .find_device(&format!("vulkan:{adapter_index}"))?;
-        self.open_typed_device(graph, config, device, max_resident_word_bytes)
+        self.open_typed_device(graph, config, device, max_resident_word_bytes, None)
+    }
+    pub(crate) fn open_typed_vulkan_fence(
+        &self,
+        graph: &[u8],
+        config: TypedSessionConfig,
+        adapter_index: usize,
+        max_resident_word_bytes: u64,
+        limits: rt::NativeFenceLimits,
+    ) -> Result<SessionId> {
+        let device = self
+            .runtime
+            .find_device(&format!("vulkan:{adapter_index}"))?;
+        self.open_typed_device(graph, config, device, max_resident_word_bytes, Some(limits))
     }
     fn open_typed_device(
         &self,
@@ -96,6 +109,7 @@ impl Bridge {
         config: TypedSessionConfig,
         device: rt::DeviceId,
         max_resident_word_bytes: u64,
+        native_fence: Option<rt::NativeFenceLimits>,
     ) -> Result<SessionId> {
         let mut s = self.lock();
         if s.closed {
@@ -122,13 +136,23 @@ impl Bridge {
         l.max_logical_bytes = l.max_logical_bytes.min(self.config.max_graph_logical_bytes);
         let native_config = config.native(self.config)?;
         let id = SessionId { token: token(1)? };
-        let native = self.runtime.open_typed_session_with_device_budget(
-            device,
-            &graph,
-            &l,
-            native_config,
-            max_resident_word_bytes,
-        )?;
+        let native = match native_fence {
+            Some(c) => self.runtime.open_typed_session_native_fence(
+                device,
+                &graph,
+                &l,
+                native_config,
+                max_resident_word_bytes,
+                c,
+            )?,
+            None => self.runtime.open_typed_session_with_device_budget(
+                device,
+                &graph,
+                &l,
+                native_config,
+                max_resident_word_bytes,
+            )?,
+        };
         s.sessions.insert(id, native);
         s.typed_sessions.insert(
             id,
@@ -153,6 +177,17 @@ impl Bridge {
         let native = self.runtime.submit_typed_job(native_session, input)?;
         s.typed_jobs.insert(id, TypedJobRecord { owner, native });
         Ok(id)
+    }
+    pub(crate) fn set_typed_completion_callback(
+        &self,
+        owner: SessionId,
+        id: JobId,
+        callback: impl FnOnce(rt::TypedJobStatus) + Send + 'static,
+    ) -> Result<()> {
+        let (session, job) = self.typed_event(owner, id)?;
+        Ok(self
+            .runtime
+            .set_typed_completion_callback(session, job, callback)?)
     }
     fn typed_event(&self, owner: SessionId, id: JobId) -> Result<(rt::SessionId, rt::TypedJobId)> {
         let s = self.lock();

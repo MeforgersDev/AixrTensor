@@ -68,3 +68,23 @@ are in [W16 milestone](MILESTONE_16.md) and
 Device-wide typed async, general backend/IR integration, real half graph
 training, production model coverage, distributed physical rank traffic,
 writable/GPU zero-copy and Windows native C qualification are still open.
+
+## W17 verified extensions
+
+The older matrix is a historical W15 baseline. W17 extends actual
+native fence Runtime/C with one-shot callbacks for supported F32 and
+signed I32/I64 graphs, a bounded native F32 scheduling window with
+last-consumer physical reuse, packed small-width Vulkan storage,
+feature-selective I64/U64 and exact/round casts/scatter, a native
+mixed-storage CPU graph and generation-safe weight cache, measured
+affine calibration and explicit disk/recompute memory tier, actual
+Qwen3/Gemma1 compact and K-block formats, paged prefix reuse and ragged
+batching, typed/dynamic ONNX with bounded lazy If/Loop and actual
+external parity, reusable native derivative graphs and sparse
+pattern-preserving gradients, incremental grouped training, half/BF16
+activation/adjoint storage, native DAG rematerialization and bounded
+CPU process rank transport. See [W17 qualification](MILESTONE_17.md).
+Remaining device-wide layout/effect/provider IR, full typed native
+GPU event/operator coverage, wider model formats/families, actual
+physical training/inference, interop and platform/fuzz/ABI gates are
+not qualified merely by these native subsets.

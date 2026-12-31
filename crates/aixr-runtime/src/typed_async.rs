@@ -81,6 +81,44 @@ impl Runtime {
         Ok(s.typed.jobs[&job].snapshot())
     }
 
+    /// One-shot native typed job completion on the same bounded completion
+    /// worker as float jobs. Reserved handles are not executions and must
+    /// be queued first. Terminal snapshots are independently owned.
+    pub fn set_typed_completion_callback(
+        &self,
+        session: SessionId,
+        job: TypedJobId,
+        callback: impl FnOnce(TypedJobStatus) + Send + 'static,
+    ) -> Result<()> {
+        let mut s = self.shared.lock();
+        if s.shutdown {
+            return Err(Error::Shutdown);
+        }
+        check_job(&self.shared, &s, session, job)?;
+        let r = &s.typed.jobs[&job];
+        if r.status.phase == Phase::Reserved || r.callback_registered {
+            return Err(Error::InvalidConfig(
+                "typed callback requires a queued/running/terminal unregistered job",
+            ));
+        }
+        if s.callbacks_outstanding >= self.shared.config.max_events {
+            return Err(Error::Busy {
+                resource: "completion callback",
+                limit: self.shared.config.max_events,
+            });
+        }
+        s.callbacks_outstanding += 1;
+        let r = s.typed.jobs.get_mut(&job).expect("checked typed job");
+        r.callback_registered = true;
+        r.callback = Some(Box::new(callback));
+        if r.status.phase.is_terminal() {
+            queue_typed_completion(&mut s, job);
+        }
+        drop(s);
+        self.shared.wake.notify_all();
+        Ok(())
+    }
+
     /// Wait for native terminal state; timeout does not cancel or consume.
     /// Reserved jobs may be queued by another caller; close invalidates all
     /// owned handles and wakes a blocked waiter.
@@ -382,6 +420,8 @@ fn reserve_locked(shared: &Shared, s: &mut State, session: SessionId) -> Result<
     s.typed.jobs.insert(
         id,
         TypedJob {
+            callback: None,
+            callback_registered: false,
             status: TypedJobStatus {
                 id,
                 device,
@@ -440,6 +480,16 @@ fn set_cancelled(shared: &Shared, s: &mut State, job: TypedJobId) {
     r.status.trace.finished_ns = Some(shared.now());
     r.status.phase = Phase::Cancelled;
     s.typed.cancelled = s.typed.cancelled.saturating_add(1);
+    queue_typed_completion(s, job);
+}
+fn queue_typed_completion(s: &mut State, job: TypedJobId) {
+    let r = s.typed.jobs.get_mut(&job).expect("terminal typed job");
+    debug_assert!(r.status.phase.is_terminal());
+    if let Some(callback) = r.callback.take() {
+        let status = r.snapshot();
+        s.callback_queue
+            .push_back(Box::new(move || callback(status)));
+    }
 }
 fn take_result_locked(r: &mut TypedJob) -> Result<TypedRuntimeReport> {
     match r.status.phase {
@@ -527,6 +577,7 @@ pub(super) fn run_dispatch(shared: &Shared, job: TypedDispatch) {
             }
         }
     }
+    queue_typed_completion(&mut s, id);
     // Pool remains owned by the map until the dispatch clone is released.
     drop(executor);
     let retiring = if closing {

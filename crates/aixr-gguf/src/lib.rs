@@ -2,6 +2,10 @@
 //! order (fastest dimension first), not conventional row-major shape order.
 use aixr_precision::{Bf16, F16};
 use std::collections::BTreeMap;
+mod kblocks;
+mod mapped;
+pub use kblocks::KBlock;
+pub use mapped::MappedFiles;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -64,6 +68,12 @@ pub enum Type {
     F16,
     Q4_0,
     Q8_0,
+    Q2K,
+    Q3K,
+    Q4K,
+    Q5K,
+    Q6K,
+    Q8K,
     Bf16,
 }
 impl Type {
@@ -73,9 +83,24 @@ impl Type {
             1 => Ok(Self::F16),
             2 => Ok(Self::Q4_0),
             8 => Ok(Self::Q8_0),
+            10 => Ok(Self::Q2K),
+            11 => Ok(Self::Q3K),
+            12 => Ok(Self::Q4K),
+            13 => Ok(Self::Q5K),
+            14 => Ok(Self::Q6K),
+            15 => Ok(Self::Q8K),
             30 => Ok(Self::Bf16),
             _ => Err(Error::UnsupportedType(n)),
         }
+    }
+    pub fn is_k_quantized(self) -> bool {
+        matches!(
+            self,
+            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K
+        )
+    }
+    pub fn is_quantized(self) -> bool {
+        self.is_k_quantized() || matches!(self, Self::Q4_0 | Self::Q8_0)
     }
     pub fn block(self) -> (usize, usize) {
         match self {
@@ -83,6 +108,12 @@ impl Type {
             Self::F16 | Self::Bf16 => (1, 2),
             Self::Q4_0 => (32, 18),
             Self::Q8_0 => (32, 34),
+            Self::Q2K => (256, 84),
+            Self::Q3K => (256, 110),
+            Self::Q4K => (256, 144),
+            Self::Q5K => (256, 176),
+            Self::Q6K => (256, 210),
+            Self::Q8K => (256, 292),
         }
     }
 }
@@ -107,7 +138,10 @@ pub struct Gguf<'a> {
     pub alignment: usize,
     data_offset: usize,
     descriptors: Vec<Descriptor<'a>>,
-    data: &'a [u8],
+    payloads: Vec<&'a [u8]>,
+    index: BTreeMap<&'a str, usize>,
+    shard_indices: Vec<usize>,
+    shard_count: usize,
     max_elements: usize,
 }
 impl<'a> Gguf<'a> {
@@ -117,21 +151,20 @@ impl<'a> Gguf<'a> {
     pub fn descriptors(&self) -> &[Descriptor<'a>] {
         &self.descriptors
     }
+    /// The offset above is only the first file's payload origin. Descriptor
+    /// offsets in a sharded container are relative to their individual file.
+    pub fn shard_count(&self) -> usize {
+        self.shard_count
+    }
+    pub fn tensor_shard(&self, name: &str) -> Result<usize> {
+        let i = *self.index.get(name).ok_or(Error::MissingTensor)?;
+        Ok(self.shard_indices[i])
+    }
     pub fn tensor(&self, name: &str) -> Result<TensorData<'a, '_>> {
-        let descriptor = self
-            .descriptors
-            .iter()
-            .find(|d| d.name == name)
-            .ok_or(Error::MissingTensor)?;
-        let start = self
-            .data_offset
-            .checked_add(descriptor.offset)
-            .ok_or(Error::Overflow)?;
-        let end = start.checked_add(descriptor.bytes).ok_or(Error::Overflow)?;
-        let bytes = self.data.get(start..end).ok_or(Error::Truncated)?;
+        let index = *self.index.get(name).ok_or(Error::MissingTensor)?;
         Ok(TensorData {
-            descriptor,
-            bytes,
+            descriptor: &self.descriptors[index],
+            bytes: self.payloads[index],
             max_elements: self.max_elements,
         })
     }
@@ -181,6 +214,11 @@ impl<'a> TensorData<'a, '_> {
                             out.push(d * (i32::from((q >> shift) & 15) - 8) as f32);
                         }
                     }
+                }
+            }
+            Type::Q2K | Type::Q3K | Type::Q4K | Type::Q5K | Type::Q6K | Type::Q8K => {
+                for b in self.bytes.chunks_exact(self.descriptor.dtype.block().1) {
+                    out.extend(KBlock::new(self.descriptor.dtype, b)?.values());
                 }
             }
             Type::Q8_0 => {
@@ -388,13 +426,134 @@ pub fn parse<'a>(data: &'a [u8], limits: &Limits) -> Result<Gguf<'a>> {
     if data_offset > limits.max_header_bytes {
         return Err(Error::Limit("header bytes"));
     }
+    let mut payloads = Vec::new();
+    payloads
+        .try_reserve_exact(nt)
+        .map_err(|_| Error::Limit("allocation"))?;
+    let mut index = BTreeMap::new();
+    for (i, d) in descriptors.iter().enumerate() {
+        let start = data_offset.checked_add(d.offset).ok_or(Error::Overflow)?;
+        let end = start.checked_add(d.bytes).ok_or(Error::Overflow)?;
+        payloads.push(data.get(start..end).ok_or(Error::Truncated)?);
+        index.insert(d.name, i);
+    }
+    let mut shard_indices = Vec::new();
+    shard_indices
+        .try_reserve_exact(nt)
+        .map_err(|_| Error::Limit("allocation"))?;
+    shard_indices.resize(nt, 0);
     Ok(Gguf {
         version,
         metadata,
         alignment,
         data_offset,
         descriptors,
-        data,
+        payloads,
+        index,
+        shard_indices,
+        shard_count: 1,
         max_elements: limits.max_elements,
     })
+}
+
+/// A strict numbered GGUF shard set. Zero-copy payloads remain borrowed from
+/// the exact input slices. No implicit filename search, override, or
+/// acceptance of missing weights. Standard gguf-split stores model metadata
+/// in shard zero, and only split bookkeeping in subsidiary shards.
+pub fn parse_shards<'a>(
+    files: &[&'a [u8]],
+    limits: &Limits,
+    max_shards: usize,
+    max_file_bytes: usize,
+) -> Result<Gguf<'a>> {
+    if files.len() < 2 || files.len() > max_shards || files.len() > u16::MAX as usize {
+        return Err(Error::Limit("shards"));
+    }
+    let total_file = files
+        .iter()
+        .try_fold(0usize, |a, b| a.checked_add(b.len()).ok_or(Error::Overflow))?;
+    if total_file > max_file_bytes {
+        return Err(Error::Limit("shard file bytes"));
+    }
+    let mut first = parse(files[0], limits)?;
+    let split_info = |g: &Gguf<'_>| -> Result<(usize, usize, usize)> {
+        match (
+            g.metadata.get("split.no"),
+            g.metadata.get("split.count"),
+            g.metadata.get("split.tensors.count"),
+        ) {
+            (Some(Value::U16(i)), Some(Value::U16(n)), Some(Value::I32(t))) if *t > 0 => {
+                Ok((*i as usize, *n as usize, *t as usize))
+            }
+            _ => Err(Error::Invalid("split metadata")),
+        }
+    };
+    let (i, n, declared) = split_info(&first)?;
+    if i != 0
+        || n != files.len()
+        || declared > limits.max_tensors
+        || first.descriptors.len() > declared
+    {
+        return Err(Error::Invalid("split count/order"));
+    }
+    let mut total_header = first.data_offset;
+    for (i, file) in files.iter().enumerate().skip(1) {
+        let next = parse(file, limits)?;
+        if split_info(&next)? != (i, n, declared)
+            || next.version != first.version
+            || next.metadata.keys().any(|k| {
+                !matches!(
+                    *k,
+                    "split.no" | "split.count" | "split.tensors.count" | "general.alignment"
+                )
+            })
+            || next.descriptors.is_empty()
+        {
+            return Err(Error::Invalid("split metadata/order"));
+        }
+        total_header = total_header
+            .checked_add(next.data_offset)
+            .ok_or(Error::Overflow)?;
+        if total_header > limits.max_header_bytes {
+            return Err(Error::Limit("aggregate shard header"));
+        }
+        let n_desc = next.descriptors.len();
+        let total = first
+            .descriptors
+            .len()
+            .checked_add(n_desc)
+            .ok_or(Error::Overflow)?;
+        if total > declared {
+            return Err(Error::Invalid("split tensor count"));
+        }
+        first
+            .descriptors
+            .try_reserve_exact(n_desc)
+            .map_err(|_| Error::Limit("allocation"))?;
+        first
+            .payloads
+            .try_reserve_exact(n_desc)
+            .map_err(|_| Error::Limit("allocation"))?;
+        first
+            .shard_indices
+            .try_reserve_exact(n_desc)
+            .map_err(|_| Error::Limit("allocation"))?;
+        for (d, p) in next.descriptors.into_iter().zip(next.payloads) {
+            if first.index.contains_key(d.name) {
+                return Err(Error::Invalid("duplicate shard tensor"));
+            }
+            first.index.insert(d.name, first.descriptors.len());
+            first.descriptors.push(d);
+            first.payloads.push(p);
+            first.shard_indices.push(i);
+        }
+    }
+    if first.descriptors.len() != declared {
+        return Err(Error::Invalid("missing shard tensors"));
+    }
+    for key in ["split.no", "split.count", "split.tensors.count"] {
+        first.metadata.remove(key);
+    }
+    first.shard_count = files.len();
+    Ok(first)
 }

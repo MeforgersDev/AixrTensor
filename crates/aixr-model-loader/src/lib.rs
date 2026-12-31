@@ -5,7 +5,7 @@ use aixr_gguf::{Gguf, Type, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
 mod llama;
-pub use llama::{llama_layout, qwen2_layout, LlamaLayout};
+pub use llama::{gemma_layout, llama_layout, qwen2_layout, qwen3_layout, LlamaLayout};
 
 #[derive(Debug)]
 pub enum Error {
@@ -79,6 +79,7 @@ pub struct LoadReport {
     pub bf16_tensors: usize,
     pub q4_tensors: usize,
     pub q8_tensors: usize,
+    pub k_quantized_tensors: [usize; 6],
 }
 pub struct Loaded {
     pub model: Model<f32>,
@@ -178,7 +179,15 @@ fn config(g: &Gguf<'_>, limits: &Limits, allow_text_metadata: bool) -> Result<Co
 /// Explicit dialect tensor names and shapes; GGUF dimension list is fastest-first.
 pub fn expected_shapes(c: &Config) -> Result<BTreeMap<String, Vec<usize>>> {
     c.validate()?;
-    let (d, k, h) = (c.width, c.kv_width()?, c.hidden);
+    expected_shapes_geometry(c, c.head_dim()?)
+}
+fn expected_shapes_geometry(c: &Config, head_dim: usize) -> Result<BTreeMap<String, Vec<usize>>> {
+    let (d, q, k, h) = (
+        c.width,
+        mul(head_dim, c.query_heads)?,
+        mul(head_dim, c.kv_heads)?,
+        c.hidden,
+    );
     let mut shapes = BTreeMap::new();
     shapes.insert("token_embd.weight".to_string(), vec![d, c.vocab]);
     shapes.insert("output_norm.weight".to_string(), vec![d]);
@@ -186,10 +195,10 @@ pub fn expected_shapes(c: &Config) -> Result<BTreeMap<String, Vec<usize>>> {
     for i in 0..c.layers {
         for (name, shape) in [
             ("attn_norm", vec![d]),
-            ("attn_q", vec![d, d]),
+            ("attn_q", vec![d, q]),
             ("attn_k", vec![d, k]),
             ("attn_v", vec![d, k]),
-            ("attn_output", vec![d, d]),
+            ("attn_output", vec![q, d]),
             ("ffn_norm", vec![d]),
             ("ffn_gate", vec![d, h]),
             ("ffn_up", vec![d, h]),
@@ -244,6 +253,7 @@ fn load_internal(
         bf16_tensors: 0,
         q4_tensors: 0,
         q8_tensors: 0,
+        k_quantized_tensors: [0; 6],
     };
     let mut total = 0;
     for desc in g.descriptors() {
@@ -253,7 +263,7 @@ fn load_internal(
         if expected != &desc.dimensions {
             return Err(Error::Shape(desc.name.to_string()));
         }
-        if desc.dimensions.len() == 1 && matches!(desc.dtype, Type::Q4_0 | Type::Q8_0) {
+        if desc.dimensions.len() == 1 && desc.dtype.is_quantized() {
             return Err(Error::Dtype(desc.name.to_string()));
         }
         total = add(total, desc.elements)?;
@@ -270,6 +280,12 @@ fn load_internal(
             Type::Bf16 => report.bf16_tensors += 1,
             Type::Q4_0 => report.q4_tensors += 1,
             Type::Q8_0 => report.q8_tensors += 1,
+            Type::Q2K => report.k_quantized_tensors[0] += 1,
+            Type::Q3K => report.k_quantized_tensors[1] += 1,
+            Type::Q4K => report.k_quantized_tensors[2] += 1,
+            Type::Q5K => report.k_quantized_tensors[3] += 1,
+            Type::Q6K => report.k_quantized_tensors[4] += 1,
+            Type::Q8K => report.k_quantized_tensors[5] += 1,
         }
     }
     for name in shapes.keys() {

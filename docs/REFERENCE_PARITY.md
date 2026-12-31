@@ -282,3 +282,30 @@ and general reference performance equivalence are not inferred.
   [typed GPU runtime](W16_TYPED_GPU.md): actual driver software device
   arithmetic, resource leases, pressure and explicit native submission;
   these are not matched external GPU or physical hardware tests.
+
+## W17: extended reference-backed native execution
+
+- [Model families and K blocks](W17_MODELS.md): actual pinned llama.cpp
+  Qwen3 and Gemma1 explicit compatibility mode, actual GGML K2–K6/K8
+  dequantization 32,256 exact decoded bits; six packed-vs-native-dense
+  logical model comparisons, actual decoded F32 and packed reference
+  with separately specified activation quantization tolerances. Actual
+  same-input ragged batch and prefix cache reuse, no production model
+  or physical GPU inference claim.
+- [Mixed CPU runtime](W17_CPU_MIXED_RUNTIME.md): actual same-process
+  ORT1.22 and 2,145 exact dyadic values, retained per-channel affine
+  storage and measured algorithm/worker choices. Native compressed
+  path was slower than decoded ORT for that measured case.
+- [Typed ONNX, derivative and sparse graphs](W17_GRAPH_ONNX_SPARSE.md):
+  actual pinned ORT1.22 1,026 dynamic and 12 control-flow scalar outputs,
+  native JVP/VJP independent finite differences (35 scalars, maximum
+  1.130278e-9), pattern-preserving sparse gradients.
+- [Training and distributed CPU](W17_TRAINING_DISTRIBUTED.md): actual
+  half/BF16 storage/adjoints with F32 master, independent numerical
+  update math, native rank processes over bounded TCP loopback and
+  exact checkpoint parity; no inter-machine/physical accelerator claim.
+- [Native fence](W17_NATIVE_FENCE_RUNTIME.md), [typed storage](W17_TYPED_STORAGE_LAYOUT.md)
+  and [CPU memory tiers](W17_CPU_MEMORY_TIERS.md): actual software
+  Vulkan, native fences and physical allocation ledgers, typed packed
+  devices and explicit CPU disk spill/recompute. Distinguish software
+  native proof from physical GPU/driver/transport throughput.

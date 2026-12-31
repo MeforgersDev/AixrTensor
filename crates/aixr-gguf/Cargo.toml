@@ -5,3 +5,4 @@ edition = "2021"
 license = "MIT"
 [dependencies]
 aixr-precision = { path = "../aixr-precision" }
+memmap2 = "=0.9.8"

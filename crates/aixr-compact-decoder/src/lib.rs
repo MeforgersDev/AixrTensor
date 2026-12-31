@@ -2,10 +2,15 @@
 //! No dense linear weight expansion: all projections use borrowed GGUF matrices.
 mod execution;
 mod load;
-pub use execution::Session;
+mod pages;
+mod prefix;
+pub use execution::{BatchLimits, BatchOutput, BatchStats, Session};
 pub use load::{
-    load, load_allow_text_metadata, load_llama, load_qwen2, Limits, Model, WeightReport,
+    load, load_allow_text_metadata, load_gemma, load_llama, load_qwen2, load_qwen3, load_shards,
+    Limits, Model, StandardFamily, WeightReport,
 };
+pub use pages::PageReport;
+pub use prefix::{Prefill, PrefixLimits, PrefixSource, PrefixStats, PrefixStore};
 
 #[derive(Debug)]
 pub enum Error {
@@ -23,6 +28,7 @@ pub enum Error {
     Nonfinite,
     Rewind,
     Snapshot(&'static str),
+    Io(std::io::Error),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -48,6 +54,11 @@ impl From<aixr_model_loader::Error> for Error {
 impl From<aixr_gguf_matmul::Error> for Error {
     fn from(e: aixr_gguf_matmul::Error) -> Self {
         Self::Matrix(e)
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;

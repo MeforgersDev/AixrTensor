@@ -63,6 +63,10 @@ aixr_tgraph_status aixr_tgraph_request_release(aixr_tgraph_context,aixr_tgraph_r
 aixr_tgraph_status aixr_tgraph_run_request(aixr_tgraph_context,aixr_tgraph_session,aixr_tgraph_request,const uint8_t*,size_t,uint64_t,aixr_tgraph_result*);
 aixr_tgraph_status aixr_tgraph_session_admission(aixr_tgraph_context,aixr_tgraph_session,aixr_tgraph_admission_stats*);
 aixr_tgraph_status aixr_tgraph_result_worker(aixr_tgraph_context,aixr_tgraph_result,uint64_t*,uint8_t*,size_t,size_t*);
+/* Stateless AXTBIN01 binary input/output. Length query executes the graph.
+ * Payload is canonical little-endian; exact IEEE bits preserved on copy/view paths.
+ * Separate JSON graph constants retain canonical special-value semantics. */
+aixr_tgraph_status aixr_tgraph_execute_binary(const uint8_t*,size_t,const uint8_t*,size_t,uint8_t*,size_t,size_t*);
 #ifdef __cplusplus
 }
 #endif

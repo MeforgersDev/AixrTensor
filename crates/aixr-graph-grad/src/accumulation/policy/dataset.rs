@@ -150,7 +150,7 @@ fn validate_config(
     }
     Ok(())
 }
-fn epoch_end(count: usize, config: DatasetConfig) -> usize {
+pub(crate) fn epoch_end(count: usize, config: DatasetConfig) -> usize {
     match config.tail {
         TailPolicy::Keep => count,
         TailPolicy::Drop => count - count % config.microbatches_per_update,
@@ -164,7 +164,7 @@ fn random(state: &mut u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     z ^ (z >> 31)
 }
-fn order(n: usize, config: DatasetConfig, epoch: u64) -> Result<Vec<usize>> {
+pub(crate) fn order(n: usize, config: DatasetConfig, epoch: u64) -> Result<Vec<usize>> {
     let mut v = reserve(n)?;
     v.extend(0..n);
     if let Some(seed) = config.shuffle_seed {

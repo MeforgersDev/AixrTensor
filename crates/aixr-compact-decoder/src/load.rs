@@ -2,7 +2,6 @@ use crate::{add, finite, mul, zeros, Error, Result, Session};
 use aixr_decoder::Config;
 use aixr_gguf::{Gguf, Type, Value};
 use aixr_gguf_matmul::{Config as MatrixConfig, Limits as MatrixLimits, Matrix};
-use aixr_precision::{Bf16, F16};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
@@ -41,13 +40,16 @@ pub struct WeightReport {
     pub bf16_matrices: usize,
     pub q4_matrices: usize,
     pub q8_matrices: usize,
+    pub k_quantized_matrices: [usize; 6],
 }
 pub(crate) struct Layer<'a> {
     pub attention_norm: Vec<f32>,
     pub query: Matrix<'a>,
     pub query_bias: Option<Vec<f32>>,
+    pub query_norm: Option<Vec<f32>>,
     pub key: Matrix<'a>,
     pub key_bias: Option<Vec<f32>>,
+    pub key_norm: Option<Vec<f32>>,
     pub value: Matrix<'a>,
     pub value_bias: Option<Vec<f32>>,
     pub output: Matrix<'a>,
@@ -65,6 +67,9 @@ pub struct Model<'a> {
     pub(crate) output: Matrix<'a>,
     pub(crate) output_bias: Option<Vec<f32>>,
     pub(crate) split_half_rope: bool,
+    pub(crate) head_dim: usize,
+    pub(crate) gemma: bool,
+    pub(crate) gemma_fp16_gelu: bool,
     pub(crate) frequencies: Vec<f32>,
     pub(crate) matrix_config: MatrixConfig,
     pub(crate) projection_terms: usize,
@@ -155,31 +160,102 @@ pub fn load_llama<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
 pub fn load_qwen2<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
     load_internal(bytes, limits, Dialect::Qwen2)
 }
+pub fn load_qwen3<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
+    load_internal(bytes, limits, Dialect::Qwen3)
+}
+pub fn load_gemma<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
+    load_internal(bytes, limits, Dialect::Gemma)
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialect {
     Custom,
     CustomText,
     Llama,
     Qwen2,
+    Qwen3,
+    Gemma,
 }
 fn load_internal<'a>(bytes: &'a [u8], limits: &Limits, dialect: Dialect) -> Result<Model<'a>> {
     if bytes.len() > limits.loader.max_file_bytes {
         return Err(Error::Limit("file bytes"));
     }
     let g = aixr_gguf::parse(bytes, &limits.loader.container)?;
-    let (c, shapes, tied_output) = if matches!(dialect, Dialect::Llama | Dialect::Qwen2) {
-        let layout = if dialect == Dialect::Qwen2 {
-            aixr_model_loader::qwen2_layout(&g, &limits.loader)?
-        } else {
-            aixr_model_loader::llama_layout(&g, &limits.loader)?
+    load_parsed(g, Sha256::digest(bytes).into(), limits, dialect)
+}
+/// Exact compact standard family selection for a numbered GGUF shard set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandardFamily {
+    Llama,
+    Qwen2,
+    Qwen3,
+    Gemma,
+}
+pub fn load_shards<'a>(
+    files: &[&'a [u8]],
+    family: StandardFamily,
+    limits: &Limits,
+    max_shards: usize,
+) -> Result<Model<'a>> {
+    let g = aixr_gguf::parse_shards(
+        files,
+        &limits.loader.container,
+        max_shards,
+        limits.loader.max_file_bytes,
+    )?;
+    let mut hash = Sha256::new();
+    hash.update(b"AIXR_GGUF_SHARDS_V1");
+    for file in files {
+        hash.update(
+            u64::try_from(file.len())
+                .map_err(|_| Error::Overflow)?
+                .to_le_bytes(),
+        );
+        hash.update(file);
+    }
+    let dialect = match family {
+        StandardFamily::Llama => Dialect::Llama,
+        StandardFamily::Qwen2 => Dialect::Qwen2,
+        StandardFamily::Qwen3 => Dialect::Qwen3,
+        StandardFamily::Gemma => Dialect::Gemma,
+    };
+    load_parsed(g, hash.finalize().into(), limits, dialect)
+}
+fn load_parsed<'a>(
+    g: Gguf<'a>,
+    fingerprint: [u8; 32],
+    limits: &Limits,
+    dialect: Dialect,
+) -> Result<Model<'a>> {
+    let (c, shapes, tied_output, hd) = if matches!(
+        dialect,
+        Dialect::Llama | Dialect::Qwen2 | Dialect::Qwen3 | Dialect::Gemma
+    ) {
+        let layout = match dialect {
+            Dialect::Llama => aixr_model_loader::llama_layout(&g, &limits.loader)?,
+            Dialect::Qwen2 => aixr_model_loader::qwen2_layout(&g, &limits.loader)?,
+            Dialect::Qwen3 => aixr_model_loader::qwen3_layout(&g, &limits.loader)?,
+            Dialect::Gemma => aixr_model_loader::gemma_layout(&g, &limits.loader)?,
+            _ => unreachable!(),
         };
-        (layout.config, layout.shapes, layout.tied_output)
+        (
+            layout.config,
+            layout.shapes,
+            layout.tied_output,
+            layout.head_dim,
+        )
     } else {
         let c = config(&g, limits, dialect == Dialect::CustomText)?;
         let shapes = aixr_model_loader::expected_shapes(&c)?;
-        (c, shapes, false)
+        let hd = c.head_dim()?;
+        (c, shapes, false, hd)
     };
-    let cache = mul(mul(mul(2, c.kv_width()?)?, c.max_sequence)?, c.layers)?;
+    if !(c.epsilon as f32).is_finite() || c.epsilon as f32 <= 0. {
+        return Err(Error::Metadata("epsilon in F32"));
+    }
+    let cache = mul(
+        mul(mul(mul(2, hd)?, c.kv_heads)?, c.max_sequence)?,
+        c.layers,
+    )?;
     if cache > limits.loader.max_cache_elements {
         return Err(Error::Limit("cache elements"));
     }
@@ -196,6 +272,7 @@ fn load_internal<'a>(bytes: &'a [u8], limits: &Limits, dialect: Dialect) -> Resu
         bf16_matrices: 0,
         q4_matrices: 0,
         q8_matrices: 0,
+        k_quantized_matrices: [0; 6],
     };
     let mut total = 0;
     let mut projection_terms = 0;
@@ -211,7 +288,7 @@ fn load_internal<'a>(bytes: &'a [u8], limits: &Limits, dialect: Dialect) -> Resu
         }
         report.encoded_weight_bytes = add(report.encoded_weight_bytes, d.bytes)?;
         if d.dimensions.len() == 1 {
-            if matches!(d.dtype, Type::Q4_0 | Type::Q8_0) {
+            if d.dtype.is_quantized() {
                 return Err(Error::Tensor(d.name.to_owned()));
             }
             let bytes = mul(d.elements, 4)?;
@@ -231,6 +308,12 @@ fn load_internal<'a>(bytes: &'a [u8], limits: &Limits, dialect: Dialect) -> Resu
                 Type::Bf16 => report.bf16_matrices += 1,
                 Type::Q4_0 => report.q4_matrices += 1,
                 Type::Q8_0 => report.q8_matrices += 1,
+                Type::Q2K => report.k_quantized_matrices[0] += 1,
+                Type::Q3K => report.k_quantized_matrices[1] += 1,
+                Type::Q4K => report.k_quantized_matrices[2] += 1,
+                Type::Q5K => report.k_quantized_matrices[3] += 1,
+                Type::Q6K => report.k_quantized_matrices[4] += 1,
+                Type::Q8K => report.k_quantized_matrices[5] += 1,
             }
         }
     }
@@ -287,8 +370,10 @@ fn load_internal<'a>(bytes: &'a [u8], limits: &Limits, dialect: Dialect) -> Resu
             attention_norm: norm("attn_norm")?,
             query: matrix("attn_q")?,
             query_bias: read_bias(&format!("blk.{i}.attn_q.bias"))?,
+            query_norm: read_bias(&format!("blk.{i}.attn_q_norm.weight"))?,
             key: matrix("attn_k")?,
             key_bias: read_bias(&format!("blk.{i}.attn_k.bias"))?,
+            key_norm: read_bias(&format!("blk.{i}.attn_k_norm.weight"))?,
             value: matrix("attn_v")?,
             value_bias: read_bias(&format!("blk.{i}.attn_v.bias"))?,
             output: matrix("attn_output")?,
@@ -298,13 +383,12 @@ fn load_internal<'a>(bytes: &'a [u8], limits: &Limits, dialect: Dialect) -> Resu
             down: matrix("ffn_down")?,
         });
     }
-    let hd = c.head_dim()?;
     let mut frequencies = zeros(hd / 2)?;
     for (i, f) in frequencies.iter_mut().enumerate() {
         *f = c.rope_base.powf(-2. * i as f64 / hd as f64) as f32;
     }
     Ok(Model {
-        fingerprint: Sha256::digest(bytes).into(),
+        fingerprint,
         config: c,
         layers,
         embedding,
@@ -312,7 +396,10 @@ fn load_internal<'a>(bytes: &'a [u8], limits: &Limits, dialect: Dialect) -> Resu
         output,
         frequencies,
         output_bias: read_bias("output.bias")?,
-        split_half_rope: dialect == Dialect::Qwen2,
+        split_half_rope: matches!(dialect, Dialect::Qwen2 | Dialect::Qwen3 | Dialect::Gemma),
+        head_dim: hd,
+        gemma: dialect == Dialect::Gemma,
+        gemma_fp16_gelu: false,
         projection_terms,
         max_dot_terms: limits.max_dot_terms,
         matrix_config: MatrixConfig {
@@ -322,14 +409,46 @@ fn load_internal<'a>(bytes: &'a [u8], limits: &Limits, dialect: Dialect) -> Resu
         report,
     })
 }
-impl Model<'_> {
+impl<'data> Model<'data> {
+    /// Legacy decoder metadata. Use native head_dim/kv_width/query_width
+    /// below for explicit-head standard architectures, not Config's derived
+    /// width/head helpers.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    /// Versioned model+numerical-policy identity used by native snapshots.
+    pub fn identity(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+    /// Explicit compatibility with the pinned GGML CPU's binary16-rounded
+    /// GELU gate lookup. Default Gemma uses native FP32 tanh GELU. A changed
+    /// numerical policy deliberately invalidates existing native snapshots.
+    pub fn with_gemma_fp16_gelu(mut self) -> Result<Self> {
+        if !self.gemma {
+            return Err(Error::Metadata("Gemma activation policy"));
+        }
+        if !self.gemma_fp16_gelu {
+            let mut hash = Sha256::new();
+            hash.update(b"AIXR_GEMMA_F16_GELU_V1");
+            hash.update(self.fingerprint);
+            self.fingerprint = hash.finalize().into();
+            self.gemma_fp16_gelu = true;
+        }
+        Ok(self)
+    }
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+    pub fn kv_width(&self) -> Result<usize> {
+        mul(self.head_dim, self.config.kv_heads)
+    }
+    pub fn query_width(&self) -> Result<usize> {
+        mul(self.head_dim, self.config.query_heads)
     }
     pub fn weight_report(&self) -> &WeightReport {
         &self.report
     }
-    pub fn session(&self) -> Result<Session<'_, '_>> {
+    pub fn session(&self) -> Result<Session<'_, 'data>> {
         Session::new(self)
     }
     pub(crate) fn project(&self, m: &Matrix<'_>, x: &[f32]) -> Result<Vec<f32>> {
@@ -341,55 +460,6 @@ impl Model<'_> {
         if token >= self.config.vocab {
             return Err(Error::InvalidToken(token));
         }
-        let d = self.config.width;
-        let (block, bytes) = self.embedding.dtype().block();
-        let row_bytes = d / block * bytes;
-        let raw = &self.embedding.bytes()[token * row_bytes..(token + 1) * row_bytes];
-        let mut out = zeros(d)?;
-        match self.embedding.dtype() {
-            Type::F32 => {
-                for (x, b) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
-                    *x = f32::from_le_bytes(*b);
-                }
-            }
-            Type::F16 => {
-                for (x, b) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
-                    *x = F16::from_bits(u16::from_le_bytes(*b)).to_f32();
-                }
-            }
-            Type::Bf16 => {
-                for (x, b) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
-                    *x = Bf16::from_bits(u16::from_le_bytes(*b)).to_f32();
-                }
-            }
-            Type::Q4_0 => {
-                for (x, b) in out
-                    .as_chunks_mut::<32>()
-                    .0
-                    .iter_mut()
-                    .zip(raw.as_chunks::<18>().0)
-                {
-                    let scale = F16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
-                    for (j, &q) in b[2..].iter().enumerate() {
-                        x[j] = scale * (i32::from(q & 15) - 8) as f32;
-                        x[j + 16] = scale * (i32::from(q >> 4) - 8) as f32;
-                    }
-                }
-            }
-            Type::Q8_0 => {
-                for (x, b) in out
-                    .as_chunks_mut::<32>()
-                    .0
-                    .iter_mut()
-                    .zip(raw.as_chunks::<34>().0)
-                {
-                    let scale = F16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
-                    for (x, &q) in x.iter_mut().zip(&b[2..]) {
-                        *x = scale * (q as i8) as f32;
-                    }
-                }
-            }
-        }
-        Ok(out)
+        Ok(self.embedding.row(token)?)
     }
 }

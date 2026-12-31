@@ -29,7 +29,7 @@ pub enum NativeGraphStatus {
     Failed,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NativeGraphEvent {
     pub event: u64,
     pub role: &'static str,
@@ -40,7 +40,7 @@ pub struct NativeGraphEvent {
     pub elements: usize,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct NativeGraphStatistics {
     pub native_submissions: u64,
     pub native_fences_completed: u64,
@@ -51,6 +51,8 @@ pub struct NativeGraphStatistics {
     pub native_dispatches_submitted: u64,
     pub peak_unobserved_submissions: usize,
     pub unobserved_submissions: usize,
+    pub live_events: usize,
+    pub released_events: u64,
     pub retained_readback_bytes: u64,
     pub peak_retained_readback_bytes: u64,
 }
@@ -66,6 +68,8 @@ impl From<AsyncStats> for NativeGraphStatistics {
             native_dispatches_submitted: s.native_dispatches_submitted,
             peak_unobserved_submissions: s.peak_unobserved_submissions,
             unobserved_submissions: s.unobserved_submissions,
+            live_events: s.live_events,
+            released_events: s.released_events,
             retained_readback_bytes: s.retained_readback_bytes,
             peak_retained_readback_bytes: s.peak_retained_readback_bytes,
         }
@@ -77,15 +81,29 @@ pub struct NativeGraphReport {
     pub backend: &'static str,
     pub adapter: VulkanAdapterReport,
     pub native_session_id: u64,
+    /// Complete issue never waits; windowed issue observes native fences
+    /// to enforce its outstanding-command cap and release dead leases.
+    pub issue_mode: &'static str,
     pub fallback_used: bool,
     pub validation: ValidatedGraph,
     pub output: TensorSet,
     pub events: Vec<NativeGraphEvent>,
-    /// Snapshot immediately after all native submissions, before any wait/poll.
+    /// Snapshot after issue. Complete issue has zero waits; windowed issue
+    /// may have observed fences to enforce its admission/retirement policy.
     pub submitted: NativeGraphStatistics,
     pub completed: NativeGraphStatistics,
     /// Host elapsed including the time the caller chose not to poll.
     pub host_elapsed_ns: u128,
+}
+
+/// Actual fence observation and immutable DAG dependency evidence. No invented
+/// per-node GPU timing; native fences are counted separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NativeFenceEvidence {
+    pub issue_mode: &'static str,
+    pub submitted: NativeGraphStatistics,
+    pub completed: NativeGraphStatistics,
+    pub events: Vec<NativeGraphEvent>,
 }
 
 fn execution_error(value: &str, e: aixr_vulkan::Error) -> E {
@@ -219,8 +237,9 @@ fn preflight_limits(
     cmds: &[Command],
     device: &DeviceInfo,
     limits: AsyncLimits,
+    windowed: bool,
 ) -> Result<()> {
-    // This API submits the complete bounded DAG without intermediate host
+    // Complete mode submits the complete bounded DAG without intermediate host
     // waits; reject a larger graph instead of silently chunking/synchronizing.
     let event_count = graph
         .inputs
@@ -271,7 +290,7 @@ fn preflight_limits(
             .checked_add(u64::from(num(n)?) * 4)
             .ok_or_else(|| E::Limit("native async readback byte count overflow".into()))?;
     }
-    if native > limits.max_pending_submissions {
+    if !windowed && native > limits.max_pending_submissions {
         return Err(E::Limit(
             "native async pending submission cap smaller than complete DAG".into(),
         ));
@@ -343,16 +362,17 @@ fn submit_one(
 }
 
 /// A completely issued native graph. No host worker exists; the caller may
-/// poll or wait the actual fences. Every intermediate remains owned until
-/// job destruction; event and native memory limits bound that explicit policy.
+/// poll or wait the actual fences. After issue, completed non-readback events
+/// retire promptly; pending descendants retain their own allocation leases.
 pub struct NativeGraphJob {
     queue: AsyncExecution,
     adapter: VulkanAdapterReport,
     plan: ValidatedGraph,
-    all: Vec<AsyncEvent>,
+    all: Vec<Option<AsyncEvent>>,
     outputs: BTreeMap<String, AsyncEvent>,
     trace: Vec<NativeGraphEvent>,
     submitted: NativeGraphStatistics,
+    issue_mode: &'static str,
     start: Instant,
     cancelled: bool,
     failure: Option<String>,
@@ -362,6 +382,17 @@ pub struct NativeGraphJob {
 /// limits and complete-DAG event/readback caps before the first native upload.
 /// Native allocation or submission failure later drains already issued work
 /// on drop and returns the actual error without any output publication.
+pub fn preflight_native_graph(
+    graph: &Graph,
+    limits: &Limits,
+    device: &DeviceInfo,
+    async_limits: AsyncLimits,
+) -> Result<()> {
+    let plan = validate(graph, limits)?;
+    let cmds = commands(graph, &plan, limits)?;
+    preflight_limits(graph, &plan, &cmds, device, async_limits, false)
+}
+
 pub fn submit_native_graph(
     backend: &VulkanBackend,
     graph: &Graph,
@@ -369,9 +400,35 @@ pub fn submit_native_graph(
     limits: &Limits,
     async_limits: AsyncLimits,
 ) -> Result<NativeGraphJob> {
+    submit_mode(backend, graph, external, limits, async_limits, false)
+}
+
+/// Explicit bounded-window submission. Unlike complete-DAG issue, this
+/// observes the oldest actual native fence whenever the outstanding command
+/// cap is reached. Every node is preflighted before upload; no fallback.
+/// Dead producer event references retire once their own native fence is
+/// observed and all consumers have issued. Consumers independently own
+/// predecessor backing. The wrapper may block while issuing large DAGs.
+pub fn submit_native_graph_windowed(
+    backend: &VulkanBackend,
+    graph: &Graph,
+    external: &TensorSet,
+    limits: &Limits,
+    async_limits: AsyncLimits,
+) -> Result<NativeGraphJob> {
+    submit_mode(backend, graph, external, limits, async_limits, true)
+}
+fn submit_mode(
+    backend: &VulkanBackend,
+    graph: &Graph,
+    external: &TensorSet,
+    limits: &Limits,
+    async_limits: AsyncLimits,
+    windowed: bool,
+) -> Result<NativeGraphJob> {
     let plan = validate(graph, limits)?;
     let cmds = commands(graph, &plan, limits)?;
-    preflight_limits(graph, &plan, &cmds, backend.info(), async_limits)?;
+    preflight_limits(graph, &plan, &cmds, backend.info(), async_limits, windowed)?;
     let resolved = resolve_inputs(graph, external, limits)?;
     let start = Instant::now();
     let mut q = backend
@@ -380,7 +437,21 @@ pub fn submit_native_graph(
     let mut values = BTreeMap::new();
     let mut all = Vec::new();
     let mut traces = Vec::new();
+    let mut use_counts = BTreeMap::<&str, usize>::new();
+    for node in &graph.nodes {
+        for id in &node.inputs {
+            *use_counts.entry(id).or_default() += 1;
+        }
+    }
+    for id in &graph.outputs {
+        *use_counts.entry(id).or_default() += 1;
+    }
+    let mut remaining = BTreeMap::new();
+    let cap = async_limits.max_pending_submissions;
     for input in &graph.inputs {
+        if windowed {
+            window_room(&mut q, &mut all, &remaining, cap)?;
+        }
         let data = resolved[&input.id]
             .data
             .iter()
@@ -389,22 +460,43 @@ pub fn submit_native_graph(
         let event = q.upload(&data).map_err(|e| execution_error(&input.id, e))?;
         traces.push(trace(&q, event, "input", &input.id, "upload")?);
         values.insert(input.id.clone(), event);
-        all.push(event);
+        all.push(Some(event));
+        remaining.insert(
+            event.sequence(),
+            use_counts.get(input.id.as_str()).copied().unwrap_or(0),
+        );
     }
     for (&i, command) in plan.node_order.iter().zip(cmds) {
+        if windowed {
+            window_room(&mut q, &mut all, &remaining, cap)?;
+        }
         let node = &graph.nodes[i];
         let args = node.inputs.iter().map(|id| values[id]).collect::<Vec<_>>();
         let event = submit_one(&mut q, command, &args).map_err(|e| execution_error(&node.id, e))?;
         traces.push(trace(&q, event, "node", &node.id, node.op.name())?);
         values.insert(node.id.clone(), event);
-        all.push(event);
+        all.push(Some(event));
+        remaining.insert(
+            event.sequence(),
+            use_counts.get(node.id.as_str()).copied().unwrap_or(0),
+        );
+        for argument in args {
+            consume(&mut remaining, argument)?;
+        }
     }
     let mut outputs = BTreeMap::new();
     for id in &graph.outputs {
+        if windowed {
+            window_room(&mut q, &mut all, &remaining, cap)?;
+        }
         let event = q.download(values[id]).map_err(|e| execution_error(id, e))?;
+        consume(&mut remaining, values[id])?;
         traces.push(trace(&q, event, "output", id, "download")?);
         outputs.insert(id.clone(), event);
-        all.push(event);
+        all.push(Some(event));
+    }
+    if windowed {
+        retire_dead(&mut q, &mut all, &remaining)?;
     }
     let submitted = q.stats().into();
     Ok(NativeGraphJob {
@@ -415,10 +507,87 @@ pub fn submit_native_graph(
         outputs,
         trace: traces,
         submitted,
+        issue_mode: if windowed {
+            "windowed"
+        } else {
+            "complete_without_waits"
+        },
         start,
         cancelled: false,
         failure: None,
     })
+}
+fn consume(remaining: &mut BTreeMap<u64, usize>, event: AsyncEvent) -> Result<()> {
+    let count = remaining
+        .get_mut(&event.sequence())
+        .ok_or_else(|| E::Validation("missing native value use count".into()))?;
+    *count = count
+        .checked_sub(1)
+        .ok_or_else(|| E::Validation("native value use count underflow".into()))?;
+    Ok(())
+}
+
+fn retire_dead(
+    q: &mut AsyncExecution,
+    all: &mut [Option<AsyncEvent>],
+    remaining: &BTreeMap<u64, usize>,
+) -> Result<()> {
+    for slot in all {
+        let Some(event) = *slot else { continue };
+        if remaining.get(&event.sequence()) == Some(&0)
+            && q.event_info(event)
+                .map_err(|e| execution_error("liveness", e))?
+                .status
+                .is_terminal()
+        {
+            q.release(event)
+                .map_err(|e| execution_error("liveness", e))?;
+            *slot = None;
+        }
+    }
+    Ok(())
+}
+
+/// Observe an actual previously submitted fence, never borrow a raw native
+/// buffer beyond its checked owner. Before the next issue, retire dead
+/// references. A completion error aborts issue; AsyncExecution Drop drains
+/// every already submitted command before resources can be returned.
+fn window_room(
+    q: &mut AsyncExecution,
+    all: &mut [Option<AsyncEvent>],
+    remaining: &BTreeMap<u64, usize>,
+    cap: usize,
+) -> Result<()> {
+    retire_dead(q, all, remaining)?;
+    while q.stats().unobserved_submissions >= cap {
+        let mut oldest = None;
+        for event in all.iter().flatten().copied() {
+            let info = q
+                .event_info(event)
+                .map_err(|e| execution_error("window", e))?;
+            if !info.status.is_terminal() {
+                oldest = Some(event);
+                break;
+            }
+        }
+        let event = oldest.ok_or_else(|| {
+            E::Validation("native pending count disagrees with event table".into())
+        })?;
+        let status = q
+            .wait(event, Duration::from_millis(2))
+            .map_err(|e| execution_error("window", e))?;
+        if status == AsyncEventStatus::Failed {
+            return Err(E::Execution {
+                node: "native async window".into(),
+                detail: q
+                    .failure(event)
+                    .map_err(|e| execution_error("window", e))?
+                    .map_or_else(|| "unknown native failure".into(), |e| e.to_string()),
+            });
+        }
+        retire_dead(q, all, remaining)?;
+    }
+    Ok(())
 }
 impl NativeGraphJob {
     pub fn submitted(&self) -> NativeGraphStatistics {
@@ -426,6 +595,14 @@ impl NativeGraphJob {
     }
     pub fn statistics(&self) -> NativeGraphStatistics {
         self.queue.stats().into()
+    }
+    pub fn evidence(&self) -> NativeFenceEvidence {
+        NativeFenceEvidence {
+            issue_mode: self.issue_mode,
+            submitted: self.submitted(),
+            completed: self.statistics(),
+            events: self.trace.clone(),
+        }
     }
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
@@ -454,7 +631,7 @@ impl NativeGraphJob {
         Ok(self.status())
     }
     fn discard_results(&mut self) -> Result<()> {
-        for &e in &self.all {
+        for e in self.all.iter().flatten().copied() {
             self.queue
                 .cancel(e)
                 .map_err(|err| execution_error("cancel", err))?;
@@ -470,7 +647,7 @@ impl NativeGraphJob {
     pub fn wait(&mut self, timeout: Duration) -> Result<NativeGraphStatus> {
         let start = Instant::now();
         for index in 0..self.all.len() {
-            let e = self.all[index];
+            let Some(e) = self.all[index] else { continue };
             let remaining = timeout.saturating_sub(start.elapsed());
             let state = self
                 .queue
@@ -484,6 +661,19 @@ impl NativeGraphJob {
                         .map_or_else(|| "unknown fence failure".into(), |err| err.to_string()),
                 );
                 self.discard_results()?;
+            }
+            // All consumers have already been issued. Their pending resource
+            // bundles pin producer backing until each native fence completes.
+            // Retire completed value records instead of retaining an extra
+            // graph-wide reference. Keep successful requested readbacks.
+            let keep_result = !self.cancelled
+                && self.failure.is_none()
+                && self.outputs.values().any(|&out| out == e);
+            if state.is_terminal() && !keep_result {
+                self.queue
+                    .release(e)
+                    .map_err(|err| execution_error("retire", err))?;
+                self.all[index] = None;
             }
         }
         Ok(self.status())
@@ -557,6 +747,7 @@ impl NativeGraphJob {
                 physical_gpu: self.adapter.physical_gpu,
             },
             native_session_id: self.queue.session_id(),
+            issue_mode: self.issue_mode,
             fallback_used: false,
             validation: self.plan.clone(),
             output,

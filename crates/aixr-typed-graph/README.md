@@ -145,31 +145,28 @@ cargo run --locked -p aixr-typed-graph --features vulkan -- \
   vulkan-run crates/aixr-typed-graph/fixtures/typed-vulkan.json 0 allow-software
 ```
 
-The native GPU subset accepts I32, U8 and Bool; all seven integer binary
-operators (including div/rem), neg/abs, all integer comparisons, Bool
-Eq/Ne, logical And/Or/Xor/Not, reshape aliases, materialized broadcast, and
-integer Sum/Product/Min/Max and Bool All/Any single/all/multi-axis reductions.
-The actual embedded integer-only shader uses checked 32-bit word
-addressing with rank at most 16. U8 and Bool are explicitly widened to
-four-byte words on this Vulkan path, not packed byte storage. Checked,
-saturating and wrapping arithmetic follow widened integer semantics; zero
-divisor fails regardless of overflow policy. One scalar device status
-readback is made only for operations that can fail.
+The native GPU subset accepts I32/I64/U8/Bool integer arithmetic,
+comparisons, logical operations, reshape and broadcast, ordered reductions,
+native matmul, permutation, positive-step slice, gather and deterministic
+integer/Bool scatter. I64 and I64-indexed operations gate on advertised
+shaderInt64. U8 and Bool now physically pack four logical bytes per aligned
+resident word; final tail padding is charged. F32/F64 raw IEEE storage
+supports explicit exact/round casts and checked bit-preserving layout
+operations, not general float arithmetic. Unsupported/dead variants are
+preflight rejected without CPU fallback.
 
-The API `execute_vulkan_validated(&validated, &inputs, &gpu, max_resident_bytes)`
-preflights every dtype, node, shape and widened resident-word admission
-before any tensor transfer, including dead nodes and empty tensors. I64,
-F32/F64 in this dialect, and all unimplemented operators fail explicitly.
-Supported node outputs stay device-resident until last consumer; only graph
-outputs and arithmetic status words are downloaded. The report contains
-actual adapter identity, session-counter deltas (exclusive session needed
-for isolated accounting), no fallback, and a conservative sum of widened
-word backing. The physical Vulkan ledger separately controls allocations.
+The API execute_vulkan_validated preflights every dtype, node, shape,
+resident word admission and native work limit before any input transfer.
+Supported node outputs stay resident until last consumer; only graph
+outputs and arithmetic/validation status words are downloaded. The report
+contains actual adapter identity, session-counter deltas (exclusive session
+needed for isolated accounting), no fallback, and a conservative sum of
+rounded word backing. Vulkan's ledger separately controls actual allocations.
 
-`TypedSession`, the common asynchronous Runtime typed API, and the typed
-C ABI remain CPU-only; this is the standalone strict Vulkan graph path,
-not a claim of device-integrated session scheduling or physical GPU testing.
-See [native typed Vulkan details](../aixr-vulkan/TYPED_OPERATIONS.md).
+Use explicitly registered Vulkan devices via the common Runtime typed API
+and native C ABI as well as the strict standalone typed Vulkan graph.
+The additional direct backend I8/I16/U16/U32/U64 scalar types do not imply
+new graph schema dtypes. See [native typed Vulkan details](../aixr-vulkan/TYPED_OPERATIONS.md).
 
 Reduction graph admission also enforces the native default limits of
 65,536 terms per output lane and 16,777,216 total term visits before any

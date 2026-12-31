@@ -3,7 +3,7 @@
 use aixr_graph::{
     io::{load_graph, load_inputs, write_outputs},
     schema::{Limits, TensorSet},
-    vulkan::native_async::{submit_native_graph, NativeGraphStatus},
+    vulkan::native_async::{submit_native_graph, submit_native_graph_windowed, NativeGraphStatus},
     GraphError as E, Result,
 };
 use aixr_vulkan::{
@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-const HELP:&str="aixr-async GRAPH --device vulkan:N [--allow-software-vulkan] [--inputs FILE] [--output FILE] [--max-events N] [--max-pending N] [--max-readback-bytes N] [--max-device-bytes N] [--max-staging-bytes N] [--max-total-bytes N] [--mapped-staging-block N]\n\nSubmits a complete bounded native F32 Vulkan graph without a host worker or intermediate fence waits. Unsupported operations and event/device limits fail explicitly. JSON includes actual native event/dependency trace, submission and fence counters. Output file must not exist.";
+const HELP:&str="aixr-async GRAPH --device vulkan:N [--allow-software-vulkan] [--inputs FILE] [--output FILE] [--max-events N] [--max-pending N] [--windowed] [--max-readback-bytes N] [--max-device-bytes N] [--max-staging-bytes N] [--max-total-bytes N] [--mapped-staging-block N]\n\nSubmits a complete bounded native F32 Vulkan graph without a host worker or intermediate fence waits (unless explicit --windowed bounds pending work and retires dead leases). Unsupported operations and event/device limits fail explicitly. JSON includes actual native event/dependency trace, submission and fence counters. Output file must not exist.";
 
 fn bad(msg: impl Into<String>) -> E {
     E::Validation(msg.into())
@@ -44,7 +44,7 @@ fn run() -> Result<()> {
             continue;
         }
         if options && arg.starts_with("--") {
-            if arg == "--allow-software-vulkan" {
+            if matches!(arg.as_str(), "--allow-software-vulkan" | "--windowed") {
                 if !flags.insert(arg.as_str()) {
                     return Err(bad(format!("duplicate {arg}")));
                 }
@@ -146,7 +146,11 @@ fn run() -> Result<()> {
         VulkanBackend::open_with_memory_budget(AdapterSelector::Index(index), policy, memory_budget)
             .map_err(error)?
     };
-    let mut job = submit_native_graph(&backend, &graph, &external, &limits, async_limits)?;
+    let mut job = if flags.contains("--windowed") {
+        submit_native_graph_windowed(&backend, &graph, &external, &limits, async_limits)?
+    } else {
+        submit_native_graph(&backend, &graph, &external, &limits, async_limits)?
+    };
     loop {
         match job.wait(Duration::MAX)? {
             NativeGraphStatus::Ready => break,

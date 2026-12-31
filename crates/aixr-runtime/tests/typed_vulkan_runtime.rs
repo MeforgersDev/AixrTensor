@@ -134,9 +134,9 @@ fn shared_float_and_typed_device_context_admission_and_exact_native_results() {
     assert_eq!(trace.adapter, a);
     assert_eq!(trace.context_index, 0);
     assert_eq!(trace.dispatches, 4);
-    assert_eq!(trace.tensor_upload_bytes, 52);
+    assert_eq!(trace.tensor_upload_bytes, 44);
     assert_eq!(trace.validation_download_bytes, 8);
-    assert_eq!(trace.download_bytes, 128);
+    assert_eq!(trace.download_bytes, 80);
     assert!(trace.parameter_upload_bytes > 0 && trace.submissions >= 4);
     assert_eq!(report.report.execution.device, "vulkan:typed_native");
     assert!(!report.report.execution.fallback_used);
@@ -275,14 +275,14 @@ fn feature_gated_i64_runtime_exact_native_payload_and_resident_cap() {
             {"id":"mask","inputs":["y","b"],"op":{"kind":"compare","op":"lt"}}
         ],"outputs":["y","mask"]
     })).unwrap();
-    // 5 I64 values = 40 bytes; 2 logical Bool outputs = 8 resident bytes.
+    // 5 I64 values = 40 bytes; 2 logical Bool outputs = 4 packed resident bytes.
     let before = r.vulkan_context_stats(d).unwrap();
     assert!(r
-        .open_typed_session_with_device_budget(d, &g, &Default::default(), config(), 47)
+        .open_typed_session_with_device_budget(d, &g, &Default::default(), config(), 43)
         .is_err());
     assert_eq!(r.vulkan_context_stats(d).unwrap(), before);
     let owner = r
-        .open_typed_session_with_device_budget(d, &g, &Default::default(), config(), 48)
+        .open_typed_session_with_device_budget(d, &g, &Default::default(), config(), 44)
         .unwrap();
     let x: tg::TensorSet = serde_json::from_value(
         json!({"x":{"shape":[2],"data":{"dtype":"i64","values":[9007199254740993i64,i64::MAX]}}}),
@@ -301,9 +301,9 @@ fn feature_gated_i64_runtime_exact_native_payload_and_resident_cap() {
         matches!(&report.report.execution.outputs["mask"].data,tg::Data::Bool(v) if v==&[false,true])
     );
     let vk = report.vulkan.unwrap();
-    assert_eq!(vk.admitted_resident_word_bytes, 48);
+    assert_eq!(vk.admitted_resident_word_bytes, 44);
     assert_eq!(vk.tensor_upload_bytes, 24);
-    assert_eq!(vk.download_bytes, 24);
+    assert_eq!(vk.download_bytes, 20);
     assert_eq!(vk.dispatches, 2);
     assert_eq!(vk.validation_download_bytes, 0);
     r.release_typed_job(owner, j).unwrap();

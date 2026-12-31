@@ -9,7 +9,6 @@ mod state;
 use aixr_compact_decoder::{Model, Session as Decoder};
 use aixr_tokenizer::{EncodeSpecial, Piece, TokenId, Tokenizer};
 pub use batch::Batch;
-use sha2::{Digest, Sha256};
 pub use state::CHECKPOINT_VERSION;
 
 #[derive(Debug)]
@@ -99,6 +98,9 @@ enum LoadFamily {
     LlamaSpm,
     LlamaBpe,
     Qwen2Bpe,
+    Qwen3Bpe,
+    GemmaSpm,
+    GemmaSpmFp16Gelu,
 }
 impl<'data> Engine<'data> {
     pub fn load(bytes: &'data [u8], limits: Limits) -> Result<Self> {
@@ -114,6 +116,15 @@ impl<'data> Engine<'data> {
     pub fn load_qwen2(bytes: &'data [u8], limits: Limits) -> Result<Self> {
         Self::load_family(bytes, limits, LoadFamily::Qwen2Bpe)
     }
+    pub fn load_qwen3(bytes: &'data [u8], limits: Limits) -> Result<Self> {
+        Self::load_family(bytes, limits, LoadFamily::Qwen3Bpe)
+    }
+    pub fn load_gemma(bytes: &'data [u8], limits: Limits) -> Result<Self> {
+        Self::load_family(bytes, limits, LoadFamily::GemmaSpm)
+    }
+    pub fn load_gemma_fp16_gelu(bytes: &'data [u8], limits: Limits) -> Result<Self> {
+        Self::load_family(bytes, limits, LoadFamily::GemmaSpmFp16Gelu)
+    }
     fn load_family(bytes: &'data [u8], limits: Limits, family: LoadFamily) -> Result<Self> {
         if bytes.len() > limits.runtime.decoder.loader.max_file_bytes {
             return Err(Error::Limit("file bytes"));
@@ -121,11 +132,13 @@ impl<'data> Engine<'data> {
         let g = aixr_gguf::parse(bytes, &limits.runtime.decoder.loader.container)?;
         let tokenizer = match family {
             LoadFamily::Custom => aixr_tokenizer::from_gguf(&g, limits.runtime.tokenizer)?,
-            LoadFamily::LlamaSpm => aixr_tokenizer::from_llama_gguf(&g, limits.runtime.tokenizer)?,
-            LoadFamily::LlamaBpe | LoadFamily::Qwen2Bpe => {
+            LoadFamily::LlamaSpm | LoadFamily::GemmaSpm | LoadFamily::GemmaSpmFp16Gelu => {
+                aixr_tokenizer::from_llama_gguf(&g, limits.runtime.tokenizer)?
+            }
+            LoadFamily::LlamaBpe | LoadFamily::Qwen2Bpe | LoadFamily::Qwen3Bpe => {
                 let qwen = g.metadata.get("tokenizer.ggml.pre")
                     == Some(&aixr_gguf::Value::String("qwen2"));
-                if qwen != (family == LoadFamily::Qwen2Bpe) {
+                if qwen != matches!(family, LoadFamily::Qwen2Bpe | LoadFamily::Qwen3Bpe) {
                     return Err(Error::Invalid("pretokenizer/model family mismatch"));
                 }
                 aixr_tokenizer::from_gpt2_gguf(&g, limits.runtime.tokenizer)?
@@ -153,11 +166,21 @@ impl<'data> Engine<'data> {
             LoadFamily::Qwen2Bpe => {
                 aixr_compact_decoder::load_qwen2(bytes, &limits.runtime.decoder)?
             }
+            LoadFamily::Qwen3Bpe => {
+                aixr_compact_decoder::load_qwen3(bytes, &limits.runtime.decoder)?
+            }
+            LoadFamily::GemmaSpm => {
+                aixr_compact_decoder::load_gemma(bytes, &limits.runtime.decoder)?
+            }
+            LoadFamily::GemmaSpmFp16Gelu => {
+                aixr_compact_decoder::load_gemma(bytes, &limits.runtime.decoder)?
+                    .with_gemma_fp16_gelu()?
+            }
         };
         if tokenizer.len() != model.config().vocab {
             return Err(Error::Invalid("vocabulary size"));
         }
-        let fingerprint = Sha256::digest(bytes).into();
+        let fingerprint = model.identity();
         Ok(Self {
             model,
             tokenizer,
@@ -275,13 +298,14 @@ impl<'data> Engine<'data> {
     fn dot_terms(&self, steps: usize) -> Result<usize> {
         let c = self.model.config();
         let d = c.width;
-        let k = c.kv_width().map_err(|_| Error::Overflow)?;
+        let k = self.model.kv_width().map_err(|_| Error::Overflow)?;
+        let q = self.model.query_width().map_err(|_| Error::Overflow)?;
         let layer = add(
-            add(mul(mul(2, d)?, d)?, mul(mul(2, k)?, d)?)?,
+            add(mul(mul(2, q)?, d)?, mul(mul(2, k)?, d)?)?,
             mul(mul(3, c.hidden)?, d)?,
         )?;
         let projection = add(mul(layer, c.layers)?, mul(c.vocab, d)?)?;
-        let attention = mul(mul(2, d)?, c.layers)?;
+        let attention = mul(mul(2, q)?, c.layers)?;
         // Sum 1..=steps with checked integer arithmetic, avoiding a
         // metadata-controlled loop at admission. Divide a factor before
         // multiplying to avoid false intermediate overflow.
@@ -298,7 +322,7 @@ impl<'data> Engine<'data> {
         mul(
             mul(
                 mul(
-                    mul(steps, c.kv_width().map_err(|_| Error::Overflow)?)?,
+                    mul(steps, self.model.kv_width().map_err(|_| Error::Overflow)?)?,
                     c.layers,
                 )?,
                 2,

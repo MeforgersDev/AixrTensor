@@ -11,11 +11,19 @@ use std::sync::{
 
 mod policy;
 mod state;
+mod window;
 pub use policy::{
     BatchSample, BatchSource, DatasetConfig, DatasetLimits, DatasetMetrics, DatasetStep,
     DatasetTrainer, InMemorySource, JsonLinesLimits, JsonLinesSource, LearningRateSchedule,
     LossScaleConfig, LossScaleState, ManagedStep, ManagedTrainer, ParameterStorage,
     PrecisionStatistics, TailPolicy, TrainingPolicy,
+};
+pub use window::{
+    CheckpointEntry, CheckpointPolicy, CheckpointRanking, CheckpointVault, DistributedConfig,
+    DistributedStatistics, DistributedStep, GroupAlgorithm, GroupSlot, HalfAppend,
+    HalfExecutionLimits, HalfStatistics, HalfWindowTrainer, ParameterGroup, WindowConfig,
+    WindowDatasetProgress, WindowDatasetTrainer, WindowDatasetUpdate, WindowProgress,
+    WindowTrainer,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]

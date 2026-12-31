@@ -81,6 +81,9 @@ fn generate(dtype: Type, rows: usize, cols: usize, rng: &mut Rng) -> (Vec<u8>, V
                     });
                 }
             }
+            Type::Q2K | Type::Q3K | Type::Q4K | Type::Q5K | Type::Q6K | Type::Q8K => {
+                unreachable!("K fixtures have separate tests")
+            }
             Type::F32 => {
                 for _ in 0..cols {
                     let x = (rng.next() as i32 as f32) / (i32::MAX as f32);

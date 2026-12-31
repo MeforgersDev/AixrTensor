@@ -1,0 +1,1116 @@
+//! Checked symbolic ONNX specialization to the actual native six-dtype graph.
+//! Input shape bindings are exact, output declarations independently verified,
+//! and a bounded reusable cache is keyed by concrete shapes/dtypes of an
+//! immutable parsed model. No external runtime dependency.
+use crate::{
+    invalid,
+    typed_proto::{self, Attr, Declaration, Dimension, Model, Node},
+    Result,
+};
+use aixr_typed_graph as tg;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeBounds {
+    pub min: usize,
+    pub max: usize,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanLimits {
+    pub max_plans: usize,
+    pub max_retained_logical_bytes: usize,
+}
+impl Default for PlanLimits {
+    fn default() -> Self {
+        Self {
+            max_plans: 8,
+            max_retained_logical_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub resident_plans: usize,
+    /// Conservative sum of native graph logical byte admission, not process RSS.
+    pub retained_logical_bytes: usize,
+}
+pub struct TypedOnnxModel {
+    model: Model,
+    limits: tg::Limits,
+}
+fn err(e: tg::GraphError) -> crate::ImportError {
+    invalid(e.to_string())
+}
+fn count(v: usize, max: usize, label: &str) -> Result<()> {
+    if v > max {
+        Err(invalid(format!("{label} limit")))
+    } else {
+        Ok(())
+    }
+}
+fn add(v: usize, w: usize) -> Result<usize> {
+    v.checked_add(w)
+        .ok_or_else(|| invalid("typed ONNX size overflow"))
+}
+fn declare(
+    d: &Declaration,
+    meta: &tg::ValueInfo,
+    b: &mut BTreeMap<String, usize>,
+    bounds: &BTreeMap<String, ShapeBounds>,
+) -> Result<()> {
+    if d.dtype != meta.dtype || d.shape.len() != meta.shape.len() {
+        return Err(invalid(format!(
+            "ONNX declared dtype/rank mismatch: {}",
+            d.name
+        )));
+    }
+    for (axis, (expected, &actual)) in d.shape.iter().zip(&meta.shape).enumerate() {
+        match expected {
+            Dimension::Fixed(n) if *n != actual => {
+                return Err(invalid(format!(
+                    "ONNX fixed dimension mismatch: {} axis {axis}",
+                    d.name
+                )))
+            }
+            Dimension::Symbol(s) => {
+                if let Some(r) = bounds.get(s) {
+                    if actual < r.min || actual > r.max {
+                        return Err(invalid(format!("symbol {s} outside configured range")));
+                    }
+                }
+                match b.get(s) {
+                    Some(n) if *n != actual => {
+                        return Err(invalid(format!("ONNX symbolic equality mismatch: {s}")))
+                    }
+                    Some(_) => {}
+                    None => {
+                        b.insert(s.clone(), actual);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
+    let mut all: BTreeSet<_> = m.constants.keys().cloned().collect();
+    let mut declarations = BTreeSet::new();
+    for x in &m.inputs {
+        if !declarations.insert(x.name.clone()) {
+            return Err(invalid("duplicate external ONNX input declaration"));
+        }
+        // Older IR may declare initializers as inputs. This profile refuses
+        // overrides rather than treating fixed weights as mutable runtime data.
+        if !all.insert(x.name.clone()) {
+            return Err(invalid(
+                "initializer is also a declared input; overriding unsupported",
+            ));
+        }
+    }
+    let supported = [
+        "Add",
+        "Sub",
+        "Mul",
+        "Div",
+        "Neg",
+        "Abs",
+        "Relu",
+        "Exp",
+        "Log",
+        "Sqrt",
+        "Sin",
+        "Cos",
+        "Tanh",
+        "Sigmoid",
+        "Softplus",
+        "Equal",
+        "Greater",
+        "Less",
+        "GreaterOrEqual",
+        "LessOrEqual",
+        "And",
+        "Or",
+        "Xor",
+        "Not",
+        "Where",
+        "MatMul",
+        "Min",
+        "Max",
+        "Identity",
+        "Cast",
+        "Shape",
+        "Reshape",
+        "Expand",
+        "Transpose",
+        "Concat",
+        "ReduceSum",
+        "ReduceMean",
+        "ReduceMin",
+        "ReduceMax",
+        "ReduceProd",
+        "Gather",
+        "GatherElements",
+        "GatherND",
+        "Slice",
+        "Squeeze",
+        "Unsqueeze",
+    ];
+    for n in &m.nodes {
+        if !supported.contains(&n.op.as_str()) {
+            return Err(invalid(format!(
+                "unsupported typed opset13 operator {}",
+                n.op
+            )));
+        }
+        for (i, input) in n.inputs.iter().enumerate() {
+            if input.is_empty()
+                && matches!(
+                    (n.op.as_str(), i),
+                    ("ReduceSum", 1) | ("Squeeze", 1) | ("Slice", 3 | 4)
+                )
+            {
+                continue;
+            }
+            if !all.contains(input) {
+                return Err(invalid(format!(
+                    "unknown or non-topological ONNX input {input}"
+                )));
+            }
+        }
+        if !all.insert(n.output.clone()) {
+            return Err(invalid("duplicate ONNX value identifier"));
+        }
+    }
+    let mut outputs = BTreeSet::new();
+    for x in &m.outputs {
+        if !all.contains(&x.name) || !outputs.insert(&x.name) {
+            return Err(invalid("missing or duplicate ONNX output"));
+        }
+    }
+    let mut mids = BTreeSet::new();
+    for x in &m.intermediates {
+        if !all.contains(&x.name) || !mids.insert(&x.name) {
+            return Err(invalid(
+                "missing or duplicate ONNX intermediate declaration",
+            ));
+        }
+    }
+    count(
+        add(m.inputs.len(), m.constants.len())?,
+        l.max_inputs,
+        "typed ONNX inputs",
+    )
+}
+pub fn import_typed(bytes: &[u8], limits: &tg::Limits) -> Result<TypedOnnxModel> {
+    let model = typed_proto::model(bytes, limits)?;
+    check_structure(&model, limits)?;
+    Ok(TypedOnnxModel {
+        model,
+        limits: limits.clone(),
+    })
+}
+pub fn load_typed(path: &Path, limits: &tg::Limits) -> Result<TypedOnnxModel> {
+    import_typed(
+        &aixr_graph::io::read_bounded(path, limits.max_file_bytes)?,
+        limits,
+    )
+}
+type ShapeKey = Vec<(Vec<usize>, tg::DType)>;
+impl TypedOnnxModel {
+    pub fn inputs(&self) -> &[Declaration] {
+        &self.model.inputs
+    }
+    pub fn outputs(&self) -> &[Declaration] {
+        &self.model.outputs
+    }
+    fn validate_bounds(&self, bounds: &BTreeMap<String, ShapeBounds>) -> Result<()> {
+        let symbols: BTreeSet<_> = self
+            .model
+            .inputs
+            .iter()
+            .chain(&self.model.outputs)
+            .chain(&self.model.intermediates)
+            .flat_map(|d| &d.shape)
+            .filter_map(|d| {
+                if let Dimension::Symbol(s) = d {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (k, v) in bounds {
+            if !symbols.contains(k) || v.min > v.max || v.max > self.limits.max_elements {
+                return Err(invalid("unknown symbol or invalid shape range"));
+            }
+        }
+        Ok(())
+    }
+    fn key_from<'a>(
+        &self,
+        external: impl Iterator<Item = (&'a String, (&'a [usize], tg::DType))>,
+    ) -> Result<ShapeKey> {
+        let map: BTreeMap<_, _> = external.collect();
+        if map.len() != self.model.inputs.len() {
+            return Err(invalid("ONNX external input count mismatch"));
+        }
+        self.model
+            .inputs
+            .iter()
+            .map(|d| {
+                let (shape, dt) = map
+                    .get(&d.name)
+                    .ok_or_else(|| invalid(format!("missing input {}", d.name)))?;
+                if *dt != d.dtype {
+                    return Err(invalid("ONNX external input dtype mismatch"));
+                }
+                if shape.iter().any(|&v| v > self.limits.max_elements) {
+                    return Err(invalid("ONNX input axis limit"));
+                }
+                Ok((shape.to_vec(), *dt))
+            })
+            .collect()
+    }
+    pub fn specialize(
+        &self,
+        external: &tg::TensorSet,
+        bounds: &BTreeMap<String, ShapeBounds>,
+    ) -> Result<tg::Graph> {
+        self.validate_bounds(bounds)?;
+        let key = self.key_from(
+            external
+                .iter()
+                .map(|(k, v)| (k, (v.shape.as_slice(), v.data.dtype()))),
+        )?;
+        self.compile(&key, bounds).map(|p| p.0)
+    }
+    fn compile(
+        &self,
+        key: &ShapeKey,
+        bounds: &BTreeMap<String, ShapeBounds>,
+    ) -> Result<(tg::Graph, tg::ValidatedGraph)> {
+        let mut c = Compiler::new(&self.model, &self.limits);
+        let mut bindings = BTreeMap::new();
+        for (d, (shape, dt)) in self.model.inputs.iter().zip(key) {
+            let info = tg::native_value_info(shape.clone(), *dt, &self.limits).map_err(err)?;
+            declare(d, &info, &mut bindings, bounds)?;
+            c.input(d.name.clone(), shape.clone(), *dt, None)?;
+        }
+        for (id, lit) in &self.model.constants {
+            c.constant(id.clone(), lit.clone())?;
+        }
+        for n in &self.model.nodes {
+            c.lower(n.clone())?;
+        }
+        for d in self.model.intermediates.iter().chain(&self.model.outputs) {
+            let v = c.info(&d.name)?;
+            declare(d, v, &mut bindings, bounds)?;
+        }
+        c.graph.outputs = self.model.outputs.iter().map(|x| x.name.clone()).collect();
+        let v = tg::validate(&c.graph, &self.limits).map_err(err)?;
+        Ok((c.graph, v))
+    }
+}
+
+struct Cached {
+    key: ShapeKey,
+    plan: Arc<tg::ValidatedGraph>,
+}
+/// Model and limits are immutable for cache lifetime. LRU is local to one
+/// session; failed specialization leaves resident entries unchanged.
+pub struct TypedOnnxSession {
+    model: TypedOnnxModel,
+    bounds: BTreeMap<String, ShapeBounds>,
+    config: PlanLimits,
+    plans: Vec<Cached>,
+    stats: PlanStats,
+}
+impl TypedOnnxSession {
+    pub fn new(
+        model: TypedOnnxModel,
+        bounds: BTreeMap<String, ShapeBounds>,
+        config: PlanLimits,
+    ) -> Result<Self> {
+        if config.max_plans == 0
+            || config.max_plans > 1024
+            || config.max_retained_logical_bytes == 0
+        {
+            return Err(invalid("invalid specialization cache limits"));
+        }
+        model.validate_bounds(&bounds)?;
+        Ok(Self {
+            model,
+            bounds,
+            config,
+            plans: vec![],
+            stats: PlanStats::default(),
+        })
+    }
+    pub fn stats(&self) -> PlanStats {
+        self.stats
+    }
+    pub fn clear(&mut self) {
+        self.plans.clear();
+        self.stats.resident_plans = 0;
+        self.stats.retained_logical_bytes = 0;
+    }
+    fn plan(&mut self, key: ShapeKey) -> Result<Arc<tg::ValidatedGraph>> {
+        if let Some(i) = self.plans.iter().position(|p| p.key == key) {
+            let p = self.plans.remove(i);
+            let plan = p.plan.clone();
+            self.plans.push(p);
+            self.stats.hits = self.stats.hits.saturating_add(1);
+            return Ok(plan);
+        }
+        self.stats.misses = self.stats.misses.saturating_add(1);
+        let (_, plan) = self.model.compile(&key, &self.bounds)?;
+        let bytes = plan.total_logical_bytes();
+        if bytes > self.config.max_retained_logical_bytes {
+            return Err(invalid("specialized native graph exceeds cache budget"));
+        }
+        while self.plans.len() >= self.config.max_plans
+            || add(self.stats.retained_logical_bytes, bytes)?
+                > self.config.max_retained_logical_bytes
+        {
+            let old = self.plans.remove(0);
+            self.stats.retained_logical_bytes -= old.plan.total_logical_bytes();
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+        }
+        let plan = Arc::new(plan);
+        self.stats.retained_logical_bytes = add(self.stats.retained_logical_bytes, bytes)?;
+        self.plans.push(Cached {
+            key,
+            plan: plan.clone(),
+        });
+        self.stats.resident_plans = self.plans.len();
+        Ok(plan)
+    }
+    pub fn run(&mut self, external: &tg::TensorSet) -> Result<tg::ExecutionReport> {
+        let key = self.model.key_from(
+            external
+                .iter()
+                .map(|(k, v)| (k, (v.shape.as_slice(), v.data.dtype()))),
+        )?;
+        let plan = self.plan(key)?;
+        tg::execute_validated(&plan, external).map_err(err)
+    }
+    pub fn run_binary(&mut self, external: &tg::BinaryTensorSet) -> Result<tg::BinaryTensorSet> {
+        let key = self.model.key_from(
+            external
+                .iter()
+                .map(|(k, v)| (k, (v.shape.as_slice(), v.dtype))),
+        )?;
+        let plan = self.plan(key)?;
+        tg::execute_binary_validated(&plan, external, &self.model.limits).map_err(err)
+    }
+}
+struct Compiler<'a> {
+    graph: tg::Graph,
+    l: &'a tg::Limits,
+    values: BTreeMap<String, tg::ValueInfo>,
+    constants: BTreeMap<String, tg::Literal>,
+    reserved: BTreeSet<String>,
+    generated: usize,
+    logical_bytes: usize,
+    edges: usize,
+}
+impl<'a> Compiler<'a> {
+    fn new(m: &Model, l: &'a tg::Limits) -> Self {
+        let reserved = m
+            .inputs
+            .iter()
+            .chain(&m.outputs)
+            .chain(&m.intermediates)
+            .map(|x| x.name.clone())
+            .chain(m.constants.keys().cloned())
+            .chain(m.nodes.iter().map(|n| n.output.clone()))
+            .chain(m.nodes.iter().flat_map(|n| n.inputs.iter().cloned()))
+            .collect();
+        Self {
+            graph: tg::Graph {
+                version: 1,
+                inputs: vec![],
+                nodes: vec![],
+                outputs: vec![],
+            },
+            l,
+            values: BTreeMap::new(),
+            constants: BTreeMap::new(),
+            reserved,
+            generated: 0,
+            logical_bytes: 0,
+            edges: 0,
+        }
+    }
+    fn info(&self, id: &str) -> Result<&tg::ValueInfo> {
+        self.values
+            .get(id)
+            .ok_or_else(|| invalid(format!("missing typed ONNX value {id}")))
+    }
+    fn generated(&mut self) -> Result<String> {
+        loop {
+            let id = format!("_aixr_onnx_{}", self.generated);
+            self.generated = add(self.generated, 1)?;
+            if self.reserved.insert(id.clone()) {
+                return Ok(id);
+            }
+        }
+    }
+    fn record(&mut self, id: &str, info: tg::ValueInfo) -> Result<()> {
+        if info.shape.iter().any(|&x| x > self.l.max_elements) {
+            return Err(invalid("specialized ONNX dimension limit"));
+        }
+        if self.values.contains_key(id) {
+            return Err(invalid("duplicate lowered ONNX value"));
+        }
+        self.logical_bytes = add(self.logical_bytes, info.logical_bytes)?;
+        count(
+            self.logical_bytes,
+            self.l.max_logical_bytes,
+            "typed ONNX graph logical bytes",
+        )?;
+        self.values.insert(id.to_owned(), info);
+        Ok(())
+    }
+    fn input(
+        &mut self,
+        id: String,
+        shape: Vec<usize>,
+        dtype: tg::DType,
+        constant: Option<tg::Data>,
+    ) -> Result<()> {
+        count(
+            add(self.graph.inputs.len(), 1)?,
+            self.l.max_inputs,
+            "lowered inputs",
+        )?;
+        let info = tg::native_value_info(shape.clone(), dtype, self.l).map_err(err)?;
+        self.record(&id, info)?;
+        self.graph.inputs.push(tg::Input {
+            id,
+            shape,
+            dtype,
+            constant,
+        });
+        Ok(())
+    }
+    fn constant(&mut self, id: String, lit: tg::Literal) -> Result<()> {
+        self.input(
+            id.clone(),
+            lit.shape.clone(),
+            lit.data.dtype(),
+            Some(lit.data.clone()),
+        )?;
+        self.constants.insert(id, lit);
+        Ok(())
+    }
+    fn i64_constant(&mut self, shape: Vec<usize>, data: Vec<i64>) -> Result<String> {
+        let id = self.generated()?;
+        self.constant(
+            id.clone(),
+            tg::Literal {
+                shape,
+                data: tg::Data::I64(data),
+            },
+        )?;
+        Ok(id)
+    }
+    fn emit(&mut self, id: String, inputs: Vec<String>, op: tg::Op) -> Result<String> {
+        count(
+            add(self.graph.nodes.len(), 1)?,
+            self.l.max_nodes,
+            "lowered ONNX nodes",
+        )?;
+        self.edges = add(self.edges, inputs.len())?;
+        count(self.edges, self.l.max_edges, "lowered ONNX edges")?;
+        let args: Vec<_> = inputs
+            .iter()
+            .map(|id| self.info(id))
+            .collect::<Result<Vec<_>>>()?;
+        let info = tg::infer_native_value(&op, &args, self.l).map_err(err)?;
+        self.record(&id, info)?;
+        self.graph.nodes.push(tg::Node {
+            id: id.clone(),
+            inputs,
+            op,
+        });
+        Ok(id)
+    }
+    fn tmp(&mut self, inputs: Vec<String>, op: tg::Op) -> Result<String> {
+        let id = self.generated()?;
+        self.emit(id, inputs, op)
+    }
+    fn const_ints(&self, id: &str) -> Result<Vec<i64>> {
+        let v=self.constants.get(id).ok_or_else(||invalid("ONNX shape/axis input must be compile-time I64 vector (including specialized Shape)"))?;
+        match &v.data {
+            tg::Data::I64(x) if v.shape.len() == 1 => Ok(x.clone()),
+            _ => Err(invalid("ONNX shape/axis input must be rank-one I64")),
+        }
+    }
+    fn arity(n: &Node, min: usize, max: usize) -> Result<()> {
+        if !(min..=max).contains(&n.inputs.len()) {
+            Err(invalid(format!("invalid {} arity", n.op)))
+        } else {
+            Ok(())
+        }
+    }
+    fn take_int(n: &mut Node, key: &str, default: Option<i64>) -> Result<i64> {
+        match n.attrs.remove(key) {
+            Some(Attr::Int(v)) => Ok(v),
+            None => default.ok_or_else(|| invalid(format!("missing {key} attribute"))),
+            _ => Err(invalid(format!("{key} must be INT"))),
+        }
+    }
+    fn flag(n: &mut Node, key: &str, default: bool) -> Result<bool> {
+        match Self::take_int(n, key, Some(i64::from(default)))? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid(format!("{key} must be 0 or 1"))),
+        }
+    }
+    fn axes_attr(n: &mut Node, key: &str) -> Result<Option<Vec<i64>>> {
+        match n.attrs.remove(key) {
+            Some(Attr::Ints(v)) => Ok(Some(v)),
+            None => Ok(None),
+            _ => Err(invalid(format!("{key} must be INTS"))),
+        }
+    }
+    fn axis(axis: i64, rank: usize) -> Result<usize> {
+        let r = i64::try_from(rank).map_err(|_| invalid("rank overflow"))?;
+        let a = if axis < 0 {
+            axis.checked_add(r)
+                .ok_or_else(|| invalid("negative axis overflow"))?
+        } else {
+            axis
+        };
+        if !(0..r).contains(&a) {
+            return Err(invalid("ONNX axis outside rank"));
+        }
+        Ok(a as usize)
+    }
+    fn axes(axes: &[i64], rank: usize) -> Result<Vec<usize>> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for &x in axes {
+            let x = Self::axis(x, rank)?;
+            if !seen.insert(x) {
+                return Err(invalid("duplicate ONNX axis"));
+            }
+            out.push(x);
+        }
+        Ok(out)
+    }
+    fn reshape(&self, source: &[usize], target: &[i64]) -> Result<Vec<usize>> {
+        count(target.len(), self.l.max_rank, "reshape rank")?;
+        let count_elements = |s: &[usize]| {
+            tg::native_value_info(s.to_vec(), tg::DType::U8, self.l)
+                .map(|v| v.elements)
+                .map_err(err)
+        };
+        let n = count_elements(source)?;
+        let mut out = vec![];
+        let mut inferred = None;
+        for (i, &value) in target.iter().enumerate() {
+            out.push(match value {
+                -1 => {
+                    if inferred.replace(i).is_some() {
+                        return Err(invalid("multiple inferred reshape dims"));
+                    }
+                    1
+                }
+                0 => *source
+                    .get(i)
+                    .ok_or_else(|| invalid("reshape copied axis missing"))?,
+                v if v > 0 => usize::try_from(v).map_err(|_| invalid("reshape dim overflow"))?,
+                _ => return Err(invalid("invalid reshape dimension")),
+            });
+        }
+        let known = count_elements(&out)?;
+        if let Some(i) = inferred {
+            if known == 0 || n % known != 0 {
+                return Err(invalid("ambiguous/nondivisible reshape inference"));
+            }
+            out[i] = n / known;
+        }
+        if count_elements(&out)? != n {
+            return Err(invalid("reshape element mismatch"));
+        }
+        Ok(out)
+    }
+    fn indices64(&mut self, id: String) -> Result<String> {
+        match self.info(&id)?.dtype {
+            tg::DType::I64 => Ok(id),
+            tg::DType::I32 => self.tmp(
+                vec![id],
+                tg::Op::Cast {
+                    to: tg::DType::I64,
+                    mode: tg::CastMode::Checked,
+                },
+            ),
+            _ => Err(invalid("ONNX index dtype must be INT32 or INT64")),
+        }
+    }
+    /// Native negative-index normalization for arbitrary tensor indices. The
+    /// signed check occurs on device/CPU graph, not during shape specialization.
+    fn normalize_indices(&mut self, id: String, dim: usize) -> Result<String> {
+        let ix = self.indices64(id)?;
+        let zero = self.i64_constant(vec![], vec![0])?;
+        let width = self.i64_constant(
+            vec![],
+            vec![i64::try_from(dim).map_err(|_| invalid("index dimension overflow"))?],
+        )?;
+        let negative = self.tmp(
+            vec![ix.clone(), zero],
+            tg::Op::Compare {
+                op: tg::Compare::Lt,
+            },
+        )?;
+        let wrapped = self.tmp(
+            vec![ix.clone(), width],
+            tg::Op::IntegerBinary {
+                op: tg::IntegerBinary::Add,
+                overflow: tg::Overflow::Wrapping,
+            },
+        )?;
+        self.tmp(vec![negative, wrapped, ix], tg::Op::Select)
+    }
+    fn reduce(&mut self, n: &mut Node, rank: usize, dt: tg::DType) -> Result<tg::Op> {
+        let keepdim = Self::flag(n, "keepdims", true)?;
+        let axes = if n.op == "ReduceSum" {
+            Self::arity(n, 1, 2)?;
+            let noop = Self::flag(n, "noop_with_empty_axes", false)?;
+            let x = if n.inputs.len() == 2 && !n.inputs[1].is_empty() {
+                self.const_ints(&n.inputs[1])?
+            } else {
+                vec![]
+            };
+            n.inputs.truncate(1);
+            if x.is_empty() && !noop {
+                (0..rank).collect()
+            } else {
+                Self::axes(&x, rank)?
+            }
+        } else {
+            Self::arity(n, 1, 1)?;
+            match Self::axes_attr(n, "axes")? {
+                None => (0..rank).collect(),
+                Some(x) if x.is_empty() => (0..rank).collect(),
+                Some(x) => Self::axes(&x, rank)?,
+            }
+        };
+        if dt.is_float() {
+            let op = match n.op.as_str() {
+                "ReduceSum" => tg::FloatReduce::Sum,
+                "ReduceMean" => tg::FloatReduce::Mean,
+                "ReduceMin" => tg::FloatReduce::Min,
+                "ReduceMax" => tg::FloatReduce::Max,
+                _ => return Err(invalid("unsupported floating reduction")),
+            };
+            Ok(tg::Op::FloatReduceAxes { op, axes, keepdim })
+        } else {
+            if !matches!(dt, tg::DType::I32 | tg::DType::I64) {
+                return Err(invalid("unsupported integer reduction dtype"));
+            }
+            let op = match n.op.as_str() {
+                "ReduceSum" => tg::IntegerReduce::Sum,
+                "ReduceProd" => tg::IntegerReduce::Product,
+                "ReduceMin" => tg::IntegerReduce::Min,
+                "ReduceMax" => tg::IntegerReduce::Max,
+                _ => return Err(invalid("unsupported integer reduction")),
+            };
+            Ok(tg::Op::IntegerReduceAxes {
+                op,
+                axes,
+                keepdim,
+                overflow: tg::Overflow::Wrapping,
+            })
+        }
+    }
+    fn lower(&mut self, mut n: Node) -> Result<()> {
+        use tg::{Binary as F, FloatUnary as U, IntegerBinary as I, Op, Overflow};
+        if n.inputs.is_empty() {
+            return Err(invalid("typed ONNX op requires inputs"));
+        }
+        let a = self.info(&n.inputs[0])?.clone();
+        let dt = a.dtype;
+        let rank = a.shape.len();
+        let op = match n.op.as_str() {
+            "Add" | "Sub" | "Mul" | "Div" => {
+                Self::arity(&n, 2, 2)?;
+                if dt.is_float() {
+                    Op::FloatBinary {
+                        op: match n.op.as_str() {
+                            "Add" => F::Add,
+                            "Sub" => F::Sub,
+                            "Mul" => F::Mul,
+                            _ => F::Div,
+                        },
+                    }
+                } else {
+                    if !matches!(dt, tg::DType::I32 | tg::DType::I64) {
+                        return Err(invalid(
+                            "typed opset13 arithmetic integer dtype unsupported",
+                        ));
+                    }
+                    Op::IntegerBinary {
+                        op: match n.op.as_str() {
+                            "Add" => I::Add,
+                            "Sub" => I::Sub,
+                            "Mul" => I::Mul,
+                            _ => I::Div,
+                        },
+                        overflow: if n.op == "Div" {
+                            Overflow::Checked
+                        } else {
+                            Overflow::Wrapping
+                        },
+                    }
+                }
+            }
+            "Neg" | "Abs" | "Relu" | "Exp" | "Log" | "Sqrt" | "Sin" | "Cos" | "Tanh"
+            | "Sigmoid" | "Softplus" => {
+                Self::arity(&n, 1, 1)?;
+                if dt.is_float() {
+                    Op::FloatUnary {
+                        op: match n.op.as_str() {
+                            "Neg" => U::Neg,
+                            "Abs" => U::Abs,
+                            "Relu" => U::Relu,
+                            "Exp" => U::Exp,
+                            "Log" => U::Log,
+                            "Sqrt" => U::Sqrt,
+                            "Sin" => U::Sin,
+                            "Cos" => U::Cos,
+                            "Tanh" => U::Tanh,
+                            "Sigmoid" => U::Sigmoid,
+                            _ => U::Softplus,
+                        },
+                    }
+                } else if matches!(dt, tg::DType::I32 | tg::DType::I64)
+                    && matches!(n.op.as_str(), "Neg" | "Abs")
+                {
+                    Op::IntegerUnary {
+                        op: if n.op == "Neg" {
+                            tg::IntegerUnary::Neg
+                        } else {
+                            tg::IntegerUnary::Abs
+                        },
+                        overflow: Overflow::Wrapping,
+                    }
+                } else {
+                    return Err(invalid("unsupported typed unary dtype"));
+                }
+            }
+            "Equal" | "Greater" | "Less" | "GreaterOrEqual" | "LessOrEqual" => {
+                Self::arity(&n, 2, 2)?;
+                Op::Compare {
+                    op: match n.op.as_str() {
+                        "Equal" => tg::Compare::Eq,
+                        "Greater" => tg::Compare::Gt,
+                        "Less" => tg::Compare::Lt,
+                        "GreaterOrEqual" => tg::Compare::Ge,
+                        _ => tg::Compare::Le,
+                    },
+                }
+            }
+            "And" | "Or" | "Xor" => {
+                Self::arity(&n, 2, 2)?;
+                Op::Logical {
+                    op: match n.op.as_str() {
+                        "And" => tg::Logical::And,
+                        "Or" => tg::Logical::Or,
+                        _ => tg::Logical::Xor,
+                    },
+                }
+            }
+            "Not" => {
+                Self::arity(&n, 1, 1)?;
+                Op::Not
+            }
+            "Where" => {
+                Self::arity(&n, 3, 3)?;
+                Op::Select
+            }
+            "MatMul" => {
+                Self::arity(&n, 2, 2)?;
+                if dt.is_float() {
+                    Op::FloatMatmul
+                } else if matches!(dt, tg::DType::I32 | tg::DType::I64) {
+                    Op::IntegerMatmul {
+                        overflow: Overflow::Wrapping,
+                    }
+                } else {
+                    return Err(invalid("opset13 MatMul dtype unsupported"));
+                }
+            }
+            "Min" | "Max" => {
+                Self::arity(&n, 1, self.l.max_edges)?;
+                if !n.attrs.is_empty() {
+                    return Err(invalid("unexpected extrema attrs"));
+                }
+                if n.inputs.len() == 1 {
+                    Op::Reshape { shape: a.shape }
+                } else {
+                    let op = if dt.is_float() {
+                        Op::FloatBinary {
+                            op: if n.op == "Min" { F::Min } else { F::Max },
+                        }
+                    } else if dt.is_integer() {
+                        Op::IntegerBinary {
+                            op: if n.op == "Min" { I::Min } else { I::Max },
+                            overflow: Overflow::Wrapping,
+                        }
+                    } else {
+                        return Err(invalid("unsupported extrema dtype"));
+                    };
+                    let mut prior = n.inputs[0].clone();
+                    for input in n.inputs.iter().take(n.inputs.len() - 1).skip(1) {
+                        prior = self.tmp(vec![prior, input.clone()], op.clone())?;
+                    }
+                    n.inputs = vec![prior, n.inputs.last().unwrap().clone()];
+                    op
+                }
+            }
+            "Identity" => {
+                Self::arity(&n, 1, 1)?;
+                Op::Reshape { shape: a.shape }
+            }
+            "Cast" => {
+                Self::arity(&n, 1, 1)?;
+                let to = typed_proto::dtype(Self::take_int(&mut n, "to", None)?)?;
+                let mode = if dt == to {
+                    tg::CastMode::Exact
+                } else if dt.is_float() && to.is_float() {
+                    tg::CastMode::RoundFloat
+                } else if dt.is_integer() && to.is_integer() {
+                    tg::CastMode::Wrapping
+                } else if dt.is_integer() && to == tg::DType::Bool {
+                    tg::CastMode::Truthy
+                } else if dt == tg::DType::Bool && to.is_integer() {
+                    tg::CastMode::Exact
+                } else {
+                    return Err(invalid("typed ONNX Cast requires supported exact/wrapping pair; integer-float/truncating cast unsupported"));
+                };
+                Op::Cast { to, mode }
+            }
+            "Shape" => {
+                Self::arity(&n, 1, 1)?;
+                if !n.attrs.is_empty() {
+                    return Err(invalid("Shape-13 attributes unsupported"));
+                }
+                let data = a
+                    .shape
+                    .iter()
+                    .map(|&d| i64::try_from(d).map_err(|_| invalid("shape metadata overflow")))
+                    .collect::<Result<Vec<_>>>()?;
+                self.constant(
+                    n.output,
+                    tg::Literal {
+                        shape: vec![rank],
+                        data: tg::Data::I64(data),
+                    },
+                )?;
+                return Ok(());
+            }
+            "Reshape" => {
+                Self::arity(&n, 2, 2)?;
+                let shape = self.reshape(&a.shape, &self.const_ints(&n.inputs[1])?)?;
+                n.inputs.truncate(1);
+                Op::Reshape { shape }
+            }
+            "Expand" => {
+                Self::arity(&n, 2, 2)?;
+                let dims = self
+                    .const_ints(&n.inputs[1])?
+                    .into_iter()
+                    .map(|v| usize::try_from(v).map_err(|_| invalid("negative Expand dimension")))
+                    .collect::<Result<Vec<_>>>()?;
+                let shape = aixr_graph::validate::broadcast_shape(&a.shape, &dims)?;
+                n.inputs.truncate(1);
+                Op::Broadcast { shape }
+            }
+            "Transpose" => {
+                Self::arity(&n, 1, 1)?;
+                let axes = match Self::axes_attr(&mut n, "perm")? {
+                    Some(v) => Self::axes(&v, rank)?,
+                    None => (0..rank).rev().collect(),
+                };
+                Op::Permute { axes }
+            }
+            "Concat" => {
+                Self::arity(&n, 1, self.l.max_edges)?;
+                Op::Concat {
+                    axis: Self::axis(Self::take_int(&mut n, "axis", None)?, rank)?,
+                }
+            }
+            "ReduceSum" | "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" => {
+                self.reduce(&mut n, rank, dt)?
+            }
+            "Gather" | "GatherElements" => {
+                Self::arity(&n, 2, 2)?;
+                let axis = Self::axis(Self::take_int(&mut n, "axis", Some(0))?, rank)?;
+                n.inputs[1] = self.normalize_indices(n.inputs[1].clone(), a.shape[axis])?;
+                if n.op == "Gather" {
+                    Op::GatherAxis { axis }
+                } else {
+                    Op::Gather { axis }
+                }
+            }
+            "GatherND" => {
+                Self::arity(&n, 2, 2)?;
+                let batch_dims = usize::try_from(Self::take_int(&mut n, "batch_dims", Some(0))?)
+                    .map_err(|_| invalid("negative GatherND batch_dims"))?;
+                let indices = self.info(&n.inputs[1])?.clone();
+                if indices.dtype != tg::DType::I64 || indices.shape.is_empty() {
+                    return Err(invalid("GatherND indices must be rank>=1 I64"));
+                }
+                let width = *indices.shape.last().unwrap();
+                if batch_dims > rank || width > rank - batch_dims || width == 0 {
+                    return Err(invalid("GatherND coordinate width"));
+                }
+                let dims = a.shape[batch_dims..batch_dims + width]
+                    .iter()
+                    .map(|&v| i64::try_from(v).map_err(|_| invalid("GatherND dimension overflow")))
+                    .collect::<Result<Vec<_>>>()?;
+                let ix = n.inputs[1].clone();
+                let zero = self.i64_constant(vec![], vec![0])?;
+                let dims = self.i64_constant(vec![width], dims)?;
+                let negative = self.tmp(
+                    vec![ix.clone(), zero],
+                    Op::Compare {
+                        op: tg::Compare::Lt,
+                    },
+                )?;
+                let wrapped = self.tmp(
+                    vec![ix.clone(), dims],
+                    Op::IntegerBinary {
+                        op: I::Add,
+                        overflow: Overflow::Wrapping,
+                    },
+                )?;
+                n.inputs[1] = self.tmp(vec![negative, wrapped, ix], Op::Select)?;
+                Op::GatherNd { batch_dims }
+            }
+            "Slice" => {
+                Self::arity(&n, 3, 5)?;
+                if !n.attrs.is_empty() {
+                    return Err(invalid("Slice-13 unexpected attrs"));
+                }
+                let starts = self.const_ints(&n.inputs[1])?;
+                let ends = self.const_ints(&n.inputs[2])?;
+                if starts.len() != ends.len() {
+                    return Err(invalid("Slice starts/ends mismatch"));
+                }
+                let axes = if let Some(v) = n.inputs.get(3).filter(|x| !x.is_empty()) {
+                    Self::axes(&self.const_ints(v)?, rank)?
+                } else {
+                    (0..starts.len()).collect()
+                };
+                let steps = if let Some(v) = n.inputs.get(4).filter(|x| !x.is_empty()) {
+                    self.const_ints(v)?
+                } else {
+                    vec![1; starts.len()]
+                };
+                if starts.len() != axes.len()
+                    || starts.len() != steps.len()
+                    || axes.iter().any(|&i| i >= rank)
+                {
+                    return Err(invalid("Slice axis/step length mismatch"));
+                }
+                if starts.is_empty() {
+                    n.inputs.truncate(1);
+                    Op::Reshape { shape: a.shape }
+                } else {
+                    let mut prior = n.inputs[0].clone();
+                    for ix in 0..starts.len() {
+                        let axis = axes[ix];
+                        let dim = i64::try_from(a.shape[axis])
+                            .map_err(|_| invalid("slice dim overflow"))?;
+                        let clip=|v:i64|if v<0{v.saturating_add(dim).clamp(0,dim)}else{v.clamp(0,dim)} as usize;
+                        let start = clip(starts[ix]);
+                        let end = clip(ends[ix]).max(start);
+                        let step = usize::try_from(steps[ix])
+                            .map_err(|_| invalid("negative slice steps unsupported"))?;
+                        if step == 0 {
+                            return Err(invalid("zero slice step"));
+                        }
+                        let op = Op::Slice {
+                            axis,
+                            start,
+                            end,
+                            step,
+                        };
+                        if ix + 1 == starts.len() {
+                            n.inputs = vec![prior];
+                            self.emit(n.output, n.inputs, op)?;
+                            return Ok(());
+                        }
+                        prior = self.tmp(vec![prior], op)?;
+                    }
+                    unreachable!()
+                }
+            }
+            "Squeeze" => {
+                Self::arity(&n, 1, 2)?;
+                let axes = if let Some(v) = n.inputs.get(1).filter(|x| !x.is_empty()) {
+                    Self::axes(&self.const_ints(v)?, rank)?
+                } else {
+                    a.shape
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &d)| (d == 1).then_some(i))
+                        .collect()
+                };
+                if axes.iter().any(|&i| a.shape[i] != 1) {
+                    return Err(invalid("Squeeze axes must be singleton"));
+                }
+                let shape = a
+                    .shape
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &d)| (!axes.contains(&i)).then_some(d))
+                    .collect();
+                n.inputs.truncate(1);
+                Op::Reshape { shape }
+            }
+            "Unsqueeze" => {
+                Self::arity(&n, 2, 2)?;
+                let axes = self.const_ints(&n.inputs[1])?;
+                let new_rank = add(rank, axes.len())?;
+                count(new_rank, self.l.max_rank, "Unsqueeze rank")?;
+                let axes = Self::axes(&axes, new_rank)?;
+                let mut src = a.shape.into_iter();
+                let shape = (0..new_rank)
+                    .map(|i| {
+                        if axes.contains(&i) {
+                            1
+                        } else {
+                            src.next().unwrap()
+                        }
+                    })
+                    .collect();
+                n.inputs.truncate(1);
+                Op::Reshape { shape }
+            }
+            _ => return Err(invalid("unsupported typed ONNX operator")),
+        };
+        if !n.attrs.is_empty() {
+            return Err(invalid(format!("unexpected attrs of {}", n.op)));
+        }
+        self.emit(n.output, n.inputs, op)?;
+        Ok(())
+    }
+}
+
+mod control;
+pub use control::{
+    import_control, load_control, RegionLimits, RegionReport, RegionTrace, TypedControlModel,
+};

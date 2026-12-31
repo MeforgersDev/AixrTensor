@@ -236,7 +236,7 @@ fn exhaustive_u8_pairs_and_canonical_boolean_work() {
             let tb = gpu.upload_typed(H::U8(&bb), &[bb.len()]).unwrap();
             let out = gpu.typed_arithmetic(op, p, &ta, &tb).unwrap();
             assert_eq!(u8_out(&gpu, &out), expected, "{op:?}/{p:?}");
-            assert_eq!(out.resident_bytes(), 4 * out.logical_bytes());
+            assert_eq!(out.resident_bytes(), out.logical_bytes().div_ceil(4) * 4);
             tested += expected.len();
             if !bad.is_empty() {
                 let a: Vec<_> = bad.iter().map(|x| x.0).collect();
@@ -425,9 +425,9 @@ fn resident_nd_broadcast_chain_and_exact_traffic() {
     }
     assert_eq!(answer.shape(), [8, 3]);
     assert_eq!(answer.logical_bytes(), 24);
-    assert_eq!(answer.resident_bytes(), 96);
+    assert_eq!(answer.resident_bytes(), 24);
     assert_eq!(bool_out(&gpu, &answer), expected);
-    assert_eq!(gpu.stats().download_bytes - start.download_bytes, 100);
+    assert_eq!(gpu.stats().download_bytes - start.download_bytes, 28);
     // Confirm the resident values did not escape to CPU or mutate inputs.
     assert_eq!(i32_out(&gpu, &a_gpu), a);
     assert_eq!(i32_out(&gpu, &b_gpu), b);

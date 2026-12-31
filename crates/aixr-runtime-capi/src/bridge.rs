@@ -228,6 +228,27 @@ impl Bridge {
                 "only explicit native CPU device supported",
             ));
         }
+        self.submit_mode(owner, graph, format, input, None)
+    }
+    pub(crate) fn submit_vulkan_fence(
+        &self,
+        owner: SessionId,
+        adapter_index: usize,
+        limits: rt::NativeFenceLimits,
+        graph: &[u8],
+        format: u32,
+        input: &[u8],
+    ) -> Result<JobId> {
+        self.submit_mode(owner, graph, format, input, Some((adapter_index, limits)))
+    }
+    fn submit_mode(
+        &self,
+        owner: SessionId,
+        graph: &[u8],
+        format: u32,
+        input: &[u8],
+        native_fence: Option<(usize, rt::NativeFenceLimits)>,
+    ) -> Result<JobId> {
         // Serialize parsing/submission within this C runtime; native workers still execute
         // independently. No borrowed caller data remains after submit returns.
         let mut s = self.lock();
@@ -248,9 +269,16 @@ impl Bridge {
         };
         let id = JobId { token: token(2)? };
         let output_names = graph.outputs.clone();
-        let event = self
-            .runtime
-            .submit_graph(native, self.runtime.cpu_device(), graph, values)?;
+        let event = match native_fence {
+            Some((index, limits)) => {
+                let device = self.runtime.find_device(&format!("vulkan:{index}"))?;
+                self.runtime
+                    .submit_graph_native_fence(native, device, graph, values, limits)?
+            }
+            None => self
+                .runtime
+                .submit_graph(native, self.runtime.cpu_device(), graph, values)?,
+        };
         s.jobs.insert(
             id,
             Job {
@@ -265,6 +293,17 @@ impl Bridge {
     fn event(&self, owner: SessionId, id: JobId) -> Result<(rt::SessionId, rt::EventId)> {
         let s = self.lock();
         Ok((session(&s, owner)?, job(&s, owner, id)?.event))
+    }
+    pub(crate) fn set_completion_callback(
+        &self,
+        owner: SessionId,
+        id: JobId,
+        callback: impl FnOnce(rt::EventStatus) + Send + 'static,
+    ) -> Result<()> {
+        let (session, event) = self.event(owner, id)?;
+        Ok(self
+            .runtime
+            .set_completion_callback(session, event, callback)?)
     }
     pub fn poll(&self, owner: SessionId, id: JobId) -> Result<rt::EventStatus> {
         let (s, e) = self.event(owner, id)?;
@@ -391,6 +430,7 @@ impl Bridge {
         s.jobs.clear();
         s.typed_sessions.clear();
         s.typed_jobs.clear();
+        drop(s); // callbacks may re-enter C queries during runtime shutdown
         self.runtime.shutdown();
         true
     }

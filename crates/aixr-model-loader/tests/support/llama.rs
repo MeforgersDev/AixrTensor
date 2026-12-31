@@ -17,6 +17,8 @@ pub const TOKENS: [usize; 6] = [1, 3, 4, 3, 5, 7];
 #[derive(Clone, Debug)]
 pub enum Meta {
     U(u32),
+    U16(u16),
+    I32(i32),
     F(f32),
     B(bool),
     S(String),
@@ -34,6 +36,14 @@ impl Meta {
             Self::U(x) => {
                 u32v(out, 4);
                 u32v(out, *x);
+            }
+            Self::U16(x) => {
+                u32v(out, 2);
+                out.extend(x.to_le_bytes());
+            }
+            Self::I32(x) => {
+                u32v(out, 5);
+                out.extend(x.to_le_bytes());
             }
             Self::F(x) => {
                 u32v(out, 6);
@@ -289,10 +299,17 @@ impl Fixture {
     /// Scalar F64, layer-major full causal reference. No decoder, tensor
     /// runtime, native matmul, native RoPE, or native KV state is used.
     pub fn oracle(&self, tokens: &[usize], apply_rotary: bool) -> Vec<Vec<f64>> {
-        let khd = D / Q;
+        let arch = match &self.meta["general.architecture"] {
+            Meta::S(s) => s.as_str(),
+            _ => unreachable!(),
+        };
+        let split_half = arch != "llama";
+        let gemma = arch == "gemma";
+        let khd = match self.meta.get(&format!("{arch}.attention.key_length")) {
+            Some(Meta::U(n)) => *n as usize,
+            _ => D / Q,
+        };
         let kw = khd * self.kv_heads;
-        let qwen2 = matches!(self.meta["general.architecture"],Meta::S(ref s) if s=="qwen2");
-        let arch = if qwen2 { "qwen2" } else { "llama" };
         let eps = match self.meta[&format!("{arch}.attention.layer_norm_rms_epsilon")] {
             Meta::F(eps) => f64::from(eps),
             _ => unreachable!(),
@@ -307,7 +324,7 @@ impl Fixture {
             .map(|&tok| {
                 self.tensors["token_embd.weight"].values[tok * D..(tok + 1) * D]
                     .iter()
-                    .map(|&x| f64::from(x))
+                    .map(|&x| f64::from(x) * if gemma { (D as f64).sqrt() } else { 1. })
                     .collect()
             })
             .collect();
@@ -335,7 +352,7 @@ impl Fixture {
             (0..x.len())
                 .map(|i| {
                     let in_head = i % khd;
-                    if qwen2 {
+                    if split_half {
                         let j = in_head % (khd / 2);
                         let theta = position as f64 * base.powf(-2. * j as f64 / khd as f64);
                         return if in_head < khd / 2 {
@@ -365,16 +382,25 @@ impl Fixture {
                 }
                 result
             };
+            let head_normalize = |input: Vec<f64>, key: &str| -> Vec<f64> {
+                match self.tensors.get(&format!("blk.{layer}.{key}_norm.weight")) {
+                    Some(weight) => input
+                        .chunks_exact(khd)
+                        .flat_map(|h| rms(h, weight))
+                        .collect(),
+                    None => input,
+                }
+            };
             let normalized: Vec<_> = rows.iter().map(|r| rms(r, t("attn_norm"))).collect();
             let queries: Vec<_> = normalized
                 .iter()
                 .enumerate()
-                .map(|(pos, n)| rotate(projection(n, "attn_q"), pos))
+                .map(|(pos, n)| rotate(head_normalize(projection(n, "attn_q"), "attn_q"), pos))
                 .collect();
             let keys: Vec<_> = normalized
                 .iter()
                 .enumerate()
-                .map(|(pos, n)| rotate(projection(n, "attn_k"), pos))
+                .map(|(pos, n)| rotate(head_normalize(projection(n, "attn_k"), "attn_k"), pos))
                 .collect();
             let values: Vec<_> = normalized.iter().map(|n| projection(n, "attn_v")).collect();
             for pos in 0..rows.len() {
@@ -412,7 +438,14 @@ impl Fixture {
                 let act: Vec<_> = gate
                     .iter()
                     .zip(up)
-                    .map(|(a, b)| a / (1. + (-a).exp()) * b)
+                    .map(|(a, b)| {
+                        if gemma {
+                            let z = (2. / std::f64::consts::PI).sqrt() * (a + 0.044715 * a.powi(3));
+                            0.5 * a * (1. + z.tanh()) * b
+                        } else {
+                            a / (1. + (-a).exp()) * b
+                        }
+                    })
                     .collect();
                 rows[pos] = r
                     .into_iter()
@@ -676,4 +709,106 @@ pub fn bpe_fixture(pre: &str, qwen2: bool) -> Fixture {
             .insert("output.bias".into(), param(&[vocab], 33, false));
     }
     f
+}
+
+// Original synthetic explicit-head families. The per-head size intentionally
+// differs from embedding_width / query_heads. Both the load schema and
+// independent scalar reference observe the real projection shape.
+pub fn new_family_fixture(
+    arch: &str,
+    tied: bool,
+    kv_heads: usize,
+    hd: usize,
+    text: bool,
+) -> Fixture {
+    assert!(matches!(arch, "qwen3" | "gemma"));
+    assert!(arch != "gemma" || tied);
+    let mut f = if text {
+        if arch == "gemma" {
+            spm_fixture(tied, true)
+        } else {
+            let mut fixture = bpe_fixture("qwen2", false);
+            if tied {
+                fixture.tensors.remove("output.weight");
+            }
+            fixture
+        }
+    } else {
+        fixture(tied, kv_heads)
+    };
+    f.meta = std::mem::take(&mut f.meta)
+        .into_iter()
+        .map(|(name, val)| {
+            (
+                name.strip_prefix("llama.")
+                    .map_or_else(|| name.clone(), |s| format!("{arch}.{s}")),
+                val,
+            )
+        })
+        .collect();
+    f.kv_heads = kv_heads;
+    f.set("general.architecture", Meta::s(arch));
+    f.set(
+        "general.name",
+        Meta::s("Aixr generated explicit-head family"),
+    );
+    for (suffix, v) in [
+        ("attention.head_count_kv", kv_heads),
+        ("attention.key_length", hd),
+        ("attention.value_length", hd),
+        ("rope.dimension_count", hd),
+    ] {
+        f.set(&format!("{arch}.{suffix}"), Meta::U(v as u32));
+    }
+    for i in 0..L {
+        for (j, name, shape) in [
+            (0, "attn_q", vec![D, hd * Q]),
+            (1, "attn_k", vec![D, hd * kv_heads]),
+            (2, "attn_v", vec![D, hd * kv_heads]),
+            (3, "attn_output", vec![hd * Q, D]),
+        ] {
+            f.tensors.insert(
+                format!("blk.{i}.{name}.weight"),
+                param(&shape, 30 + i * 17 + j, false),
+            );
+        }
+        if arch == "qwen3" {
+            for (j, name) in ["attn_q_norm", "attn_k_norm"].into_iter().enumerate() {
+                f.tensors.insert(
+                    format!("blk.{i}.{name}.weight"),
+                    param(&[hd], 70 + i * 4 + j, true),
+                );
+            }
+        }
+    }
+    f
+}
+
+// Shard the real fixture's tensors without repacking numeric data; only the
+// first file carries model metadata, matching the upstream split contract.
+pub fn split_fixture(original: &Fixture, count: usize) -> Vec<Fixture> {
+    assert!(count >= 2 && count <= original.tensors.len());
+    let total = original.tensors.len();
+    let mut out: Vec<_> = (0..count)
+        .map(|i| {
+            let meta = if i == 0 {
+                original.meta.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let mut f = Fixture {
+                meta,
+                tensors: BTreeMap::new(),
+                kv_heads: original.kv_heads,
+            };
+            f.set("split.no", Meta::U16(i as u16));
+            f.set("split.count", Meta::U16(count as u16));
+            f.set("split.tensors.count", Meta::I32(total as i32));
+            f
+        })
+        .collect();
+    for (i, (name, tensor)) in original.tensors.iter().enumerate() {
+        out[i % count].tensors.insert(name.clone(), tensor.clone());
+    }
+    out
 }

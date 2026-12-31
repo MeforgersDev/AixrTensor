@@ -693,6 +693,28 @@ pub(crate) fn execute_checked(
         };
         values.insert(inp.id.clone(), Value::read(&meta.shape, data)?);
     }
+    run_nodes(g, &mut values, cancel)?;
+    let mut outputs = TensorSet::new();
+    for id in &g.graph.outputs {
+        checkpoint(cancel)?;
+        outputs.insert(id.clone(), values[id].literal()?);
+    }
+    checkpoint(cancel)?;
+    Ok(ExecutionReport {
+        device: "cpu:typed_native",
+        fallback_used: false,
+        executed_nodes: g.order.len(),
+        validated_logical_bytes: g.total_logical_bytes(),
+        validated_scalar_work: g.estimated_scalar_work(),
+        outputs,
+    })
+}
+
+fn run_nodes(
+    g: &ValidatedGraph,
+    values: &mut BTreeMap<String, Value>,
+    cancel: Option<&aixr_cpu_executor::CancellationToken>,
+) -> Result<()> {
     for &i in &g.order {
         checkpoint(cancel)?;
         let n = &g.graph.nodes[i];
@@ -707,18 +729,126 @@ pub(crate) fn execute_checked(
         }
         values.insert(n.id.clone(), out);
     }
-    let mut outputs = TensorSet::new();
-    for id in &g.graph.outputs {
-        checkpoint(cancel)?;
-        outputs.insert(id.clone(), values[id].literal()?);
+    Ok(())
+}
+
+/// Exact binary I/O for the same checked native CPU graph dispatcher.
+/// JSON graph constants retain their canonical special token convention;
+/// external binary feeds and outputs preserve all stored bits (including NaN
+/// payloads on identity/view/copy paths). No arithmetic payload promise.
+pub fn execute_binary(
+    graph: &Graph,
+    external: &crate::BinaryTensorSet,
+    limits: &Limits,
+) -> Result<crate::BinaryTensorSet> {
+    let g = crate::validate(graph, limits)?;
+    execute_binary_validated(&g, external, limits)
+}
+
+pub fn execute_binary_validated(
+    g: &ValidatedGraph,
+    external: &crate::BinaryTensorSet,
+    limits: &Limits,
+) -> Result<crate::BinaryTensorSet> {
+    let mut values = BTreeMap::new();
+    if external.len()
+        != g.graph
+            .inputs
+            .iter()
+            .filter(|i| i.constant.is_none())
+            .count()
+    {
+        return Err(bad("unexpected/missing binary external input"));
     }
-    checkpoint(cancel)?;
-    Ok(ExecutionReport {
-        device: "cpu:typed_native",
-        fallback_used: false,
-        executed_nodes: g.order.len(),
-        validated_logical_bytes: g.total_logical_bytes(),
-        validated_scalar_work: g.estimated_scalar_work(),
-        outputs,
+    for inp in &g.graph.inputs {
+        let meta = &g.values[&inp.id];
+        let value = if let Some(data) = &inp.constant {
+            if external.contains_key(&inp.id) {
+                return Err(bad("binary external constant override"));
+            }
+            Value::read(&meta.shape, data)?
+        } else {
+            let v = external
+                .get(&inp.id)
+                .ok_or_else(|| bad("missing binary input"))?;
+            crate::binary::check_literal(v, limits)?;
+            if v.shape != meta.shape || v.dtype != meta.dtype {
+                return Err(bad("binary input shape/dtype mismatch"));
+            }
+            read_binary(v)?
+        };
+        values.insert(inp.id.clone(), value);
+    }
+    run_nodes(g, &mut values, None)?;
+    g.graph
+        .outputs
+        .iter()
+        .map(|id| Ok((id.clone(), write_binary(&values[id])?)))
+        .collect()
+}
+fn read_binary(x: &crate::BinaryLiteral) -> Result<Value> {
+    let b = &x.bytes;
+    let s = &x.shape;
+    Ok(match x.dtype {
+        DType::F32 => Value::Float(Tensor::from_f32(
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_bits(u32::from_le_bytes(*v)))
+                .collect(),
+            s,
+        )?),
+        DType::F64 => Value::Float(Tensor::from_f64(
+            b.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|v| f64::from_bits(u64::from_le_bytes(*v)))
+                .collect(),
+            s,
+        )?),
+        DType::I32 => Value::I32(I32Tensor::from_vec(
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| i32::from_le_bytes(*v))
+                .collect(),
+            s,
+        )?),
+        DType::I64 => Value::I64(I64Tensor::from_vec(
+            b.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|v| i64::from_le_bytes(*v))
+                .collect(),
+            s,
+        )?),
+        DType::U8 => Value::U8(U8Tensor::from_vec(b.clone(), s)?),
+        DType::Bool => Value::Bool(BoolTensor::from_vec(
+            b.iter().map(|&v| v != 0).collect(),
+            s,
+        )?),
+    })
+}
+fn write_binary(x: &Value) -> Result<crate::BinaryLiteral> {
+    let bytes = match x {
+        Value::Float(t) if t.dtype() == aixr_core::DType::F32 => t
+            .to_vec_f32()?
+            .into_iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect(),
+        Value::Float(t) => t
+            .to_vec_f64()?
+            .into_iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect(),
+        Value::I32(t) => t.to_vec()?.into_iter().flat_map(i32::to_le_bytes).collect(),
+        Value::I64(t) => t.to_vec()?.into_iter().flat_map(i64::to_le_bytes).collect(),
+        Value::U8(t) => t.to_vec()?,
+        Value::Bool(t) => t.to_vec()?.into_iter().map(u8::from).collect(),
+    };
+    Ok(crate::BinaryLiteral {
+        shape: x.shape().to_vec(),
+        dtype: x.dtype(),
+        bytes,
     })
 }

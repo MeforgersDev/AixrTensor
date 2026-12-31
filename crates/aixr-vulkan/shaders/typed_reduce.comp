@@ -1,13 +1,14 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "typed_word_arithmetic.glsl"
+#include "typed_small_storage.glsl"
 // One invocation owns a complete output lane. We deliberately do not
 // parallelize terms within a lane: checked and saturating accumulation must
 // observe each intermediate in row-major logical order.
 layout(local_size_x=64) in;
 layout(set=0,binding=0,std430) readonly buffer X { uint words[]; } x;
 layout(set=0,binding=1,std430) readonly buffer Unused { uint words[]; } unused_input;
-layout(set=0,binding=2,std430) writeonly buffer Z { uint words[]; } z;
+layout(set=0,binding=2,std430) buffer Z { uint words[]; } z;
 layout(set=0,binding=3,std430) buffer Status { uint flags; } status;
 layout(set=0,binding=4,std430) readonly buffer Params { uint words[]; } params;
 void main() {
@@ -31,8 +32,8 @@ void main() {
     switch(op) {
         case 0u: accumulator=0u; break; // sum
         case 1u: accumulator=1u; break; // product
-        case 2u: accumulator=dtype==0u?INT_MAX_BITS:255u; break;
-        case 3u: accumulator=dtype==0u?INT_MIN_BITS:0u; break;
+        case 2u: accumulator=small_max_bits(dtype); break;
+        case 3u: accumulator=small_min_bits(dtype); break;
         case 4u: accumulator=1u; break; // all
         case 5u: accumulator=0u; break; // any
     }
@@ -47,12 +48,13 @@ void main() {
                 selected/=dim;
             }
         }
-        uint value=x.words[offset];
+        uint value=lane_read(x.words[offset/scalar_lanes(dtype)],offset,dtype);
         if(op==4u) accumulator &= value;
         else if(op==5u) accumulator |= value;
-        else if(dtype==0u) accumulator=signed_math(math_op,accumulator,value,policy,failure);
-        else accumulator=byte_math(math_op,accumulator,value,policy,failure);
+        else accumulator=small_math(math_op,accumulator,value,dtype,policy,failure);
     }
-    z.words[lane]=accumulator;
+    uint lanes=scalar_lanes(dtype);
+    if(lanes==1u) z.words[lane]=accumulator;
+    else atomicOr(z.words[lane/lanes],(accumulator&scalar_mask(dtype))<<lane_shift(lane,dtype));
     if(failure!=0u) atomicOr(status.flags,failure);
 }

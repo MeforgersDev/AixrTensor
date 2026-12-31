@@ -107,7 +107,7 @@ fn cancelled() -> DispatchOutcome {
 }
 impl GraphBackend for PreparedCpu {
     fn dispatch(&self, g: &Graph, x: &TensorSet, l: &Limits) -> Result<RunReport> {
-        let r = self.dispatch_job(g, x, l, None, &JobCancellation::new())?;
+        let r = self.dispatch_job(g, x, l, None, &JobCancellation::new(), None)?;
         if let Some(e) = r.failure {
             return Err(e);
         }
@@ -124,7 +124,13 @@ impl GraphBackend for PreparedCpu {
         l: &Limits,
         owner: Option<SessionId>,
         cancel: &JobCancellation,
+        native_fence: Option<crate::NativeFenceLimits>,
     ) -> Result<DispatchOutcome> {
+        if native_fence.is_some() {
+            return Err(Error::UnsupportedDevice(
+                "native fence mode requires Vulkan".into(),
+            ));
+        }
         let Some(lease) = self.lease(cancel)? else {
             return Ok(cancelled());
         };

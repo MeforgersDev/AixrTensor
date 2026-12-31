@@ -1,6 +1,6 @@
 //! Direct borrowed compact GGUF weight matrix product. Native F32 activation,
 //! F32 accumulation in increasing inner-index order. No activation quantization.
-use aixr_gguf::{TensorData, Type};
+use aixr_gguf::{KBlock, TensorData, Type};
 use aixr_precision::{Bf16, F16};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +11,7 @@ pub enum Error {
     Limit(&'static str),
     InvalidTile,
     NonfiniteWeight,
+    InvalidPackedMetadata,
     NonfiniteActivation,
     NonfiniteOutput,
     Allocation,
@@ -121,6 +122,16 @@ impl<'a> Matrix<'a> {
                 .0
                 .iter()
                 .all(|b| half([b[0], b[1]]).is_finite()),
+            Type::Q2K | Type::Q3K | Type::Q4K | Type::Q5K | Type::Q6K | Type::Q8K => {
+                for block in bytes.chunks_exact(width) {
+                    let view =
+                        KBlock::new(dtype, block).map_err(|_| Error::InvalidPackedMetadata)?;
+                    if !view.has_finite_scales() {
+                        return Err(Error::NonfiniteWeight);
+                    }
+                }
+                true
+            }
             Type::Q8_0 => bytes
                 .as_chunks::<34>()
                 .0
@@ -154,6 +165,22 @@ impl<'a> Matrix<'a> {
     }
     pub fn bytes(&self) -> &'a [u8] {
         self.bytes
+    }
+    /// Decode exactly one selected logical row, without materializing any
+    /// other weights. Used for compact token embeddings.
+    pub fn row(&self, index: usize) -> Result<Vec<f32>> {
+        if index >= self.rows {
+            return Err(Error::Shape);
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.cols)
+            .map_err(|_| Error::Allocation)?;
+        visit_row(
+            self.dtype,
+            &self.bytes[index * self.row_bytes..(index + 1) * self.row_bytes],
+            |_, weight| out.push(weight),
+        );
+        Ok(out)
     }
     pub fn matmul(&self, activation: &[f32], batch: usize, config: Config) -> Result<Product> {
         if config.activation_tile == 0 {
@@ -274,6 +301,14 @@ fn visit_row(dtype: Type, row: &[u8], mut visit: impl FnMut(usize, f32)) {
                         let val = i32::from((q >> shift) & 15) - 8;
                         visit(block * 32 + half_index * 16 + i, scale * val as f32);
                     }
+                }
+            }
+        }
+        Type::Q2K | Type::Q3K | Type::Q4K | Type::Q5K | Type::Q6K | Type::Q8K => {
+            for (block, b) in row.chunks_exact(dtype.block().1).enumerate() {
+                let view = KBlock::new(dtype, b).expect("validated matrix layout");
+                for (i, weight) in view.values().enumerate() {
+                    visit(block * 256 + i, weight);
                 }
             }
         }

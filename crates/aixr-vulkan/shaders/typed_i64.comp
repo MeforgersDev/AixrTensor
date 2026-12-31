@@ -1,22 +1,32 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "typed_word_arithmetic.glsl"
+#include "typed_small_storage.glsl"
 #include "typed_i64_arithmetic.glsl"
+#include "typed_ieee_cast.glsl"
 // Int64 is optional. This distinct SPIR-V module is never constructed by a
 // device that did not advertise and enable shaderInt64. Storage remains
 // explicitly two native u32 words per logical I64, low word then high word.
 layout(local_size_x=64) in;
 layout(set=0,binding=0,std430) readonly buffer X {uint words[];} x;
 layout(set=0,binding=1,std430) readonly buffer Y {uint words[];} y;
-layout(set=0,binding=2,std430) writeonly buffer Z {uint words[];} z;
+layout(set=0,binding=2,std430) buffer Z {uint words[];} z;
 layout(set=0,binding=3,std430) buffer Status {uint flags;} status;
 layout(set=0,binding=4,std430) readonly buffer Params {uint words[];} params;
 uint64_t x64(uint i) {return uint64_t(x.words[2u*i])|(uint64_t(x.words[2u*i+1u])<<32);}
 uint64_t y64(uint i) {return uint64_t(y.words[2u*i])|(uint64_t(y.words[2u*i+1u])<<32);}
 void write64(uint i,uint64_t v) {z.words[2u*i]=uint(v);z.words[2u*i+1u]=uint(v>>32);}
+uint read_small(uint i,uint dtype) {return lane_read(x.words[i/scalar_lanes(dtype)],i,dtype);}
+void write_scalar(uint i,uint v,uint dtype) {
+    uint lanes=scalar_lanes(dtype);
+    if(lanes==1u) z.words[i]=v;
+    else atomicOr(z.words[i/lanes],(v&scalar_mask(dtype))<<lane_shift(i,dtype));
+}
+void write_small(uint i,uint v) {write_scalar(i,v,1u);}
 void fail(uint failure) {if(failure!=0u) atomicOr(status.flags,failure);}
 
-void matrix(uint i,uint policy,uint rank) {
+void matrix(uint i,uint policy,uint rank,uint dtype) {
     uint m=params.words[5],n=params.words[6],k=params.words[7];
     uint col=i%n,row=(i/n)%m,batch=i/n/m;
     uint ai=0u,bi=0u;
@@ -29,13 +39,13 @@ void matrix(uint i,uint policy,uint rank) {
     uint64_t sum=ZERO64;
     uint failure=0u;
     for(uint p=0u;p<k;p++) {
-        uint64_t product=signed_math64(2u,x64(ai+row*k+p),y64(bi+p*n+col),policy,failure);
-        sum=signed_math64(0u,sum,product,policy,failure);
+        uint64_t product=integer_math64(2u,x64(ai+row*k+p),y64(bi+p*n+col),policy,dtype,failure);
+        sum=integer_math64(0u,sum,product,policy,dtype,failure);
     }
     write64(i,sum); fail(failure);
 }
 
-void reduce64(uint i) {
+void reduce64(uint i,uint dtype) {
     uint width=params.words[2],op=params.words[3],policy=params.words[4],rank=params.words[5];
     uint offset_base=0u,position=i;
     for(uint axis=0;axis<rank;axis++) {
@@ -46,7 +56,7 @@ void reduce64(uint i) {
             position/=dim;
         }
     }
-    uint64_t acc=op==0u?ZERO64:op==1u?ONE64:op==2u?MAX64:MIN64;
+    uint64_t acc=op==0u?ZERO64:op==1u?ONE64:op==2u?(dtype==4u?NEG_ONE64:MAX64):(dtype==4u?ZERO64:MIN64);
     uint math_op=op==0u?0u:op==1u?2u:op==2u?5u:6u;
     uint failure=0u;
     for(uint term=0;term<width;term++) {
@@ -59,14 +69,14 @@ void reduce64(uint i) {
                 selected/=dim;
             }
         }
-        acc=signed_math64(math_op,acc,x64(offset),policy,failure);
+        acc=integer_math64(math_op,acc,x64(offset),policy,dtype,failure);
     }
     write64(i,acc);fail(failure);
 }
 bool valid_id(uint64_t id,uint width) {return id<uint64_t(width);}
 void gather_value(uint out_index,uint address,uint dtype) {
-    if(dtype==3u) write64(out_index,x64(address));
-    else z.words[out_index]=x.words[address];
+    if(dtype==3u||dtype==4u||dtype==6u) write64(out_index,x64(address));
+    else write_scalar(out_index,read_small(address,dtype),dtype);
 }
 // Same-rank gather (op 30): output shape = index shape. The actual I64
 // index replaces a single axis; every other output coordinate is unchanged.
@@ -91,7 +101,7 @@ void gather_axis(uint i,uint dtype) {
     uint query=validate_only!=0u?i:(i/block)%index_count;
     uint64_t id=y64(query);
     if(!valid_id(id,width)){fail(4u);return;}
-    if(validate_only!=0u){z.words[i]=0u;return;}
+    if(validate_only!=0u){return;}
     uint prefix=(i/block)/index_count;
     gather_value(i,(prefix*width+uint(id))*block+i%block,dtype);
 }
@@ -106,7 +116,7 @@ void gather_nd(uint i,uint dtype) {
         if(!valid_id(id,width)){fail(4u);return;}
         if(validate_only==0u) offset+=uint(id)*params.words[p+1u];
     }
-    if(validate_only!=0u){z.words[i]=0u;return;}
+    if(validate_only!=0u){return;}
     uint p=9u+2u*tuple;
     for(uint k=0;k<batch_rank;k++) {
         uint dim=params.words[p+3u*k],query_stride=params.words[p+3u*k+1u];
@@ -119,29 +129,61 @@ void main() {
     uint i=gl_GlobalInvocationID.x;
     if(i>=params.words[0]) return;
     uint op=params.words[1],policy=params.words[2],dtype=params.words[3],rank=params.words[4];
-    if(op==20u) {matrix(i,policy,rank);return;}
-    if(op==26u) {reduce64(i);return;}
+    if(op==20u) {matrix(i,policy,rank,dtype);return;}
+    if(op==26u||op==42u) {reduce64(i,op==42u?4u:3u);return;}
+    if(op>=39u&&op<=41u||op==44u){
+        uint target=rank;uint failure=0u;
+        uint64_t a=(dtype==3u||dtype==4u||dtype==6u)?x64(i):uint64_t(read_small(i,dtype));
+        uint64_t v=op==44u?generic_int_cast(a,dtype,target,policy,failure):op==39u?int_to_ieee(a,dtype,target,failure):
+                    op==40u?ieee_to_int(a,dtype,target,failure):encode_ieee(decode_ieee(a,dtype),target);
+        if(target==3u||target==4u||target==6u) write64(i,v);
+        else write_scalar(i,uint(v),target);
+        fail(failure);return;
+    }
     if(op==30u) {gather_same(i,rank,dtype);return;}
     if(op==31u) {gather_axis(i,dtype);return;}
     if(op==32u) {gather_nd(i,dtype);return;}
-    uint ai=op==25u?params.words[5u+3u*rank]:0u,bi=0u,position=i;
+    uint ai=(op==25u||op==43u)?params.words[5u+3u*rank]:0u,bi=0u,position=i;
     for(uint k=0u;k<rank;k++) {
         uint base=5u+3u*k,dim=params.words[base],coord=position%dim;
         position/=dim;
-        ai+=coord*params.words[base+1u];
+        if(op==43u&&k==params.words[6u+3u*rank]){
+            uint block=params.words[7u+3u*rank],inner=params.words[8u+3u*rank];
+            ai+=(coord/block)*params.words[base+1u]+(coord%block)*inner;
+        }else ai+=coord*params.words[base+1u];
         bi+=coord*params.words[base+2u];
     }
     // Widen from canonical Bool/U8 or I32 with explicit sign extension.
-    if(op==27u) {
-        uint a=x.words[ai];
-        write64(i,dtype==0u?uint64_t(int64_t(int(a))):uint64_t(a));
-        return;
+    if(op==27u||op==34u) {
+        uint a=read_small(ai,dtype);
+        bool negative=dtype==0u&&int(a)<0;
+        uint64_t v=dtype==0u?uint64_t(int64_t(int(a))):uint64_t(a);
+        if(op==34u&&negative) {
+            if(policy==0u) fail(OVERFLOW64);
+            if(policy==1u) v=ZERO64;
+        }
+        write64(i,v);return;
     }
     uint64_t a=x64(ai),b=y64(bi);uint failure=0u;
-    if(op<=8u) write64(i,signed_math64(op,a,b,policy,failure));
-    else if(op<=14u) z.words[i]=uint(compare64(op,a,b));
-    else if(op==23u) z.words[i]=uint(a!=ZERO64);
-    else if(op==28u || op==29u) z.words[i]=uint(narrow64(a,op==28u?0u:1u,policy,failure));
-    else if(op==19u || op==25u) write64(i,a);
+    if(op<=8u) write64(i,integer_math64(op,a,b,policy,dtype,failure));
+    else if(op<=14u) write_small(i,uint(integer_compare64(op,a,b,dtype==4u)));
+    else if(op==23u) write_small(i,uint(a!=ZERO64));
+    else if(op==28u) z.words[i]=uint(narrow64(a,0u,policy,failure));
+    else if(op==29u) write_small(i,uint(narrow64(a,1u,policy,failure)));
+    else if(op==35u){
+        bool over=(a&SIGN64)!=ZERO64;
+        if(over&&policy==0u) failure|=OVERFLOW64;
+        write64(i,over&&policy==1u?ZERO64:a);
+    }
+    else if(op>=36u&&op<=38u){
+        uint64_t limit=op==36u?MAX64:op==37u?uint64_t(0x7fffffffu):uint64_t(255);
+        bool over=a>limit;
+        if(over&&policy==0u) failure|=OVERFLOW64;
+        uint64_t v=over&&policy==1u?limit:a;
+        if(op==36u) write64(i,v);
+        else if(op==37u) z.words[i]=uint(v);
+        else write_small(i,uint(v));
+    }
+    else if(op==19u || op==25u || op==43u) write64(i,a);
     fail(failure);
 }

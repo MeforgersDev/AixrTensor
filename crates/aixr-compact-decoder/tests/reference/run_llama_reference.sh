@@ -33,3 +33,12 @@ for file in "$tmp/qwen2-untied.gguf" "$tmp/qwen2-tied.gguf"; do
     cargo run --locked --release -p aixr-compact-decoder --example compare_llama_reference -- "$tmp/llama-token-ids" --qwen2 "$file" 1 3 4 3 5 7
     cargo run --locked --release -p aixr-compact-decoder -- --qwen2-token-ids "$file" 1 3 4 3 5 7
 done
+for family_mode in "qwen3 tied" "qwen3 untied" "gemma tied"; do
+    set -- $family_mode
+    family=$1
+    mode=$2
+    file="$tmp/$family-$mode.gguf"
+    cargo run --locked --release -p aixr-model-loader --example create_explicit_family_fixture -- "$file" "$family" "$mode"
+    cargo run --locked --release -p aixr-compact-decoder --example compare_llama_reference -- "$tmp/llama-token-ids" "--$family" "$file" 1 3 4 3 5 7
+    cargo run --locked --release -p aixr-compact-decoder -- "--$family-token-ids" "$file" 1 3 4 3 5 7
+done

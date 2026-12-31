@@ -96,9 +96,9 @@ fn typed_graph_exact_cpu_and_independent_oracles_and_real_resident_counters() {
     assert_eq!(r.adapter_uuid, gpu.info().uuid);
     assert_eq!(r.executed_nodes, 8);
     assert_eq!(r.stats.dispatches, 7); // reshape has no shader
-    assert_eq!(r.stats.tensor_upload_bytes, 64); // unused input skipped
+    assert_eq!(r.stats.tensor_upload_bytes, 52); // unused input skipped
     assert_eq!(r.stats.validation_download_bytes, 8); // checked add + checked dead neg
-    assert_eq!(r.stats.download_bytes, (24 + 6 + 4 + 24) * 4 + 8);
+    assert_eq!(r.stats.download_bytes, 24 + 8 + 16 + 96 + 8);
     assert_eq!(gpu.memory_usage().total.live_bytes, 0); // disabled cache, no leaked aliases
     assert!(r.admitted_resident_word_bytes as usize > r.validated_logical_bytes);
     eprintln!("typed graph native adapter {} {:?}, {} dispatches, {} bytes resident bound, {} upload + {} validation bytes",r.adapter_name,r.adapter_kind,r.stats.dispatches,r.admitted_resident_word_bytes,r.stats.tensor_upload_bytes,r.stats.validation_download_bytes);
@@ -153,11 +153,19 @@ fn reject_unsupported_dead_nodes_i64_capability_and_widening_budget_before_devic
         "inputs":[{"id":"x","dtype":"f64","shape":[1],"constant":{"dtype":"f64","values":[1.0]}}],
         "nodes":[],"outputs":["x"]
     }));
-    assert!(execute_vulkan(&f64_g, &TensorSet::new(), &l, &gpu, 4096)
-        .unwrap_err()
-        .to_string()
-        .contains("F64"));
-    assert_eq!(gpu.stats(), before);
+    if gpu.info().shader_int64 {
+        // F64 backing is now explicitly resident as raw IEEE words.
+        let report = execute_vulkan(&f64_g, &TensorSet::new(), &l, &gpu, 4096).unwrap();
+        assert!(
+            matches!(&report.outputs["x"].data,aixr_typed_graph::Data::F64(v) if v.len()==1 && v[0].value()==1.0)
+        );
+    } else {
+        assert!(execute_vulkan(&f64_g, &TensorSet::new(), &l, &gpu, 4096)
+            .unwrap_err()
+            .to_string()
+            .contains("F64"));
+        assert_eq!(gpu.stats(), before);
+    }
     assert_eq!(gpu.memory_usage().total.live_bytes, 0);
 }
 

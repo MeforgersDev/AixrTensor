@@ -6,26 +6,36 @@
 //! Strict (non-FMA) paths preserve multiply-then-add rounding. Explicit
 //! AVX2+FMA is opt-in and can produce different floating-point rounding.
 
+mod affine;
 mod caps;
 mod error;
 mod gemm;
 mod layout;
+mod mixed_graph;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod packed_simd;
 mod packing;
 mod resident;
 mod resident_blocked;
 mod resident_compressed;
+mod resident_parallel;
 mod resident_tune;
 mod resident_views;
 mod scalar;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod simd;
+mod weight_cache;
+mod weight_view;
 
+pub use affine::{AffineCalibration, AffineWeights};
 pub use caps::{CpuCapabilities, KernelPolicy, ResolvedKernel};
 pub use error::{CpuError, Result};
 pub use gemm::{
     matmul, matmul_with_report, Activation, Epilogue, GemmConfig, GemmOutcome, GemmReport,
+};
+pub use mixed_graph::{
+    GraphStorage, GraphValue, GraphWeight, LinearPostOp, MixedEvidence, MixedGraph, MixedLimits,
+    MixedOp, MixedOutput, MixedRun, MixedSession, MixedSessionStats,
 };
 pub use packing::{
     matmul_packed, matmul_packed_with_report, PackedOutcome, PackingConfig, PackingReport,
@@ -35,8 +45,17 @@ pub use resident_blocked::ResidentAlgorithm;
 pub use resident_compressed::{
     CompressedFormat, CompressedLeft, CompressedTileStats, ResidentCompressedRhs,
 };
+pub use resident_parallel::{
+    CpuLocation, CpuTopology, ResidentParallelConfig, ResidentParallelRun, WorkerEvidence,
+    WorkerPlacement,
+};
 pub use resident_tune::{
     CandidateTiming, ResidentTuneConfig, ResidentTuneDecision, ResidentTuneKey, ResidentTuneReport,
     ResidentTuneStats, ResidentTuner,
 };
 pub use resident_views::StridedTileEvidence;
+pub use weight_cache::{
+    WeightCache, WeightCacheLimits, WeightCacheStats, WeightFormat, WeightHandle, WeightLease,
+    WeightLeft, WeightSource, WeightTileEvidence,
+};
+pub use weight_view::{ViewElement, ViewRoute, WeightByteView, WeightViewEvidence};

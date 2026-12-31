@@ -12,6 +12,8 @@ pub struct LlamaLayout {
     pub config: Config,
     pub shapes: BTreeMap<String, Vec<usize>>,
     pub tied_output: bool,
+    /// Per-head key/value size; need not equal embedding width / head count.
+    pub head_dim: usize,
 }
 
 fn optional_uint(g: &Gguf<'_>, key: &'static str, default: usize) -> Result<usize> {
@@ -205,22 +207,43 @@ fn vocab(g: &Gguf<'_>, key: &'static str) -> Result<usize> {
 /// potentially semantic extension. Tensor payloads are still checked by the
 /// subsequent native dense or compact loader.
 pub fn llama_layout(g: &Gguf<'_>, limits: &Limits) -> Result<LlamaLayout> {
-    standard_layout(g, limits, false)
+    standard_layout(g, limits, Family::Llama)
 }
 /// Explicit dense Qwen2 token-ID geometry: uniform full split-half RoPE,
 /// separate Q/K/V projections and optional individual biases. No tokenizer
 /// or scaled/sliding/MoE extension.
 pub fn qwen2_layout(g: &Gguf<'_>, limits: &Limits) -> Result<LlamaLayout> {
-    standard_layout(g, limits, true)
+    standard_layout(g, limits, Family::Qwen2)
 }
-fn standard_layout(g: &Gguf<'_>, limits: &Limits, qwen2: bool) -> Result<LlamaLayout> {
-    let architecture = if qwen2 { "qwen2" } else { "llama" };
+/// Standard Qwen3 uniform dense token-ID architecture, with independent Q/K per-head RMS norm.
+pub fn qwen3_layout(g: &Gguf<'_>, limits: &Limits) -> Result<LlamaLayout> {
+    standard_layout(g, limits, Family::Qwen3)
+}
+/// Original Gemma (not Gemma2/3/4): tied output, split-half RoPE and GELU gated FFN.
+pub fn gemma_layout(g: &Gguf<'_>, limits: &Limits) -> Result<LlamaLayout> {
+    standard_layout(g, limits, Family::Gemma)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Llama,
+    Qwen2,
+    Qwen3,
+    Gemma,
+}
+fn standard_layout(g: &Gguf<'_>, limits: &Limits, family: Family) -> Result<LlamaLayout> {
+    let architecture = match family {
+        Family::Llama => "llama",
+        Family::Qwen2 => "qwen2",
+        Family::Qwen3 => "qwen3",
+        Family::Gemma => "gemma",
+    };
     macro_rules! arch_key {
         ($suffix:literal) => {
-            if qwen2 {
-                concat!("qwen2.", $suffix)
-            } else {
-                concat!("llama.", $suffix)
+            match family {
+                Family::Llama => concat!("llama.", $suffix),
+                Family::Qwen2 => concat!("qwen2.", $suffix),
+                Family::Qwen3 => concat!("qwen3.", $suffix),
+                Family::Gemma => concat!("gemma.", $suffix),
             }
         };
     }
@@ -252,8 +275,41 @@ fn standard_layout(g: &Gguf<'_>, limits: &Limits, qwen2: bool) -> Result<LlamaLa
     if c.layers > limits.max_layers {
         return Err(Error::Limit("layers"));
     }
-    c.validate()?;
-    let hd = c.head_dim()?;
+    let explicit_heads = matches!(family, Family::Qwen3 | Family::Gemma);
+    let hd = if explicit_heads {
+        // Unlike the legacy decoder, these architectures can project wider
+        // attention vectors than their embedding width. Every native matrix,
+        // cache and logical weight bound below uses the explicit head size.
+        if [
+            c.vocab,
+            c.width,
+            c.layers,
+            c.query_heads,
+            c.kv_heads,
+            c.hidden,
+            c.max_sequence,
+        ]
+        .contains(&0)
+            || !c.query_heads.is_multiple_of(c.kv_heads)
+            || !c.rope_base.is_finite()
+            || c.rope_base <= 1.
+            || !c.epsilon.is_finite()
+            || c.epsilon <= 0.
+            || !(c.epsilon as f32).is_finite()
+            || c.epsilon as f32 == 0.
+        {
+            return Err(Error::InvalidMetadata("attention geometry"));
+        }
+        let fallback = c.width.checked_div(c.query_heads).ok_or(Error::Overflow)?;
+        let hd = optional_uint(g, arch_key!("attention.key_length"), fallback)?;
+        if hd == 0 || !hd.is_multiple_of(2) {
+            return Err(Error::InvalidMetadata("head dimension"));
+        }
+        hd
+    } else {
+        c.validate()?;
+        c.head_dim()?
+    };
     optional_exact_uint(g, arch_key!("attention.key_length"), hd)?;
     optional_exact_uint(g, arch_key!("attention.value_length"), hd)?;
     optional_exact_uint(g, arch_key!("rope.dimension_count"), hd)?;
@@ -279,24 +335,32 @@ fn standard_layout(g: &Gguf<'_>, limits: &Limits, qwen2: bool) -> Result<LlamaLa
         arch_key!("rope.scaling.original_context_length"),
         c.max_sequence,
     )?;
-    let cache = mul(mul(mul(2, c.kv_width()?)?, c.max_sequence)?, c.layers)?;
+    let kw = mul(hd, c.kv_heads)?;
+    let qw = mul(hd, c.query_heads)?;
+    let cache = mul(mul(mul(2, kw)?, c.max_sequence)?, c.layers)?;
     if cache > limits.max_cache_elements {
         return Err(Error::Limit("cache elements"));
     }
 
     let tied_output = !g.descriptors().iter().any(|d| d.name == "output.weight");
-    let mut shapes = super::expected_shapes(&c)?;
+    if family == Family::Gemma && !tied_output {
+        return Err(Error::InvalidMetadata("Gemma tied output"));
+    }
+    let mut shapes = super::expected_shapes_geometry(&c, hd)?;
     if tied_output {
         shapes.remove("output.weight");
     }
-    if qwen2 {
+    if family == Family::Qwen3 {
+        for layer in 0..c.layers {
+            for name in ["attn_q_norm", "attn_k_norm"] {
+                shapes.insert(format!("blk.{layer}.{name}.weight"), vec![hd]);
+            }
+        }
+    }
+    if family == Family::Qwen2 {
         let mut optional = vec![("output.bias".to_owned(), c.vocab)];
         for layer in 0..c.layers {
-            for (name, width) in [
-                ("attn_q", c.width),
-                ("attn_k", c.kv_width()?),
-                ("attn_v", c.kv_width()?),
-            ] {
+            for (name, width) in [("attn_q", qw), ("attn_k", kw), ("attn_v", kw)] {
                 optional.push((format!("blk.{layer}.{name}.bias"), width));
             }
         }
@@ -328,5 +392,6 @@ fn standard_layout(g: &Gguf<'_>, limits: &Limits, qwen2: bool) -> Result<LlamaLa
         config: c,
         shapes,
         tied_output,
+        head_dim: hd,
     })
 }

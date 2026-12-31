@@ -5,6 +5,7 @@
 mod bridge;
 mod cpu_abi;
 mod error;
+mod fence_abi;
 mod pointers;
 mod typed_abi;
 mod types;
@@ -16,6 +17,7 @@ pub use error::{
     INVALID, LIMIT, MEMORY, NOT_TERMINAL, NO_RESULT, NULL, OK, OVERFLOW, PANIC, PARSE, SHUTDOWN,
     TIMEOUT, TOO_SMALL, UNSUPPORTED, VALIDATION,
 };
+pub use fence_abi::*;
 use pointers::{copy_out, prepare_out, read, validate, with_bytes, write};
 use std::{ffi::c_char, time::Duration};
 pub use typed_abi::*;

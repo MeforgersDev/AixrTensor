@@ -15,7 +15,7 @@ impl MatmulPlan {
         policy: TypedOverflow,
         limits: TypedReductionLimits,
     ) -> Result<Self> {
-        if dtype == TypedDType::Bool {
+        if !dtype.is_integer() {
             return Err(Error::Unsupported(
                 "typed matmul requires integer dtype".into(),
             ));
@@ -136,7 +136,7 @@ impl MatmulPlan {
             let k = self.word.params[7];
             let batches = self.word.elements as u32 / m / n;
             let tiled = [groups_for(n, 8), groups_for(m, 8), batches];
-            if dtype != TypedDType::I64
+            if !dtype.is_wide()
                 && m >= 8
                 && n >= 8
                 && k >= 8

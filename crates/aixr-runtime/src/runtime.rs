@@ -34,8 +34,12 @@ struct SessionRecord {
     open: bool,
     inflight: usize,
 }
+type CompletionCallback = Box<dyn FnOnce(EventStatus) + Send + 'static>;
+
 struct EventRecord {
     status: EventStatus,
+    callback: Option<CompletionCallback>,
+    callback_registered: bool,
     cancel: Arc<JobCancellation>,
     output_slots: usize,
 }
@@ -54,6 +58,7 @@ struct Job {
     // Real host pool admission charge, held until job is terminal. Temporary
     // aixr-core allocations themselves are not physically backed by this reservation.
     _admission: Reservation,
+    native_fence: Option<NativeFenceLimits>,
     cancel: Arc<JobCancellation>,
 }
 struct JobResult {
@@ -99,6 +104,7 @@ impl Job {
             limits,
             Some(self.session),
             &self.cancel,
+            self.native_fence,
         )?;
         let cancelled = self.cancel.requested() || outcome.cancelled;
         let mut failure = outcome.failure;
@@ -168,6 +174,8 @@ struct State {
     events: BTreeMap<EventId, EventRecord>,
     outputs: BTreeMap<OutputId, OutputRecord>,
     queue: VecDeque<Job>,
+    callback_queue: VecDeque<Box<dyn FnOnce() + Send + 'static>>,
+    callbacks_outstanding: usize,
     inflight: usize,
     running: usize,
     reserved_output_handles: usize,
@@ -347,6 +355,8 @@ impl Shared {
 pub struct Runtime {
     shared: Arc<Shared>,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    callback_worker: Mutex<Option<JoinHandle<()>>>,
+    completion_thread_id: thread::ThreadId,
 }
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self> {
@@ -393,9 +403,27 @@ impl Runtime {
                 }
             }
         }
+        let completion_shared = shared.clone();
+        let callback_worker = match thread::Builder::new()
+            .name("aixr-completion".into())
+            .spawn(move || completion_worker(completion_shared))
+        {
+            Ok(worker) => worker,
+            Err(error) => {
+                shared.lock().shutdown = true;
+                shared.wake.notify_all();
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                return Err(Error::WorkerSpawn(error.to_string()));
+            }
+        };
+        let completion_thread_id = callback_worker.thread().id();
         Ok(Self {
             shared,
             workers: Mutex::new(workers),
+            callback_worker: Mutex::new(Some(callback_worker)),
+            completion_thread_id,
         })
     }
     pub fn id(&self) -> u64 {
@@ -544,8 +572,33 @@ impl Runtime {
         &self,
         session: SessionId,
         device: DeviceId,
+        graph: Graph,
+        external: TensorSet,
+    ) -> Result<EventId> {
+        self.submit_graph_mode(session, device, graph, external, None)
+    }
+
+    /// Explicit native fence route on a registered Vulkan context, using
+    /// the same bounded dispatch/output ownership as every Runtime job.
+    pub fn submit_graph_native_fence(
+        &self,
+        session: SessionId,
+        device: DeviceId,
+        graph: Graph,
+        external: TensorSet,
+        limits: NativeFenceLimits,
+    ) -> Result<EventId> {
+        limits.validate()?;
+        self.submit_graph_mode(session, device, graph, external, Some(limits))
+    }
+
+    fn submit_graph_mode(
+        &self,
+        session: SessionId,
+        device: DeviceId,
         mut graph: Graph,
         external: TensorSet,
+        native_fence: Option<NativeFenceLimits>,
     ) -> Result<EventId> {
         let submitted = self.shared.now();
         let mut s = self.shared.lock();
@@ -567,6 +620,11 @@ impl Runtime {
                     Error::UnsupportedDevice(format!("ordinal {}", device.ordinal))
                 })?;
 
+            if native_fence.is_some() && registered.info.kind == DeviceKind::NativeCpu {
+                return Err(Error::UnsupportedDevice(
+                    "native fence mode requires Vulkan".into(),
+                ));
+            }
             let c = &self.shared.config;
             if s.inflight + s.typed.inflight() >= c.max_inflight {
                 return Err(Error::Busy {
@@ -688,6 +746,8 @@ impl Runtime {
             s.events.insert(
                 event,
                 EventRecord {
+                    callback: None,
+                    callback_registered: false,
                     status: EventStatus {
                         event,
                         device,
@@ -711,6 +771,7 @@ impl Runtime {
                 inputs,
                 outputs,
                 _admission: admission,
+                native_fence,
                 cancel,
             });
             Ok(event)
@@ -722,6 +783,44 @@ impl Runtime {
         self.shared.wake.notify_all();
         result
     }
+    /// Register a single one-shot completion callback, invoked on the
+    /// runtime completion thread outside the registry lock. The callback owns
+    /// a terminal status snapshot; registration after completion is allowed.
+    /// Already accepted callbacks are delivered on close/cancel/shutdown.
+    /// Callback panics are contained; callbacks must terminate. Callback
+    /// registration has its own max_events quota (including invoking callbacks).
+    pub fn set_completion_callback(
+        &self,
+        session: SessionId,
+        event: EventId,
+        callback: impl FnOnce(EventStatus) + Send + 'static,
+    ) -> Result<()> {
+        let mut s = self.shared.lock();
+        if s.shutdown {
+            return Err(Error::Shutdown);
+        }
+        self.shared.check_event(&s, session, event)?;
+        if s.events[&event].callback_registered {
+            return Err(Error::InvalidConfig("event callback already registered"));
+        }
+        if s.callbacks_outstanding >= self.shared.config.max_events {
+            return Err(Error::Busy {
+                resource: "completion callback",
+                limit: self.shared.config.max_events,
+            });
+        }
+        s.callbacks_outstanding += 1;
+        let r = s.events.get_mut(&event).expect("checked event");
+        r.callback_registered = true;
+        r.callback = Some(Box::new(callback));
+        if r.status.phase.is_terminal() {
+            queue_completion(&mut s, event);
+        }
+        drop(s);
+        self.shared.wake.notify_all();
+        Ok(())
+    }
+
     pub fn poll(&self, session: SessionId, event: EventId) -> Result<EventStatus> {
         let s = self.shared.lock();
         self.shared.check_event(&s, session, event)?;
@@ -938,6 +1037,19 @@ impl Runtime {
         {
             return Err(Error::Internal("typed resource table mismatch"));
         }
+        let awaiting_callbacks = s.events.values().filter(|r| r.callback.is_some()).count()
+            + s.typed
+                .jobs
+                .values()
+                .filter(|r| r.callback.is_some())
+                .count();
+        let queued_callbacks = s.callback_queue.len();
+        if s.callbacks_outstanding > self.shared.config.max_events
+            || s.callbacks_outstanding < awaiting_callbacks + queued_callbacks
+            || s.callbacks_outstanding - awaiting_callbacks - queued_callbacks > 1
+        {
+            return Err(Error::Internal("completion callback accounting mismatch"));
+        }
         typed_async::validate_accounting(&self.shared, &s)?;
         self.shared.pool.validate_accounting()?;
         Ok(())
@@ -973,9 +1085,29 @@ impl Runtime {
             s = self.shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
         }
         drop(s);
-        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        for h in workers.drain(..) {
+        let workers = std::mem::take(&mut *self.workers.lock().unwrap_or_else(|e| e.into_inner()));
+        for h in workers {
             let _ = h.join();
+        }
+        // Never hold the handle lock through join. A completion callback is
+        // allowed to re-enter shutdown; skip joining its own current thread.
+        let callback_worker = self
+            .callback_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if thread::current().id() != self.completion_thread_id {
+            // A callback that re-entered shutdown can already have detached
+            // the callback worker handle. External shutdown still waits until
+            // every accepted callback has actually returned.
+            let mut s = self.shared.lock();
+            while s.callbacks_outstanding != 0 {
+                s = self.shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(s);
+            if let Some(h) = callback_worker {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -1002,6 +1134,7 @@ fn terminal_cancel(shared: &Shared, s: &mut State, session: SessionId, event: Ev
     r.status.phase = JobPhase::Cancelled;
     r.status.trace.finished_ns = Some(shared.now());
     s.cancelled = s.cancelled.saturating_add(1);
+    queue_completion(s, event);
 }
 fn close_locked(shared: &Shared, s: &mut State, session: SessionId) {
     s.sessions.get_mut(&session).unwrap().open = false;
@@ -1027,6 +1160,36 @@ fn close_locked(shared: &Shared, s: &mut State, session: SessionId) {
     s.outputs.retain(|_, o| o.owner != session);
     if s.sessions[&session].inflight == 0 {
         s.sessions.remove(&session);
+    }
+}
+fn queue_completion(s: &mut State, event: EventId) {
+    let r = s.events.get_mut(&event).expect("completion event exists");
+    debug_assert!(r.status.phase.is_terminal());
+    if let Some(callback) = r.callback.take() {
+        let status = r.status.clone();
+        s.callback_queue
+            .push_back(Box::new(move || callback(status)));
+    }
+}
+fn completion_worker(shared: Arc<Shared>) {
+    loop {
+        let callback = {
+            let mut s = shared.lock();
+            loop {
+                if let Some(job) = s.callback_queue.pop_front() {
+                    break job;
+                }
+                if s.shutdown && s.callbacks_outstanding == 0 {
+                    return;
+                }
+                s = shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback));
+        let mut s = shared.lock();
+        s.callbacks_outstanding -= 1;
+        drop(s);
+        shared.wake.notify_all();
     }
 }
 fn worker(shared: Arc<Shared>, ordinal: usize) {
@@ -1154,12 +1317,7 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
                 }
             }
         };
-        if closing {
-            s.events.remove(&event);
-            if s.sessions[&session].inflight == 0 {
-                s.sessions.remove(&session);
-            }
-        } else {
+        {
             let r = s.events.get_mut(&event).unwrap();
             r.status.phase = phase;
             r.status.trace.finished_ns = Some(shared.now());
@@ -1167,6 +1325,13 @@ fn worker(shared: Arc<Shared>, ordinal: usize) {
             r.status.trace.nodes = nodes;
             r.status.trace.vulkan = vulkan;
             r.status.trace.cpu_arena = cpu_arena;
+        }
+        queue_completion(&mut s, event);
+        if closing {
+            s.events.remove(&event);
+            if s.sessions[&session].inflight == 0 {
+                s.sessions.remove(&session);
+            }
         }
         drop(s);
         shared.wake.notify_all();
@@ -1206,6 +1371,39 @@ impl Runtime {
         config: aixr_typed_graph::SessionConfig,
         max_resident_word_bytes: u64,
     ) -> Result<SessionId> {
+        self.open_typed_session_mode(device, graph, limits, config, max_resident_word_bytes, None)
+    }
+    /// Explicit signed native event DAG on a registered Vulkan context. This
+    /// session's immutable graph is preflighted before admission and no
+    /// unsupported dtype/op silently falls back to synchronous or CPU work.
+    pub fn open_typed_session_native_fence(
+        &self,
+        device: DeviceId,
+        graph: &aixr_typed_graph::Graph,
+        limits: &aixr_typed_graph::Limits,
+        config: aixr_typed_graph::SessionConfig,
+        max_resident_word_bytes: u64,
+        native_fence: NativeFenceLimits,
+    ) -> Result<SessionId> {
+        native_fence.validate()?;
+        self.open_typed_session_mode(
+            device,
+            graph,
+            limits,
+            config,
+            max_resident_word_bytes,
+            Some(native_fence),
+        )
+    }
+    fn open_typed_session_mode(
+        &self,
+        device: DeviceId,
+        graph: &aixr_typed_graph::Graph,
+        limits: &aixr_typed_graph::Limits,
+        config: aixr_typed_graph::SessionConfig,
+        max_resident_word_bytes: u64,
+        native_fence: Option<NativeFenceLimits>,
+    ) -> Result<SessionId> {
         if device.runtime != self.id() {
             return Err(Error::ForeignHandle);
         }
@@ -1215,6 +1413,11 @@ impl Runtime {
             .get(&device)
             .ok_or_else(|| Error::UnsupportedDevice(format!("ordinal {}", device.ordinal)))?;
         let cpu = device == self.cpu_device();
+        if cpu && native_fence.is_some() {
+            return Err(Error::UnsupportedDevice(
+                "native typed fence route requires Vulkan".into(),
+            ));
+        }
         let c = &self.shared.config;
         let window = config
             .workers
@@ -1294,6 +1497,7 @@ impl Runtime {
                     config,
                     registered.backend.clone(),
                     max_resident_word_bytes,
+                    native_fence,
                 )?)
             }
             #[cfg(not(feature = "vulkan"))]

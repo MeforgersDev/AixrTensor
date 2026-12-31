@@ -128,3 +128,10 @@ Existing `run_c_harness.sh` also generates original standard GGUF fixtures and
 drives all standard families via real compiled C callers. Optional
 `run_llama_reference.sh` compares those same C API logits against the actual
 independently built pinned llama.cpp native CPU implementation.
+
+Additional explicit v3 family selectors: Qwen3 ranked BPE (4), original
+Gemma scored SPM with native FP32 GELU (5), and explicit Gemma GGML
+binary16-rounded GELU compatibility (6). Existing ABI structs/symbols
+are unchanged. The different Gemma policy gets a distinct model identity
+so native checkpoints cannot cross numerical policies. Only the
+validated standard-family subsets are admitted.

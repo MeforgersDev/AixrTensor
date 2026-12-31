@@ -217,6 +217,16 @@ DLPack no-copy interop. See the [W16 milestone](docs/MILESTONE_16.md) and
 [frozen acceptance record](docs/competitive-audit/qualification.json) for
 exact verified scopes rather than full-framework or physical GPU claims.
 
+## W17 native conformance
+
+W17 extends the actual Runtime/C fence route, packed typed GPU storage,
+dynamic mixed CPU execution, model families and K-block formats, bounded
+paged prefix cache and ragged batch, typed/dynamic/control-flow ONNX, native
+derivative/sparse graphs, compact CPU training, rank TCP loopback and
+explicit CPU disk/recompute tiers. See [W17 milestone](docs/MILESTONE_17.md)
+and [frozen acceptance record](docs/competitive-audit/qualification.json)
+for native proof and remaining capability-specific gates.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

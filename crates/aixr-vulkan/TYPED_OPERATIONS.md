@@ -1,12 +1,13 @@
 # Native typed Vulkan arithmetic and resident tensors
 
 `GpuTypedTensor` has private resident storage and a checked contiguous shape.
-I32, U8 and Bool use the default integer shader; I64 is explicitly admitted only
-when the selected physical adapter advertises and enables shaderInt64. I64 has
-exact two-u32-word storage (8 bytes). Passing a typed tensor to floating
-kernels is not possible. I32 uses exact raw bits; U8 and Bool use canonical
-widened u32 words (4 resident bytes per item), so logical_bytes, resident_bytes,
-and allocation_bytes differ. Native byte packing and U64 are not supported.
+I8/U8/Bool and I16/U16 pack four or two logical scalars into an aligned
+u32 word. I32/U32/F32 bits occupy one word; I64/U64/F64 bits occupy two words
+and require the selected adapter's advertised/enabled shaderInt64 feature.
+Typed floating storage is used for explicit bitwise IEEE casts and layouts,
+not a general typed float arithmetic backend. Logical element bytes, actual
+resident rounded word bytes and driver allocation bytes are separate metrics.
+No float round-trip for integer data; unsupported operations never fall back.
 
 ```rust
 use aixr_vulkan::{
@@ -32,18 +33,21 @@ assert_eq!(gpu.download_typed(&r)?, TypedValues::I32(vec![
   U8 negate checks/ saturates to 0/ wraps modulo 256. Zero denominator
   fails under every policy; if a dispatch contains both overflow and
   zero-denominator errors, zero denominator wins deterministically.
-- I32 and I64 signed plus U8 unsigned Eq/Ne/Lt/Le/Gt/Ge return immutable typed Bool;
-  Bool only Eq/Ne. Bool And/Or/Xor/Not operate on canonical words.
+- I8/I16/I32/I64 signed plus U8/U16/U32/U64 unsigned Eq/Ne/Lt/Le/Gt/Ge return immutable typed Bool;
+  Bool only Eq/Ne. Bool And/Or/Xor/Not operate on canonical packed bytes.
 - All binary operations obey right-aligned N-D broadcast without
   repeated input payload allocation. Reshape is a checked contiguous alias;
   explicit broadcast materializes through the native shader. Checked permutation and positive-step slice materialize a native contiguous
   result. Explicit integer/Bool casts, ordered arithmetic, matrix contracts, and
-  I64-indexed gathers are native. General mutable strided aliases, typed
-  scatter, floating casts and I8/I16/U16/U32/U64 remain unsupported.
+  I64-indexed gathers are native. Deterministic integer/Bool scatter and explicit exact/round floating casts are
+  now supported. General mutable strided aliases and typed float arithmetic
+  remain unsupported.
 - Shape metadata has at most 16 dimensions and uses checked uint
   address/stride products even for empty tensors. Vulkan storage-range,
-  descriptor count (five), launch bounds, context ownership and real
-  memory ledger are checked. Empty outputs perform no dispatch.
+  descriptor count (five; six for scatter), launch bounds, context ownership and real
+  memory ledger are checked. Empty outputs perform no ordinary arithmetic
+  dispatch; gather/scatter validate supplied indices on device even for empty
+  data when the host contract requires it.
 - Inputs/outputs are independent immutable tensor handles. Device-local
   status receives native fill then per-workgroup atomic OR on failure; only
   a 4-byte status word is downloaded for operations that can fail. No
@@ -65,7 +69,7 @@ performance/ABI equivalence are **NOT_RUN**.
 
 `typed_reduce` selects one or all axes; `typed_reduce_axes` accepts an
 arbitrary validated axis set and optional retained singleton dimensions.
-I32/I64/U8 Sum/Product/Min/Max and Bool All/Any execute entirely on the
+I8/I16/I32/I64/U8/U16/U32/U64 Sum/Product/Min/Max and Bool All/Any execute entirely on the
 selected Vulkan device. Each invocation owns an output lane and visits
 the selected input coordinates in increasing original row-major order,
 independent of the order in which axes were requested. Checked and
@@ -86,16 +90,16 @@ status protocol; only checked sum/product request scalar status readback.
 
 - `typed_matmul` implements rank-one vector and matrix contraction, arbitrary
   right-aligned batch broadcasting and checked K-order product/add narrowing.
-  I32/U8 eligible matrices use a shared-memory 8x8 native tile with bounded
+  8/16/32-bit integer eligible matrices use a shared-memory 8x8 native tile with bounded
   tails; other shapes use a scalar lane kernel. I64 uses a separate native
-  scalar lane shader. `validate_typed_matmul` constrains address products,
+  scalar lane shader (also used for U64). `validate_typed_matmul` constrains address products,
   dispatch dimensions, per-lane and total scalar term visits before transfer.
   Not a tensor-core or physical GPU performance claim.
 - `typed_cast_integer` and `typed_truthy` implement I32/U8/I64 explicit
   checked, saturating, wrapping conversions, exact Bool to integer and integer
-  truthiness. Exact U8 widen to I32 aliases canonical widened words. Integer
-  narrowing uses exact status checks. Floating special-value conversions have
-  their own future capability gate.
+  truthiness. U8 widening to I32 now actually unpacks on device. Integer
+  narrowing uses exact status checks. W17 added native width-specific
+  integer conversion and IEEE exact/round bit semantics.
 - `typed_permute` and `typed_slice` check logical and physical address bounds,
   materialize only on-device and preserve identity aliases.
 - `typed_gather`, `typed_gather_axis`, `typed_gather_nd` perform same-rank,
@@ -103,7 +107,7 @@ status protocol; only checked sum/product request scalar status readback.
   and out-of-range indices are checked on device; a single 4-byte status is
   read, never an index payload. Even an empty output with nonempty axis/ND
   indices executes bounded device validation lanes to honor exact CPU behavior.
-  Scatter/update paths and joins are not silently emulated.
+  W17 implements bounded native integer/Bool scatter. Joins are not silently emulated.
 - I64 is feature-gated through the exact adapter selected while creating the
   logical device. The default 32-bit shader remains separate, requiring no
   shaderInt64 capability. I64 shader uses unsigned modular operations and
@@ -129,3 +133,39 @@ query, preserving existing CPU layout and handles. Build
 `aixr-runtime-capi --features vulkan`. The typed result remains readable
 after runtime teardown. See `tests/run_typed_vulkan_c.sh` with the exact
 software adapter UUID; no physical hardware results are implied.
+
+## W17: packed widths, casts, descriptor and duplicate update policy
+
+- U8/Bool/I8 use ceil(n/4)*4 bytes, I16/U16 ceil(n/2)*4, and U32 exact
+  n*4. U64 uses n*8. Native lane atomics merge disjoint bit ranges only
+  after a device-local zero fill/barrier. One-word-owner specialization
+  packs an entire word per invocation and is selectable independently.
+- Consuming arithmetic can reuse a unique owned lease only for exact
+  destination shape, infallible value policy, and no retained alias or
+  in-flight owner. Any retained view/clone, broadcast destination or
+  checked-fallible policy selects a distinct output.
+- Typed integer arithmetic, ordered reduction, matmul and compare cover
+  the new direct native dtype paths; the six-dtype graph schema remains
+  unchanged. Cross-width casts involving new widths and IEEE conversion
+  use native shaderInt64; the small-width normal arithmetic module does
+  not require shaderInt64. IEEE round conversion explicitly implements
+  round-to-nearest-even including gradual underflow and signed zero; a
+  changing-width NaN is quiet canonicalized, preserving its sign. Exact
+  float/integer casts reject nonfinite, fractional, out-of-range or
+  imprecisely representable values via native scalar failure flag.
+- Owned checked GPU view descriptors retain the actual immutable storage
+  lease, dtype and selected device/context. Affine padded/broadcast and
+  one-axis blocked layouts validate the complete reachable scalar/byte
+  span, including the preceding complete tile when its span may exceed
+  a partial tail. Assembling a view is metadata only; materialization
+  is an explicit native dispatch (complete dense alias is metadata).
+- Integer/Bool scatter set and integer scatter add support same-rank
+  I64 indices or batched coordinate tuples. Last logical update wins
+  for set; add narrows after every encountered update, checked/saturated/
+  wrapped as specified. Per-output owner scans updates in logical order,
+  bounded by terms and total work admission. Exact physical index bounds
+  and overflow flags are read separately from output. Packed writes only
+  merge disjoint output bits; no numeric atomic reassociation.
+- Software Vulkan is actually executed and validated; physical B580,
+  other device providers and external typed performance equivalence
+  remain separate NOT_RUN gates.

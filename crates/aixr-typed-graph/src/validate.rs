@@ -222,9 +222,9 @@ fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
             )
         }
         FloatPowI { exponent } => {
-            if !dt.is_float() || !(-1024..=1024).contains(exponent) {
+            if !dt.is_float() || !(-1025..=1024).contains(exponent) {
                 return Err(bad(
-                    "float_pow_i requires a float input and exponent in [-1024,1024]",
+                    "float_pow_i requires a float input and exponent in [-1025,1024]",
                 ));
             }
             (a.shape.clone(), dt)
@@ -553,4 +553,27 @@ pub fn validate(g: &Graph, l: &Limits) -> Result<ValidatedGraph> {
         scalar_work,
         node_scalar_work,
     })
+}
+
+/// Shape-only inference for checked importers. The returned descriptor is
+/// validated against the same native per-op contract used by whole graph
+/// validation. Callers must still validate the completed graph, including all
+/// aggregate work/byte/edge limits, before execution.
+pub fn infer_native_value(op: &Op, args: &[&ValueInfo], limits: &Limits) -> Result<ValueInfo> {
+    let variadic = matches!(op, Op::Concat { .. } | Op::Stack { .. });
+    if (variadic && args.is_empty()) || (!variadic && args.len() != arity(op)) {
+        return Err(bad("shape inference operator arity mismatch"));
+    }
+    // Public descriptors may be caller-created or stale. Never trust their
+    // cached element and byte counts, including zero-element views.
+    for value in args {
+        let checked = info(value.shape.clone(), value.dtype, limits)?;
+        if **value != checked {
+            return Err(bad("inconsistent shape inference descriptor"));
+        }
+    }
+    infer(op, args, limits)
+}
+pub fn native_value_info(shape: Vec<usize>, dtype: DType, limits: &Limits) -> Result<ValueInfo> {
+    info(shape, dtype, limits)
 }

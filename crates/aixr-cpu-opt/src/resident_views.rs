@@ -137,3 +137,58 @@ impl ResidentRhs {
         })
     }
 }
+
+impl ResidentRhs {
+    /// Direct checked signed-stride byte-view route for owned dense packs.
+    /// This explicit scalar path never creates a contiguous activation copy.
+    pub(crate) fn multiply_byte_view(
+        &self,
+        view: crate::WeightByteView<'_>,
+        range: Range<usize>,
+        out: &mut [u8],
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<crate::WeightTileEvidence> {
+        let [m, k] = view.shape();
+        let elem = match self.dtype() {
+            DType::F32 => crate::ViewElement::F32,
+            DType::F64 => crate::ViewElement::F64,
+        };
+        if k != self.k
+            || view.element() != elem
+            || range.start > range.end
+            || range.end > mul(m, self.n)?
+            || out.len() != mul(range.len(), self.dtype().size_bytes())?
+        {
+            return Err(CpuError::Shape("resident direct byte view extent".into()));
+        }
+        check(&mut cancelled)?;
+        macro_rules! run {
+            ($t:ty,$b:expr,$getter:ident,$size:literal) => {
+                for flat in range.clone() {
+                    check(&mut cancelled)?;
+                    let row = flat / self.n;
+                    let col = flat % self.n;
+                    let mut acc = 0. as $t;
+                    for p in 0..self.k {
+                        if p % 64 == 0 {
+                            check(&mut cancelled)?
+                        }
+                        acc += view.$getter(row * self.k + p)
+                            * $b[(col / self.width * self.k + p) * self.width + col % self.width];
+                    }
+                    let i = (flat - range.start) * $size;
+                    out[i..i + $size].copy_from_slice(&acc.to_le_bytes());
+                }
+            };
+        }
+        match &self.storage {
+            Storage::F32(b) => run!(f32, b, f32, 4),
+            Storage::F64(b) => run!(f64, b, f64, 8),
+        }
+        check(&mut cancelled)?;
+        Ok(crate::WeightTileEvidence {
+            scalar_outputs: range.len(),
+            ..Default::default()
+        })
+    }
+}

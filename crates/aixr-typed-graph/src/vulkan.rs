@@ -6,7 +6,8 @@ use crate::{
 };
 use aixr_vulkan::{
     GpuTypedTensor, TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLogical,
-    TypedOverflow, TypedReduction, TypedReductionLimits, TypedUnary, TypedValues, VulkanBackend,
+    TypedOverflow, TypedReduction, TypedReductionLimits, TypedScatter, TypedUnary, TypedValues,
+    VulkanBackend,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -57,6 +58,8 @@ pub struct TypedVulkanReport {
     /// Vulkan's allocation ledger independently enforces actual device budgets.
     pub admitted_resident_word_bytes: u64,
     pub stats: TypedVulkanStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_fence: Option<crate::TypedFenceEvidence>,
     pub outputs: TensorSet,
 }
 
@@ -66,9 +69,8 @@ fn dtype(dt: DType) -> Result<TypedDType> {
         DType::I64 => Ok(TypedDType::I64),
         DType::U8 => Ok(TypedDType::U8),
         DType::Bool => Ok(TypedDType::Bool),
-        _ => Err(bad(format!(
-            "typed Vulkan does not support {dt:?}; no CPU fallback"
-        ))),
+        DType::F32 => Ok(TypedDType::F32),
+        DType::F64 => Ok(TypedDType::F64),
     }
 }
 fn arithmetic(op: IntegerBinary) -> TypedArithmetic {
@@ -199,6 +201,10 @@ pub fn validate_vulkan(
                 | Op::GatherAxis { .. }
                 | Op::IndexSelect { .. }
                 | Op::GatherNd { .. }
+                | Op::IntegerScatterAdd { .. }
+                | Op::ScatterSet { .. }
+                | Op::IntegerScatterNdAdd { .. }
+                | Op::ScatterNdSet { .. }
                 | Op::IntegerUnary { .. }
                 | Op::Compare { .. }
                 | Op::Logical { .. }
@@ -216,6 +222,25 @@ pub fn validate_vulkan(
             )));
         }
         let input = &g.values[&node.inputs[0]];
+        if input.dtype.is_float()
+            && !matches!(
+                node.op,
+                Op::Cast { .. }
+                    | Op::Reshape { .. }
+                    | Op::Broadcast { .. }
+                    | Op::Permute { .. }
+                    | Op::Slice { .. }
+                    | Op::Gather { .. }
+                    | Op::GatherAxis { .. }
+                    | Op::IndexSelect { .. }
+                    | Op::GatherNd { .. }
+            )
+        {
+            return Err(bad(format!(
+                "node {}: floating typed operation unsupported; no CPU fallback",
+                node.id
+            )));
+        }
         let layout_shape = match &node.op {
             Op::Permute { axes } => Some(vk(gpu.validate_typed_permute(
                 &input.shape,
@@ -266,6 +291,61 @@ pub fn validate_vulkan(
                     TypedReductionLimits::default(),
                 ))?)
             }
+            Op::IntegerScatterAdd { axis, overflow: ov } => {
+                let ids = &g.values[&node.inputs[1]];
+                let updates = &g.values[&node.inputs[2]];
+                Some(vk(gpu.validate_typed_scatter(
+                    &input.shape,
+                    &ids.shape,
+                    &updates.shape,
+                    *axis,
+                    dtype(input.dtype)?,
+                    TypedScatter::Add(overflow(*ov)),
+                    TypedReductionLimits::default(),
+                ))?)
+            }
+            Op::ScatterSet { axis } => {
+                let ids = &g.values[&node.inputs[1]];
+                let updates = &g.values[&node.inputs[2]];
+                Some(vk(gpu.validate_typed_scatter(
+                    &input.shape,
+                    &ids.shape,
+                    &updates.shape,
+                    *axis,
+                    dtype(input.dtype)?,
+                    TypedScatter::Set,
+                    TypedReductionLimits::default(),
+                ))?)
+            }
+            Op::IntegerScatterNdAdd {
+                batch_dims,
+                overflow: ov,
+            } => {
+                let ids = &g.values[&node.inputs[1]];
+                let updates = &g.values[&node.inputs[2]];
+                Some(vk(gpu.validate_typed_scatter_nd(
+                    &input.shape,
+                    &ids.shape,
+                    &updates.shape,
+                    *batch_dims,
+                    dtype(input.dtype)?,
+                    TypedScatter::Add(overflow(*ov)),
+                    TypedReductionLimits::default(),
+                ))?)
+            }
+            Op::ScatterNdSet { batch_dims } => {
+                let ids = &g.values[&node.inputs[1]];
+                let updates = &g.values[&node.inputs[2]];
+                Some(vk(gpu.validate_typed_scatter_nd(
+                    &input.shape,
+                    &ids.shape,
+                    &updates.shape,
+                    *batch_dims,
+                    dtype(input.dtype)?,
+                    TypedScatter::Set,
+                    TypedReductionLimits::default(),
+                ))?)
+            }
             _ => None,
         };
         if layout_shape
@@ -290,6 +370,12 @@ pub fn validate_vulkan(
         if let Op::Cast { to, mode } = node.op {
             let from = dtype(input.dtype)?;
             let target = dtype(to)?;
+            if (from.is_float() || target.is_float()) && from != target && !gpu.info().shader_int64
+            {
+                return Err(bad(
+                    "native IEEE cast requires advertised shaderInt64; no CPU fallback",
+                ));
+            }
             if !cast_supported(from, target, mode) {
                 return Err(bad(format!(
                     "node {}: unsupported typed Vulkan cast policy/dtype; no CPU fallback",
@@ -325,10 +411,7 @@ pub fn validate_vulkan(
             ));
         }
         // Every empty tensor may still have a minimum descriptor backing.
-        let bytes = u64::try_from(count.max(1))
-            .ok()
-            .and_then(|n| n.checked_mul(dt.resident_element_bytes()))
-            .ok_or_else(|| bad("typed Vulkan resident word estimate overflow"))?;
+        let bytes = vk(dt.resident_bytes_for(count.max(1)))?;
         total = total
             .checked_add(bytes)
             .ok_or_else(|| bad("typed Vulkan cumulative resident word estimate overflow"))?;
@@ -345,19 +428,31 @@ fn upload(gpu: &VulkanBackend, d: &Data, shape: &[usize]) -> Result<GpuTypedTens
         Data::I64(v) => TypedHostData::I64(v),
         Data::U8(v) => TypedHostData::U8(v),
         Data::Bool(v) => TypedHostData::Bool(v),
-        _ => return Err(bad("unsupported typed Vulkan data")),
+        Data::F32(v) => {
+            let bits: Vec<u32> = v.iter().map(|x| (x.value() as f32).to_bits()).collect();
+            return vk(gpu.upload_typed(TypedHostData::F32Bits(&bits), shape));
+        }
+        Data::F64(v) => {
+            let bits: Vec<u64> = v.iter().map(|x| x.value().to_bits()).collect();
+            return vk(gpu.upload_typed(TypedHostData::F64Bits(&bits), shape));
+        }
     };
     vk(gpu.upload_typed(host, shape))
 }
 
 fn cast_supported(from: TypedDType, to: TypedDType, mode: CastMode) -> bool {
     match mode {
-        CastMode::Exact => from == to || (from == TypedDType::Bool && to != TypedDType::Bool),
-        CastMode::Truthy => from != TypedDType::Bool && to == TypedDType::Bool,
-        CastMode::Checked | CastMode::Saturating | CastMode::Wrapping => {
-            from != TypedDType::Bool && to != TypedDType::Bool
+        CastMode::Exact => {
+            from == to
+                || (from == TypedDType::Bool && to.is_integer())
+                || (from.is_integer() && to.is_float())
+                || (from.is_float() && to.is_integer())
         }
-        CastMode::RoundFloat => false,
+        CastMode::Truthy => from.is_integer() && to == TypedDType::Bool,
+        CastMode::Checked | CastMode::Saturating | CastMode::Wrapping => {
+            from.is_integer() && to.is_integer()
+        }
+        CastMode::RoundFloat => from.is_float() && to.is_float(),
     }
 }
 fn cast(
@@ -373,12 +468,15 @@ fn cast(
     match mode {
         CastMode::Exact if target == from.dtype() => vk(gpu.typed_reshape(from, from.shape())),
         CastMode::Truthy => vk(gpu.typed_truthy(from)),
+        CastMode::Exact if from.dtype().is_float() || target.is_float() => {
+            vk(gpu.typed_cast_float(from, target, false))
+        }
         CastMode::Exact | CastMode::Checked => {
             vk(gpu.typed_cast_integer(from, target, TypedOverflow::Checked))
         }
         CastMode::Saturating => vk(gpu.typed_cast_integer(from, target, TypedOverflow::Saturating)),
         CastMode::Wrapping => vk(gpu.typed_cast_integer(from, target, TypedOverflow::Wrapping)),
-        CastMode::RoundFloat => Err(bad("typed Vulkan float cast unsupported")),
+        CastMode::RoundFloat => vk(gpu.typed_cast_float(from, target, true)),
     }
 }
 fn dispatch(gpu: &VulkanBackend, op: &Op, args: &[&GpuTypedTensor]) -> Result<GpuTypedTensor> {
@@ -406,6 +504,41 @@ fn dispatch(gpu: &VulkanBackend, op: &Op, args: &[&GpuTypedTensor]) -> Result<Gp
         Op::GatherNd { batch_dims } => {
             gpu.typed_gather_nd(a, args[1], batch_dims, TypedReductionLimits::default())
         }
+        Op::IntegerScatterAdd { axis, overflow: ov } => gpu.typed_scatter(
+            a,
+            args[1],
+            args[2],
+            axis,
+            TypedScatter::Add(overflow(ov)),
+            TypedReductionLimits::default(),
+        ),
+        Op::ScatterSet { axis } => gpu.typed_scatter(
+            a,
+            args[1],
+            args[2],
+            axis,
+            TypedScatter::Set,
+            TypedReductionLimits::default(),
+        ),
+        Op::IntegerScatterNdAdd {
+            batch_dims,
+            overflow: ov,
+        } => gpu.typed_scatter_nd(
+            a,
+            args[1],
+            args[2],
+            batch_dims,
+            TypedScatter::Add(overflow(ov)),
+            TypedReductionLimits::default(),
+        ),
+        Op::ScatterNdSet { batch_dims } => gpu.typed_scatter_nd(
+            a,
+            args[1],
+            args[2],
+            batch_dims,
+            TypedScatter::Set,
+            TypedReductionLimits::default(),
+        ),
         Op::Slice {
             axis,
             start,
@@ -542,6 +675,25 @@ pub fn execute_vulkan_cancelled(
             TypedValues::I64(v) => Data::I64(v),
             TypedValues::U8(v) => Data::U8(v),
             TypedValues::Bool(v) => Data::Bool(v),
+            TypedValues::F32Bits(v) => Data::F32(
+                v.into_iter()
+                    .map(|b| crate::FloatScalar::from_value(f32::from_bits(b) as f64))
+                    .collect(),
+            ),
+            TypedValues::F64Bits(v) => Data::F64(
+                v.into_iter()
+                    .map(|b| crate::FloatScalar::from_value(f64::from_bits(b)))
+                    .collect(),
+            ),
+            TypedValues::U64(_)
+            | TypedValues::I8(_)
+            | TypedValues::I16(_)
+            | TypedValues::U16(_)
+            | TypedValues::U32(_) => {
+                return Err(bad(
+                    "native extended integer is not a typed graph schema dtype",
+                ))
+            }
         };
         outputs.insert(
             id.clone(),
@@ -564,6 +716,7 @@ pub fn execute_vulkan_cancelled(
         validated_scalar_work: g.estimated_scalar_work(),
         admitted_resident_word_bytes: admitted,
         stats: TypedVulkanStats::delta(before, after),
+        native_fence: None,
         outputs,
     })
 }

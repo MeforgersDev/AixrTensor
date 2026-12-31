@@ -9,3 +9,9 @@ description = "Native blocked CPU GEMM with runtime-selected SIMD and scoped wor
 aixr-core = { path = "../aixr-core" }
 aixr-precision = { path = "../aixr-precision" }
 aixr-quant = { path = "../aixr-quant" }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

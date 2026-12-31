@@ -45,6 +45,7 @@ fn close(
     name: &str,
     actual: &[Vec<f32>],
     reference: &[Vec<f32>],
+    tolerance: f64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut max_abs: f64 = 0.;
     let mut count = 0usize;
@@ -58,7 +59,7 @@ fn close(
         for (j, (&a, &r)) in a.iter().zip(r).enumerate() {
             let error = (f64::from(a) - f64::from(r)).abs();
             max_abs = max_abs.max(error);
-            if !error.is_finite() || error > 3e-6 + 3e-6 * f64::from(r).abs() {
+            if !error.is_finite() || error > tolerance + tolerance * f64::from(r).abs() {
                 return Err(format!("{name} row {i} token {j}: {a} vs {r}, error {error}").into());
             }
             count += 1;
@@ -74,7 +75,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: compare_llama_reference REFERENCE_EXE MODEL TOKEN [TOKEN...]")?;
     let first = args.next().ok_or("model path")?;
     let qwen2 = first == "--qwen2";
-    let path = if qwen2 {
+    let qwen3 = first == "--qwen3";
+    let gemma = first == "--gemma";
+    let packed_k = first == "--k-packed";
+    let path = if qwen2 || qwen3 || gemma || packed_k {
         args.next().ok_or("model path")?
     } else {
         first
@@ -93,12 +97,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let limits = aixr_compact_decoder::Limits::default();
     let bytes = read_model(Path::new(&path), limits.loader.max_file_bytes)?;
-    let dense = if qwen2 {
+    let dense = if qwen2 || qwen3 || gemma {
         None
     } else {
         Some(aixr_model_loader::load_llama(&bytes, &limits.loader)?)
     };
-    let native = if qwen2 {
+    let native = if qwen3 {
+        aixr_compact_decoder::load_qwen3(&bytes, &limits)?
+    } else if gemma {
+        aixr_compact_decoder::load_gemma(&bytes, &limits)?.with_gemma_fp16_gelu()?
+    } else if qwen2 {
         aixr_compact_decoder::load_qwen2(&bytes, &limits)?
     } else {
         aixr_compact_decoder::load_llama(&bytes, &limits)?
@@ -132,27 +140,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let ref_full = rows(&text, tokens.len(), vocab, "full")?;
     let ref_step = rows(&text, tokens.len(), vocab, "step")?;
+    if gemma {
+        let native_fp32 = aixr_compact_decoder::load_gemma(&bytes, &limits)?
+            .session()?
+            .append(&tokens)?;
+        let delta = native_fp32
+            .iter()
+            .zip(&ref_step)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(a, b)| (f64::from(*a) - f64::from(*b)).abs())
+            .fold(0., f64::max);
+        println!("Gemma native FP32 GELU vs pinned FP16 table max_abs={delta:.12e}; strict reference comparison uses explicit binary16 compatibility mode");
+    }
+    // CPU GGML's packed dot path quantizes F32 activations to Q8_K,
+    // unlike Aixr's strict F32 activation path. Use a separate declared
+    // mixed tolerance (0.5%/0.005 absolute) for same-file packed tests;
+    // decoded F32 reference comparisons remain strict.
+    let external_tolerance = if packed_k { 5e-3 } else { 3e-6 };
+    if packed_k {
+        println!("Actual same-file packed GGML Q8_K activation dot vs native F32 activation dot, mixed tolerance={external_tolerance}");
+    }
     close(
         "llama.cpp full vs llama.cpp incremental",
         &ref_full,
         &ref_step,
+        external_tolerance,
     )?;
     if let Some(full) = &full {
-        close("Aixr dense full vs actual llama.cpp full", full, &ref_full)?;
+        close(
+            "Aixr dense full vs actual llama.cpp full",
+            full,
+            &ref_full,
+            external_tolerance,
+        )?;
     }
     close(
         "Aixr compact incremental vs actual llama.cpp incremental",
         &step,
         &ref_step,
+        external_tolerance,
     )?;
     if let Some(full) = &full {
-        close("Aixr dense full vs Aixr compact incremental", full, &step)?;
-    }
-    if qwen2 {
         close(
-            "Aixr Qwen2 compact incremental vs actual llama.cpp full",
+            "Aixr dense full vs Aixr compact incremental",
+            full,
+            &step,
+            3e-6,
+        )?;
+    }
+    if qwen2 || qwen3 || gemma {
+        close(
+            "Aixr standard family compact incremental vs actual llama.cpp full",
             &step,
             &ref_full,
+            3e-6,
         )?;
     }
     Ok(())

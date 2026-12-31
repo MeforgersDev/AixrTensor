@@ -97,6 +97,7 @@ pub struct AsyncStats {
     pub peak_unobserved_submissions: usize,
     pub unobserved_submissions: usize,
     pub live_events: usize,
+    pub released_events: u64,
     pub retained_readback_bytes: u64,
     pub peak_retained_readback_bytes: u64,
 }
@@ -967,6 +968,7 @@ impl AsyncExecution {
             self.stats.retained_readback_bytes -= (record.elements as u64) * 4;
         }
         self.stats.live_events = self.events.len();
+        self.stats.released_events = self.stats.released_events.saturating_add(1);
         Ok(())
     }
 
@@ -1009,7 +1011,7 @@ impl Drop for AsyncExecution {
     }
 }
 
-unsafe fn record_upload(
+pub(super) unsafe fn record_upload(
     ctx: &Context,
     command: vk::CommandBuffer,
     src: &Allocation,

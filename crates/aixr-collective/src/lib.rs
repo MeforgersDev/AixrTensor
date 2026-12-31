@@ -5,7 +5,13 @@
 //! values from a previous generation. No network, GPU, process transport
 //! or distributed performance claim is made by this implementation.
 mod compute;
+mod loopback;
+mod point_to_point;
 use aixr_core::Tensor;
+pub use loopback::{LoopbackConfig, LoopbackCoordinator, LoopbackRank, LoopbackStatistics};
+pub use point_to_point::{
+    PeerGroup, PeerLimits, PeerRank, PeerStats, ReceiptStatus, Received, SendReceipt,
+};
 use std::{
     fmt,
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -62,6 +68,7 @@ pub enum Error {
     NonFinite,
     Native(aixr_core::Error),
     Poisoned,
+    Transport(String),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -76,6 +83,7 @@ impl fmt::Display for Error {
             Self::NonFinite => f.write_str("collective nonfinite input or result"),
             Self::Native(e) => e.fmt(f),
             Self::Poisoned => f.write_str("collective lock poisoned"),
+            Self::Transport(e) => write!(f, "collective transport: {e}"),
         }
     }
 }
@@ -241,6 +249,12 @@ impl Rank {
     }
     pub fn world_size(&self) -> usize {
         self.inner.world
+    }
+    /// Abort the entire group when local application work fails before a collective commit.
+    pub fn cancel_group(&self) -> Result<()> {
+        let mut state = self.inner.lock()?;
+        self.inner.abort(&mut state, Error::Cancelled);
+        Ok(())
     }
     pub fn sequence(&self) -> u64 {
         self.sequence

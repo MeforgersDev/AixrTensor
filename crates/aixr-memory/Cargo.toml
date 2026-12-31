@@ -7,3 +7,4 @@ repository = "https://github.com/MeforgersDev/AixrTensor"
 description = "Bounded host buffer pool and event-gated storage for AixrTensor"
 
 [dependencies]
+sha2 = "0.10"

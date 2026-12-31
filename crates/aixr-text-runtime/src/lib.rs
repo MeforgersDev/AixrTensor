@@ -230,14 +230,15 @@ impl<'a> Runtime<'a> {
         let mul = |a: usize, b: usize| a.checked_mul(b).ok_or(Error::Overflow);
         let add = |a: usize, b: usize| a.checked_add(b).ok_or(Error::Overflow);
         let d = c.width;
-        let k = c.kv_width().map_err(|_| Error::Overflow)?;
+        let k = self.model.kv_width().map_err(|_| Error::Overflow)?;
+        let q = self.model.query_width().map_err(|_| Error::Overflow)?;
         let per_layer = add(
-            add(mul(mul(2, d)?, d)?, mul(mul(2, k)?, d)?)?,
+            add(mul(mul(2, q)?, d)?, mul(mul(2, k)?, d)?)?,
             mul(mul(3, c.hidden)?, d)?,
         )?;
         let projection = add(mul(per_layer, c.layers)?, mul(c.vocab, d)?)?;
         let mut work = mul(projection, steps)?;
-        let attention = mul(mul(2, d)?, c.layers)?;
+        let attention = mul(mul(2, q)?, c.layers)?;
         for i in 1..=steps {
             work = add(work, mul(i, attention)?)?;
         }

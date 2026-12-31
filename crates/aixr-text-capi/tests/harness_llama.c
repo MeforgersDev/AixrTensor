@@ -44,9 +44,11 @@ static void reference(const char *path,const uint32_t *ids,size_t count,const fl
 int main(int argc,char **argv) {
     assert(argc==2||argc==3);
     unsigned family=argc==3?(unsigned)strtoul(argv[2],NULL,10):AIXR_TEXT_FAMILY_LLAMA_SPM;
-    size_t expected_count=family==AIXR_TEXT_FAMILY_QWEN2_BPE?1:2;
-    uint32_t first=family==AIXR_TEXT_FAMILY_LLAMA_SPM?1:(family==AIXR_TEXT_FAMILY_LLAMA_BPE?257:263);
-    uint32_t second=family==AIXR_TEXT_FAMILY_LLAMA_SPM?19:263;
+    int spm=family==AIXR_TEXT_FAMILY_LLAMA_SPM||family==AIXR_TEXT_FAMILY_GEMMA_SPM||family==AIXR_TEXT_FAMILY_GEMMA_SPM_FP16_GELU;
+    int qwen=family==AIXR_TEXT_FAMILY_QWEN2_BPE||family==AIXR_TEXT_FAMILY_QWEN3_BPE;
+    size_t expected_count=qwen?1:2;
+    uint32_t first=spm?1:(family==AIXR_TEXT_FAMILY_LLAMA_BPE?257:263);
+    uint32_t second=spm?19:263;
     size_t size;uint8_t *bytes=load(argv[1],&size);
     aixr_text_limits limits;
     aixr_text_queue_limits queue;
@@ -72,7 +74,7 @@ int main(int argc,char **argv) {
     assert(aixr_text_session_start_text_advanced(model,prompt,3,AIXR_TEXT_LITERAL,4,64,&sample,&b)==AIXR_TEXT_OK);
     size_t na,nb;
     float *la=logits(a,&na);float *lb=logits(b,&nb);
-    assert(na==(family==AIXR_TEXT_FAMILY_LLAMA_SPM?292u:330u)&&na==nb&&!memcmp(la,lb,na*sizeof(float)));
+    assert(na==(spm?292u:330u)&&na==nb&&!memcmp(la,lb,na*sizeof(float)));
 #ifdef AIXR_REFERENCE_LLAMA
     reference(argv[1],ids,count,la,na);
 #endif

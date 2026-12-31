@@ -67,9 +67,9 @@ fn resident_multi_axis_reduction_graph_exact_independent_values() {
     assert!(!r.fallback_used);
     assert_eq!(r.executed_nodes, 8);
     assert_eq!(r.stats.dispatches, 7);
-    assert_eq!(r.stats.tensor_upload_bytes, (12 + 1 + 6) * 4);
+    assert_eq!(r.stats.tensor_upload_bytes, 48 + 4 + 8);
     assert_eq!(r.stats.validation_download_bytes, 4);
-    assert_eq!(r.stats.download_bytes, (6 + 3 + 3 + 4 + 3 + 2 + 1) * 4 + 4);
+    assert_eq!(r.stats.download_bytes, 8 + 4 + 12 + 16 + 12 + 4 + 4 + 4);
     assert_eq!(gpu.memory_usage().total.live_bytes, 0);
 }
 

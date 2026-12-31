@@ -8,6 +8,7 @@ use crate::{
 };
 use ash::vk;
 mod async_native;
+mod typed_async_native;
 mod typed_gpu;
 pub use async_native::{
     AsyncEvent, AsyncEventInfo, AsyncEventKind, AsyncEventStatus, AsyncExecution, AsyncLimits,
@@ -21,9 +22,14 @@ use std::{
     },
     time::Duration,
 };
+pub use typed_async_native::{
+    SignedFenceDType, SignedFenceEvent, SignedFenceEventInfo, SignedFenceExecution,
+    SignedFenceStatus, SignedFenceValues,
+};
 pub use typed_gpu::{
-    GpuTypedTensor, TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLogical,
-    TypedOverflow, TypedReduction, TypedReductionLimits, TypedUnary, TypedValues,
+    GpuTypedTensor, GpuTypedView, TypedArithmetic, TypedCompare, TypedDType, TypedHostData,
+    TypedLayout, TypedLogical, TypedOverflow, TypedPackedStrategy, TypedReduction,
+    TypedReductionLimits, TypedReuse, TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor,
 };
 
 #[repr(u32)]

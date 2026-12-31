@@ -1,6 +1,8 @@
 //! Explicit typed native CPU and optional strict typed Vulkan DAG dialect.
 #![forbid(unsafe_code)]
+mod binary;
 mod execute;
+pub use binary::{decode_binary, encode_binary, BinaryLiteral, BinaryTensorSet};
 mod schema;
 mod session;
 pub use aixr_cpu_executor::{CancellationToken, PoolConfig as WorkerConfig};
@@ -8,14 +10,23 @@ pub use session::{
     reservation, JobReport, LogicalReservation, SessionConfig, SessionError, SessionResult,
     SessionStats, TypedSession,
 };
+#[cfg(feature = "vulkan")]
+mod native_fence;
 mod validate;
 #[cfg(feature = "vulkan")]
 mod vulkan;
+#[cfg(feature = "vulkan")]
+pub use native_fence::{
+    execute_vulkan_fence, validate_vulkan_fence, TypedFenceEvent, TypedFenceEvidence,
+    TypedFenceStatistics,
+};
 mod work;
-pub use execute::{execute, execute_validated, ExecutionReport};
+pub use execute::{
+    execute, execute_binary, execute_binary_validated, execute_validated, ExecutionReport,
+};
 pub use schema::*;
 use std::fmt;
-pub use validate::{validate, ValidatedGraph, ValueInfo};
+pub use validate::{infer_native_value, native_value_info, validate, ValidatedGraph, ValueInfo};
 #[cfg(feature = "vulkan")]
 pub use vulkan::{
     execute_vulkan, execute_vulkan_cancelled, execute_vulkan_validated, validate_vulkan,

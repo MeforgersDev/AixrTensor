@@ -17,5 +17,10 @@ cargo run --locked --offline "${args[@]}" -p aixr-model-loader --example create_
 cargo run --locked --offline "${args[@]}" -p aixr-model-loader --example create_bpe_fixture -- "$tmp/qwen-bpe.gguf" qwen2
 "$target/aixr-text-harness-llama" "$tmp/llama-bpe.gguf" 2
 "$target/aixr-text-harness-llama" "$tmp/qwen-bpe.gguf" 3
+cargo run --locked --offline "${args[@]}" -p aixr-model-loader --example create_explicit_family_fixture -- "$tmp/qwen3.gguf" qwen3 tied text
+cargo run --locked --offline "${args[@]}" -p aixr-model-loader --example create_explicit_family_fixture -- "$tmp/gemma.gguf" gemma tied text
+"$target/aixr-text-harness-llama" "$tmp/qwen3.gguf" 4
+"$target/aixr-text-harness-llama" "$tmp/gemma.gguf" 5
+"$target/aixr-text-harness-llama" "$tmp/gemma.gguf" 6
 comm -3 <(grep -oE 'aixr_text_[a-z_]+\(' include/* | sed 's/.*\(aixr_text_[a-z_]*\)(/\1/' | sort -u) <(nm -D --defined-only "$target/libaixr_text_capi.so" | awk '$3~/^aixr_text_/{print $3}' | sort -u) | tee "$target/text-symbol-diff.txt"
 test ! -s "$target/text-symbol-diff.txt"

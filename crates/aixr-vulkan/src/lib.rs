@@ -28,9 +28,14 @@ mod transfer;
 pub use backend::{
     AsyncEvent, AsyncEventInfo, AsyncEventKind, AsyncEventStatus, AsyncExecution, AsyncLimits,
     AsyncStats, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp,
-    ExecutionStats, GpuTypedTensor, PressureReclaimStats, RowReduction, TypedArithmetic,
-    TypedCompare, TypedDType, TypedHostData, TypedLogical, TypedOverflow, TypedReduction,
-    TypedReductionLimits, TypedUnary, TypedValues, UnaryOp, VulkanBackend,
+    ExecutionStats, GpuTypedTensor, GpuTypedView, PressureReclaimStats, RowReduction,
+    TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLayout, TypedLogical,
+    TypedOverflow, TypedPackedStrategy, TypedReduction, TypedReductionLimits, TypedReuse,
+    TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor, UnaryOp, VulkanBackend,
+};
+pub use backend::{
+    SignedFenceDType, SignedFenceEvent, SignedFenceEventInfo, SignedFenceExecution,
+    SignedFenceStatus, SignedFenceValues,
 };
 pub use compact::{GpuCompactOperand, GpuCompactTensor};
 pub use device_pool::{DevicePoolConfig, DevicePoolPurge, DevicePoolUsage};

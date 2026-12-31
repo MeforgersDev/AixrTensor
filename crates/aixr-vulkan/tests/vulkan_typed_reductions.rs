@@ -123,6 +123,7 @@ fn unpack(gpu: &VulkanBackend, t: &GpuTypedTensor) -> Vec<i128> {
         V::I64(v) => v.into_iter().map(i128::from).collect(),
         V::U8(v) => v.into_iter().map(i128::from).collect(),
         V::Bool(v) => v.into_iter().map(i128::from).collect(),
+        _ => panic!("unexpected dtype in numeric reduction fixture"),
     }
 }
 const OPS: [R; 4] = [R::Sum, R::Product, R::Min, R::Max];

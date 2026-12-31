@@ -1,0 +1,6 @@
+same input independent F64 oracle native+ORT exact values=2145 kernel=Avx2
+shape=33x129x65 native_retained_pack=9648B compact_original=8710B ORT_expanded_B=33540B input=17028B output=8580B native_dense_conversion=0B native_pack_ns=174182 ort_session_open_ns=26461708
+distinct retained B formats; ORT provider internal scratch/RSS not observable in this driver, no external speed-equivalence claim
+Native retained affine: median_ns=98639 p95_ns=129205 raw_ns=[100552, 97436, 94994, 100211, 98388, 98158, 103566, 129205, 97397, 97647, 96485, 99400, 98318, 100842, 98639, 95714, 136846, 98409, 103326, 125218, 127872, 102935, 100382, 128123, 99400, 98488, 102124, 89625, 98549, 98569, 96185]
+ORT decoded F32 reference: median_ns=11878 p95_ns=19810 raw_ns=[11878, 10906, 15803, 10446, 17546, 10456, 15884, 10466, 19810, 10826, 15854, 10536, 15594, 10425, 15363, 10586, 19049, 10746, 15012, 10606, 19580, 11417, 17376, 10937, 16675, 10907, 69935, 11557, 12268, 10646, 12849]
+ORT 1.22.0 CPU one-thread preallocated A/B/Y, optimizations disabled

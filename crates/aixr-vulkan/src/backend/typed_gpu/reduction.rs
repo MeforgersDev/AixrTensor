@@ -15,7 +15,7 @@ pub enum TypedReduction {
 }
 impl TypedReduction {
     fn allowed(self, dtype: TypedDType) -> bool {
-        matches!(self, Self::All | Self::Any) == (dtype == TypedDType::Bool)
+        !dtype.is_float() && matches!(self, Self::All | Self::Any) == (dtype == TypedDType::Bool)
     }
     fn may_overflow(self) -> bool {
         matches!(self, Self::Sum | Self::Product)
@@ -148,10 +148,10 @@ impl ReductionPlan {
             dtype as u32,
             shape.len() as u32,
         ];
-        if dtype == TypedDType::I64 {
+        if dtype.is_wide() {
             params = vec![
                 count,
-                26,
+                if dtype == TypedDType::U64 { 42 } else { 26 },
                 terms_per_lane,
                 op as u32,
                 policy as u32,
@@ -167,7 +167,7 @@ impl ReductionPlan {
         }
         Ok(Self {
             word: WordPlan {
-                kernel: if dtype == TypedDType::I64 {
+                kernel: if dtype.is_wide() {
                     Kernel::TypedI64
                 } else {
                     Kernel::TypedReduce

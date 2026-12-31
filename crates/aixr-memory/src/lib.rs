@@ -10,6 +10,7 @@
 mod buffer;
 mod event;
 mod pool;
+pub mod tier;
 pub use buffer::{Buffer, ReadView};
 pub use event::{EventId, EventInfo, EventReadLease};
 pub use pool::{AllocationId, BufferPool, PoolConfig, PoolLimits, PoolStats, Request, Reservation};

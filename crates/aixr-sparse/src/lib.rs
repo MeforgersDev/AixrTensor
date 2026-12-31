@@ -2,7 +2,12 @@
 //! Explicit zeros are removed when building from coordinates or dense storage.
 //! CSR input must already be canonical. Nonfinite operands are rejected so
 //! skipped structural zeros cannot mask IEEE invalid products.
+mod block_batch;
 mod execute;
+pub use block_batch::{
+    BlockCsr, BlockStorageReport, SparseBatch, SparseBudget, SparseGraphExecution,
+    SparseGraphGradients, SparseGraphPlan, SparseLayerGradient, SparseMatrix, SparsePlanStats,
+};
 mod reduce;
 mod storage;
 pub use aixr_core::{DType, Error, Result, Tensor};

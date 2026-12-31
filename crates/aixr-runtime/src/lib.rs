@@ -5,6 +5,7 @@
 //! all native arithmetic or process allocations.
 mod backend;
 mod data;
+pub mod mixed_cpu;
 mod prepared_cpu;
 mod runtime;
 mod typed;

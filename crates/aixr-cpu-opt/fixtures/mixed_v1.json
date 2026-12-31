@@ -1,0 +1,23 @@
+{
+  "version":1,
+  "inputs":[{"width":2,"storage":"f32"}],
+  "weights":[
+    {"id":1,"version":1,"k":2,"n":2,"payload":{"format":"affine","codes_nk":[6,22,13,3],"scales":[0.25,0.5],"zero_points":[10,9]}},
+    {"id":2,"version":1,"k":2,"n":2,"payload":{"format":"compact","kind":"f16","bits":[15360,16384,48128,15360]}}
+  ],
+  "nodes":[
+    {"op":"linear","input":0,"weight":0,"post_ops":[{"op":"bias","values":[1,2]},{"op":"scale","values":[0.5]},{"op":"relu"}]},
+    {"op":"cast_compact","input":1,"format":"bf16"},
+    {"op":"linear","input":2,"weight":1},
+    {"op":"alias","input":3},
+    {"op":"add","left":1,"right":4}
+  ],
+  "outputs":[1,4,5],
+  "tile_elements":8,
+  "runs":[
+    {"rows":2,"feeds":[{"format":"f32","values":[2,1,1,-1]}]},
+    {"rows":2,"feeds":[{"format":"f32","values":[2,1,1,-1]}]},
+    {"rows":2,"feeds":[{"format":"f32","values":[2,1,1,-1]}],
+     "updates":[{"slot":1,"weight":{"id":2,"version":2,"k":2,"n":2,"payload":{"format":"compact","kind":"f16","bits":[15360,0,0,15360]}}}]}
+  ]
+}

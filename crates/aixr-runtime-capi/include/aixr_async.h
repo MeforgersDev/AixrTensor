@@ -26,7 +26,7 @@ enum{
     AIXR_ASYNC_TOO_SMALL=16,AIXR_ASYNC_OVERFLOW=17,AIXR_ASYNC_EXECUTION=18,AIXR_ASYNC_MEMORY=19,
     AIXR_ASYNC_SHUTDOWN=20,AIXR_ASYNC_ABI_MISMATCH=21,AIXR_ASYNC_PANIC=22,AIXR_ASYNC_INTERNAL=23
 };
-enum{AIXR_ASYNC_CPU=1};
+enum{AIXR_ASYNC_CPU=1,AIXR_ASYNC_VULKAN_PHYSICAL=2,AIXR_ASYNC_VULKAN_SOFTWARE=3};
 enum{AIXR_ASYNC_F32=1,AIXR_ASYNC_F64=2,AIXR_ASYNC_I32=3,AIXR_ASYNC_I64=4,AIXR_ASYNC_U8=5,AIXR_ASYNC_BOOL=6};
 enum{AIXR_ASYNC_NONE=0,AIXR_ASYNC_JSON=1,AIXR_ASYNC_SAFETENSORS=2};
 enum{AIXR_ASYNC_QUEUED=1,AIXR_ASYNC_RUNNING=2,AIXR_ASYNC_SUCCEEDED=3,AIXR_ASYNC_FAILED=4,AIXR_ASYNC_CANCELLED=5};
@@ -67,6 +67,34 @@ aixr_async_status_t aixr_async_session_open(aixr_async_runtime_t runtime,aixr_as
 aixr_async_status_t aixr_async_session_close(aixr_async_runtime_t runtime,aixr_async_session_t session);
 aixr_async_status_t aixr_async_submit(aixr_async_runtime_t runtime,aixr_async_session_t session,uint32_t backend,
     const uint8_t *graph,size_t graph_len,uint32_t format,const uint8_t *input,size_t input_len,aixr_async_job_t *out);
+/* Native F32 fence-DAG extension: runtime must already have the selected
+ * explicit Vulkan adapter registered (aixr_async_typed_vulkan_runtime_create).
+ * Unsupported operations or full-DAG limits fail strictly, no fallback.
+ * Existing CPU submit and ABI layouts stay unchanged. */
+typedef struct {
+    size_t struct_size,max_events,max_pending_submissions;uint64_t max_retained_readback_bytes;
+} aixr_async_fence_config_t;
+typedef struct {
+    size_t struct_size,context_index;uint64_t context_job_id,submitted_commands,submitted_dispatches,
+    issue_fence_waits,issue_fence_polls,completed_fences,failed_fences,total_fence_waits,total_fence_polls;
+    size_t peak_pending_commands,remaining_pending_commands;
+    uint64_t retired_value_events;size_t live_events;uint64_t peak_retained_readback_bytes;
+    size_t recorded_events;uint64_t actual_tensor_upload_bytes,actual_parameter_upload_bytes,actual_download_bytes;
+} aixr_async_fence_info_t;
+aixr_async_status_t aixr_async_submit_vulkan_fence(aixr_async_runtime_t,aixr_async_session_t,size_t adapter_index,
+    const aixr_async_fence_config_t*,const uint8_t *graph,size_t graph_len,uint32_t format,
+    const uint8_t *input,size_t input_len,aixr_async_job_t *out);
+/* Exactly one completion callback per floating job. Invoked once, outside
+ * registry locks, even for accepted queued cancellation/session closure.
+ * May execute before registration returns. Keep callback/user alive through
+ * invocation. No exceptional unwind across C ABI. Status is a terminal
+ * snapshot, not a promise the result handle remains live after closure.
+ * Callbacks may re-enter queries; do not wait for themselves to finish. */
+typedef void (*aixr_async_completion_fn)(aixr_async_job_t,uint32_t phase,aixr_async_status_t failure,void *user);
+aixr_async_status_t aixr_async_job_set_completion_callback(aixr_async_runtime_t,aixr_async_session_t,aixr_async_job_t,
+    aixr_async_completion_fn,void *user);
+aixr_async_status_t aixr_async_job_native_fence_info(aixr_async_runtime_t,aixr_async_session_t,aixr_async_job_t,aixr_async_fence_info_t*);
+aixr_async_status_t aixr_async_result_native_fence_info(aixr_async_result_t,aixr_async_fence_info_t*);
 /* wait timeout is only a wait boundary. Cancel running work is cooperative. */
 aixr_async_status_t aixr_async_job_poll(aixr_async_runtime_t runtime,aixr_async_session_t session,aixr_async_job_t job,aixr_async_job_info_t *out);
 aixr_async_status_t aixr_async_job_wait(aixr_async_runtime_t runtime,aixr_async_session_t session,aixr_async_job_t job,uint64_t timeout_ms,aixr_async_job_info_t *out);
@@ -139,6 +167,14 @@ aixr_async_status_t aixr_async_typed_vulkan_runtime_create(const aixr_async_conf
 aixr_async_status_t aixr_async_typed_vulkan_session_open(aixr_async_runtime_t runtime,size_t adapter_index,
     uint64_t max_resident_word_bytes,const uint8_t *graph,size_t graph_len,
     const aixr_async_typed_session_config_t *config,aixr_async_session_t *out);
+/* Native complete signed I32/I64 fence DAG. Immutable typed session is
+ * preflighted against the exact selected registered Vulkan adapter.
+ * Existing typed submit/wait/take-result routes are reused unchanged. */
+aixr_async_status_t aixr_async_typed_vulkan_fence_session_open(aixr_async_runtime_t,size_t adapter_index,uint64_t max_resident_word_bytes,
+    const uint8_t *graph,size_t graph_len,const aixr_async_typed_session_config_t*,const aixr_async_fence_config_t*,aixr_async_session_t*);
+aixr_async_status_t aixr_async_typed_result_native_fence_info(aixr_async_result_t,aixr_async_fence_info_t*);
+aixr_async_status_t aixr_async_typed_job_set_completion_callback(aixr_async_runtime_t,aixr_async_session_t,aixr_async_job_t,aixr_async_completion_fn,void *user);
+
 aixr_async_status_t aixr_async_typed_vulkan_result_info(aixr_async_result_t result,aixr_async_typed_vulkan_result_info_t *out);
 uint32_t aixr_async_typed_abi_version(void);
 aixr_async_status_t aixr_async_typed_session_config_default(aixr_async_runtime_t runtime,aixr_async_typed_session_config_t *out);
