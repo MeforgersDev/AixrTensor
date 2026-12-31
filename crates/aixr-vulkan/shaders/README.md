@@ -1,0 +1,35 @@
+# Reproducible native Vulkan kernels
+
+The four small SPIR-V modules in spv/ are generated directly from the GLSL
+compute sources in this directory. The runtime embeds these modules; Cargo
+does not require Python, GLSL tooling, an external tensor engine, or a driver
+just to compile the crate.
+
+Pinned generator used for the initial modules:
+
+- glslangValidator output: Glslang Version 11:15.2.0, Khronos 15.2.0
+- SPIRV-Tools v2025.1 (2025-03-18 build)
+- shader target: Vulkan 1.1 (SPIR-V 1.3 or earlier)
+- distribution packages at Debian trixie snapshot 2026-12-21:
+  glslang-tools 15.1.0+1.4.309.0-1 and spirv-tools 2025.1~rc1-1
+
+Run ./regenerate.sh with those tools on PATH (or set GLSLANG and SPIRV_VAL to
+their absolute paths). The script compiles and validates every module and
+writes SHA256SUMS. Run sha256sum -c SHA256SUMS in this directory to check source
+and binary integrity. Another shader compiler version may produce different
+valid instructions; record the compiler version and re-run the integration
+tests before accepting changed binaries.
+
+Workgroup sizes: unary, binary and bias transform use 64×1×1; matmul uses an
+8×8 workgroup with two shared tiles of 64 F32 elements each. Real device
+capabilities and dispatch bounds are checked by the Rust executor. All tensor
+storage bindings use set 0, bindings 0/1/2 for inputs/output, binding 3 for
+four u32 parameters in a device-local storage buffer. For the bias transform,
+parameter 2 enables ReLU; setting it to zero produces only the row bias sum.
+
+These kernels are contiguous F32, not a full strided/batched/quantized tensor
+implementation. Transcendental functions use Vulkan GLSL floating arithmetic.
+The tested numeric domain currently consists of finite ordinary values
+(including negative values for the ReLU path and positive inputs for log/sqrt).
+Strict IEEE special-value/subnormal preservation across devices is not
+qualified; do not infer it from successful finite-value tests.

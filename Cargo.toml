@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/aixr-core", "crates/aixr-graph", "crates/aixr-autograd", "crates/aixr-plan", "crates/aixr-vulkan", "crates/aixr-formula", "crates/aixr-bench"]
+default-members = ["crates/aixr-core", "crates/aixr-graph", "crates/aixr-autograd", "crates/aixr-plan", "crates/aixr-formula", "crates/aixr-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MeforgersDev/AixrTensor"

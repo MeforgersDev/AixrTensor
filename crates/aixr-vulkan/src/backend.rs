@@ -1,0 +1,560 @@
+use crate::{
+    context::Context,
+    instance::{AdapterPolicy, DeviceInfo},
+    memory::{self, Allocation, GpuBuffer},
+    pipeline::{Kernel, Pipeline},
+    Error, Result,
+};
+use ash::vk;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+}
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg = 0,
+    Abs = 1,
+    Relu = 2,
+    Exp = 3,
+    Log = 4,
+    Sqrt = 5,
+    Tanh = 6,
+    Sigmoid = 7,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionStats {
+    pub dispatches: u64,
+    pub tensor_upload_bytes: u64,
+    pub parameter_upload_bytes: u64,
+    pub download_bytes: u64,
+    pub submissions: u64,
+    /// Host wall time measured across vkQueueSubmit + fence wait, including
+    /// transfer and compute submissions. This is not a GPU timestamp.
+    pub host_submit_wait_ns: u64,
+}
+#[derive(Default)]
+struct Stats {
+    dispatches: AtomicU64,
+    tensor_upload_bytes: AtomicU64,
+    parameter_upload_bytes: AtomicU64,
+    download_bytes: AtomicU64,
+    submissions: AtomicU64,
+    host_submit_wait_ns: AtomicU64,
+}
+fn add_counter(counter: &AtomicU64, n: u64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        match counter.compare_exchange_weak(
+            current,
+            current.saturating_add(n),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+impl Stats {
+    fn completed(&self, duration: Duration) {
+        add_counter(&self.submissions, 1);
+        add_counter(
+            &self.host_submit_wait_ns,
+            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+        );
+    }
+    fn snapshot(&self) -> ExecutionStats {
+        ExecutionStats {
+            dispatches: self.dispatches.load(Ordering::Relaxed),
+            tensor_upload_bytes: self.tensor_upload_bytes.load(Ordering::Relaxed),
+            parameter_upload_bytes: self.parameter_upload_bytes.load(Ordering::Relaxed),
+            download_bytes: self.download_bytes.load(Ordering::Relaxed),
+            submissions: self.submissions.load(Ordering::Relaxed),
+            host_submit_wait_ns: self.host_submit_wait_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// A genuine Vulkan compute executor. All operations run in the explicitly
+/// selected Vulkan device context; there is no CPU fallback. This wave uses
+/// a synchronous fence per submission and immutable contiguous F32 buffers.
+/// A software Vulkan driver is useful for correctness, not GPU qualification.
+pub struct VulkanBackend {
+    ctx: Arc<Context>,
+    pipelines: Mutex<HashMap<Kernel, Arc<Pipeline>>>,
+    stats: Stats,
+}
+impl VulkanBackend {
+    pub fn new(adapter_index: usize, policy: AdapterPolicy) -> Result<Self> {
+        Ok(Self {
+            ctx: Context::new(adapter_index, policy)?,
+            pipelines: Mutex::new(HashMap::new()),
+            stats: Stats::default(),
+        })
+    }
+    pub fn info(&self) -> &DeviceInfo {
+        &self.ctx.info
+    }
+    pub fn stats(&self) -> ExecutionStats {
+        self.stats.snapshot()
+    }
+    fn check(&self, buffer: &GpuBuffer) -> Result<()> {
+        if !Arc::ptr_eq(&buffer.allocation.ctx, &self.ctx) {
+            return Err(Error::ForeignBuffer);
+        }
+        self.ctx.check_health()
+    }
+    fn empty_or_output(&self, elements: usize) -> Result<GpuBuffer> {
+        let bytes = memory::f32_buffer_bytes(elements, self.info().max_storage_buffer_range)?;
+        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        Ok(GpuBuffer {
+            allocation,
+            elements,
+        })
+    }
+
+    /// Upload contiguous values into a device-local storage allocation.
+    /// The result is ready after the transfer fence; no host slice is retained.
+    pub fn upload(&self, values: &[f32]) -> Result<GpuBuffer> {
+        let output = self.empty_or_output(values.len())?;
+        if !values.is_empty() {
+            let bytes = output.logical_bytes();
+            let mut staging =
+                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            staging.write_f32(values)?;
+            self.copy_upload(&staging, &output.allocation, bytes)?;
+            add_counter(&self.stats.tensor_upload_bytes, bytes);
+        }
+        Ok(output)
+    }
+
+    /// Download explicitly; no device selection or hidden conversion is made.
+    pub fn download(&self, input: &GpuBuffer) -> Result<Vec<f32>> {
+        self.check(input)?;
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bytes = input.logical_bytes();
+        let mut staging =
+            Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let duration = self.ctx.submit(|command| unsafe {
+            self.ctx.device.cmd_copy_buffer(
+                command,
+                input.allocation.buffer,
+                staging.buffer,
+                &[vk::BufferCopy::default().size(bytes)],
+            );
+            barrier(
+                &self.ctx,
+                command,
+                staging.buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::HOST,
+                vk::AccessFlags::HOST_READ,
+            );
+        })?;
+        self.stats.completed(duration);
+        // The fence and transfer->host barrier completed before mapping.
+        let result = staging.read_f32(input.elements)?;
+        add_counter(&self.stats.download_bytes, bytes);
+        Ok(result)
+    }
+    fn copy_upload(&self, source: &Allocation, dest: &Allocation, bytes: u64) -> Result<()> {
+        let duration = self.ctx.submit(|command| unsafe {
+            barrier(
+                &self.ctx,
+                command,
+                source.buffer,
+                vk::PipelineStageFlags::HOST,
+                vk::AccessFlags::HOST_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_READ,
+            );
+            self.ctx.device.cmd_copy_buffer(
+                command,
+                source.buffer,
+                dest.buffer,
+                &[vk::BufferCopy::default().size(bytes)],
+            );
+            // A later submission may read this allocation from a compute shader
+            // or copy it back to host. The barrier scopes cover both readers.
+            barrier(
+                &self.ctx,
+                command,
+                dest.buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+            );
+        })?;
+        self.stats.completed(duration);
+        Ok(())
+    }
+    fn upload_params(&self, params: [u32; 4]) -> Result<Allocation> {
+        let bytes = 16;
+        let dest = Allocation::device_storage(self.ctx.clone(), bytes)?;
+        let mut staging =
+            Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        staging.write_u32(&params)?;
+        self.copy_upload(&staging, &dest, bytes)?;
+        add_counter(&self.stats.parameter_upload_bytes, bytes);
+        Ok(dest)
+    }
+    fn pipeline(&self, kernel: Kernel) -> Result<Arc<Pipeline>> {
+        let mut cache = self
+            .pipelines
+            .lock()
+            .map_err(|_| Error::Internal("pipeline cache mutex poisoned".into()))?;
+        if let Some(existing) = cache.get(&kernel) {
+            return Ok(existing.clone());
+        }
+        let created = Arc::new(Pipeline::new(self.ctx.clone(), kernel)?);
+        cache.insert(kernel, created.clone());
+        Ok(created)
+    }
+    fn dispatch(
+        &self,
+        kernel: Kernel,
+        a: &GpuBuffer,
+        b: &GpuBuffer,
+        output: &GpuBuffer,
+        params: [u32; 4],
+        groups: [u32; 3],
+    ) -> Result<()> {
+        self.check(a)?;
+        self.check(b)?;
+        self.check(output)?;
+        if output.is_empty() {
+            return Ok(());
+        }
+        check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        let params_allocation = self.upload_params(params)?;
+        let pipeline = self.pipeline(kernel)?;
+        let descriptors = pipeline.descriptors([
+            &a.allocation,
+            &b.allocation,
+            &output.allocation,
+            &params_allocation,
+        ])?;
+        let duration = self.ctx.submit(|command| unsafe {
+            self.ctx.device.cmd_bind_pipeline(
+                command,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.pipeline,
+            );
+            self.ctx.device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.layout,
+                0,
+                &[descriptors.set],
+                &[],
+            );
+            self.ctx
+                .device
+                .cmd_dispatch(command, groups[0], groups[1], groups[2]);
+            barrier(
+                &self.ctx,
+                command,
+                output.allocation.buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::SHADER_WRITE,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+            );
+        })?;
+        self.stats.completed(duration);
+        add_counter(&self.stats.dispatches, 1);
+        Ok(())
+    }
+
+    /// Equal-length contiguous elementwise arithmetic. General broadcasting is
+    /// not provided by this backend wave, except the documented bias operation.
+    pub fn binary_buffers(&self, op: BinaryOp, a: &GpuBuffer, b: &GpuBuffer) -> Result<GpuBuffer> {
+        self.check(a)?;
+        self.check(b)?;
+        if a.len() != b.len() {
+            return Err(Error::InvalidShape(format!(
+                "elementwise lengths {} and {} differ",
+                a.len(),
+                b.len()
+            )));
+        }
+        let count = u32::try_from(a.len()).map_err(|_| Error::Overflow)?;
+        let groups = [groups_for(count, 64), 1, 1];
+        if count != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(a.len())?;
+        self.dispatch(Kernel::Binary, a, b, &out, [count, op as u32, 0, 0], groups)?;
+        Ok(out)
+    }
+    pub fn unary_buffer(&self, op: UnaryOp, input: &GpuBuffer) -> Result<GpuBuffer> {
+        self.check(input)?;
+        let count = u32::try_from(input.len()).map_err(|_| Error::Overflow)?;
+        let groups = [groups_for(count, 64), 1, 1];
+        if count != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(input.len())?;
+        // Second binding is unused by the shader, but a valid storage buffer
+        // is bound so the descriptor layout remains uniform.
+        self.dispatch(
+            Kernel::Unary,
+            input,
+            input,
+            &out,
+            [count, op as u32, 0, 0],
+            groups,
+        )?;
+        Ok(out)
+    }
+
+    /// Row-major, rank-2 F32 matmul: A[rows,inner] * B[inner,cols].
+    /// Tiled compute shader handles odd and edge dimensions. No batching or
+    /// strided views are silently accepted; those require separate semantics.
+    pub fn matmul_buffers(
+        &self,
+        a: &GpuBuffer,
+        b: &GpuBuffer,
+        rows: usize,
+        inner: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.check(a)?;
+        self.check(b)?;
+        let shape = MatmulShape::new(a.len(), b.len(), rows, inner, cols)?;
+        let groups = [groups_for(shape.cols, 8), groups_for(shape.rows, 8), 1];
+        if shape.output_count != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(shape.output_count)?;
+        self.dispatch(
+            Kernel::Matmul,
+            a,
+            b,
+            &out,
+            [shape.rows, shape.inner, shape.cols, 0],
+            groups,
+        )?;
+        Ok(out)
+    }
+
+    /// Broadcast a rank-1 bias of length cols across the row-major matrix, then
+    /// ReLU. Produces one output allocation and never materializes broadcast bias.
+    pub fn add_bias_relu_buffers(
+        &self,
+        input: &GpuBuffer,
+        bias: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.bias_transform(input, bias, rows, cols, true)
+    }
+    /// Add a rank-one row bias without activation or host materialization.
+    pub fn add_bias_buffers(
+        &self,
+        input: &GpuBuffer,
+        bias: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.bias_transform(input, bias, rows, cols, false)
+    }
+    fn bias_transform(
+        &self,
+        input: &GpuBuffer,
+        bias: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+        relu: bool,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        self.check(bias)?;
+        let rows_u = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        let cols_u = u32::try_from(cols).map_err(|_| Error::Overflow)?;
+        let count = checked_count(rows_u, cols_u)?;
+        if input.len() != count || bias.len() != cols {
+            return Err(Error::InvalidShape(format!(
+                "matrix len {} (expected {count}), bias len {} (expected {cols})",
+                input.len(),
+                bias.len()
+            )));
+        }
+        let groups = [groups_for(count as u32, 64), 1, 1];
+        if count != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(count)?;
+        self.dispatch(
+            Kernel::BiasRelu,
+            input,
+            bias,
+            &out,
+            [count as u32, cols_u, u32::from(relu), 0],
+            groups,
+        )?;
+        Ok(out)
+    }
+
+    /// Convenience function for standalone contiguous host slices.
+    pub fn matmul(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        inner: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>> {
+        let shape = MatmulShape::new(a.len(), b.len(), rows, inner, cols)?;
+        memory::f32_buffer_bytes(shape.output_count, self.info().max_storage_buffer_range)?;
+        let a_buffer = self.upload(a)?;
+        let b_buffer = self.upload(b)?;
+        let result = self.matmul_buffers(&a_buffer, &b_buffer, rows, inner, cols)?;
+        self.download(&result)
+    }
+    pub fn binary(&self, op: BinaryOp, a: &[f32], b: &[f32]) -> Result<Vec<f32>> {
+        if a.len() != b.len() {
+            return Err(Error::InvalidShape("elementwise lengths differ".into()));
+        }
+        let a = self.upload(a)?;
+        let b = self.upload(b)?;
+        let output = self.binary_buffers(op, &a, &b)?;
+        self.download(&output)
+    }
+    pub fn unary(&self, op: UnaryOp, a: &[f32]) -> Result<Vec<f32>> {
+        let input = self.upload(a)?;
+        let output = self.unary_buffer(op, &input)?;
+        self.download(&output)
+    }
+}
+
+fn checked_count(a: u32, b: u32) -> Result<usize> {
+    let count = a.checked_mul(b).ok_or(Error::Overflow)?;
+    usize::try_from(count).map_err(|_| Error::Overflow)
+}
+struct MatmulShape {
+    rows: u32,
+    inner: u32,
+    cols: u32,
+    output_count: usize,
+}
+impl MatmulShape {
+    fn new(a_len: usize, b_len: usize, rows: usize, inner: usize, cols: usize) -> Result<Self> {
+        let rows = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        let inner = u32::try_from(inner).map_err(|_| Error::Overflow)?;
+        let cols = u32::try_from(cols).map_err(|_| Error::Overflow)?;
+        let a_expected = checked_count(rows, inner)?;
+        let b_expected = checked_count(inner, cols)?;
+        let output_count = checked_count(rows, cols)?;
+        if a_len != a_expected || b_len != b_expected {
+            return Err(Error::InvalidShape(format!(
+                "matmul actual A={a_len}, B={b_len}; expected A={a_expected}, B={b_expected}"
+            )));
+        }
+        Ok(Self {
+            rows,
+            inner,
+            cols,
+            output_count,
+        })
+    }
+}
+fn groups_for(n: u32, local: u32) -> u32 {
+    n.div_ceil(local)
+}
+fn check_dispatch(groups: [u32; 3], maximum: [u32; 3]) -> Result<()> {
+    for axis in 0..3 {
+        if groups[axis] == 0 {
+            return Err(Error::InvalidShape(
+                "zero group count for nonempty operation".into(),
+            ));
+        }
+        if groups[axis] > maximum[axis] {
+            return Err(Error::Limit {
+                name: "maxComputeWorkGroupCount",
+                requested: u64::from(groups[axis]),
+                maximum: u64::from(maximum[axis]),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A full-buffer memory dependency with no queue-family transfer, since all
+/// commands use a single queue family and exclusive resources.
+unsafe fn barrier(
+    ctx: &Context,
+    command: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    source_stage: vk::PipelineStageFlags,
+    source_access: vk::AccessFlags,
+    target_stage: vk::PipelineStageFlags,
+    target_access: vk::AccessFlags,
+) {
+    let barriers = [vk::BufferMemoryBarrier::default()
+        .buffer(buffer)
+        .offset(0)
+        .size(vk::WHOLE_SIZE)
+        .src_access_mask(source_access)
+        .dst_access_mask(target_access)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+    ctx.device.cmd_pipeline_barrier(
+        command,
+        source_stage,
+        target_stage,
+        vk::DependencyFlags::empty(),
+        &[],
+        &barriers,
+        &[],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ceil_groups_no_wrap() {
+        assert_eq!(groups_for(0, 64), 0);
+        assert_eq!(groups_for(64, 64), 1);
+        assert_eq!(groups_for(65, 64), 2);
+        assert_eq!(groups_for(u32::MAX, 64), 67_108_864);
+        assert!(check_dispatch([1, 2, 3], [1, 2, 3]).is_ok());
+        assert!(matches!(
+            check_dispatch([1, 2, 4], [1, 2, 3]),
+            Err(Error::Limit { .. })
+        ));
+        assert!(check_dispatch([1, 0, 1], [1, 2, 3]).is_err());
+    }
+    #[test]
+    fn shape_checked_before_allocation() {
+        assert_eq!(MatmulShape::new(6, 6, 2, 3, 2).unwrap().output_count, 4);
+        assert_eq!(MatmulShape::new(0, 0, 2, 0, 3).unwrap().output_count, 6);
+        assert!(matches!(
+            MatmulShape::new(6, 5, 2, 3, 2),
+            Err(Error::InvalidShape(_))
+        ));
+        assert!(matches!(
+            MatmulShape::new(0, 0, u32::MAX as usize, 2, 0),
+            Err(Error::Overflow)
+        ));
+    }
+}

@@ -1,0 +1,5 @@
+[package]
+name = "aixr-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

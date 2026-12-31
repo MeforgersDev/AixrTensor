@@ -1,0 +1,246 @@
+use crate::{context::Context, memory::Allocation, Error, Result};
+use ash::vk;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Kernel {
+    Binary,
+    Unary,
+    Matmul,
+    BiasRelu,
+}
+impl Kernel {
+    fn code(self) -> &'static [u8] {
+        match self {
+            Self::Binary => include_bytes!("../shaders/spv/binary.comp.spv"),
+            Self::Unary => include_bytes!("../shaders/spv/unary.comp.spv"),
+            Self::Matmul => include_bytes!("../shaders/spv/matmul.comp.spv"),
+            Self::BiasRelu => include_bytes!("../shaders/spv/bias_relu.comp.spv"),
+        }
+    }
+}
+
+fn parse_spirv(bytes: &[u8]) -> Result<Vec<u32>> {
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() || bytes.len() < 20 {
+        return Err(Error::InvalidShader("bad word count".into()));
+    }
+    let words: Vec<u32> = chunks.iter().copied().map(u32::from_le_bytes).collect();
+    if words[0] != 0x0723_0203 {
+        return Err(Error::InvalidShader("bad SPIR-V magic".into()));
+    }
+    if words[1] > 0x0001_0300 {
+        return Err(Error::InvalidShader(
+            "requires newer than SPIR-V 1.3 (Vulkan 1.1)".into(),
+        ));
+    }
+    Ok(words)
+}
+
+/// Persistent native pipeline resources. The context owns no pipelines, so this
+/// Arc does not introduce a resource lifetime cycle.
+pub(crate) struct Pipeline {
+    ctx: Arc<Context>,
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+}
+impl Pipeline {
+    pub(crate) fn new(ctx: Arc<Context>, kernel: Kernel) -> Result<Self> {
+        ctx.check_health()?;
+        let words = parse_spirv(kernel.code())?;
+        let bindings: Vec<_> = (0..4)
+            .map(|binding| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let set_layout = unsafe {
+            ctx.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )
+        }
+        .map_err(|e| Error::vk("vkCreateDescriptorSetLayout", e))?;
+        // Use null handles temporarily in the RAII owner, so errors after the
+        // first allocation clean up every successfully created object.
+        let mut result = Self {
+            ctx,
+            pipeline: vk::Pipeline::null(),
+            layout: vk::PipelineLayout::null(),
+            set_layout,
+        };
+        let layouts = [set_layout];
+        result.layout = unsafe {
+            result.ctx.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+                None,
+            )
+        }
+        .map_err(|e| Error::vk("vkCreatePipelineLayout", e))?;
+        let shader = unsafe {
+            result
+                .ctx
+                .device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+        }
+        .map_err(|e| Error::vk("vkCreateShaderModule", e))?;
+        let module = ShaderModule {
+            ctx: &result.ctx,
+            shader,
+        };
+        let entry = c"main";
+        let info = [vk::ComputePipelineCreateInfo::default()
+            .layout(result.layout)
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module.shader)
+                    .name(entry),
+            )];
+        let pipelines = unsafe {
+            result
+                .ctx
+                .device
+                .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
+        };
+        match pipelines {
+            Ok(pipelines) => {
+                let Some(&pipe) = pipelines.first() else {
+                    return Err(Error::Internal("empty pipeline creation".into()));
+                };
+                result.pipeline = pipe;
+            }
+            Err((partial, e)) => {
+                if result.ctx.may_destroy() {
+                    for p in partial.into_iter().filter(|p| *p != vk::Pipeline::null()) {
+                        unsafe {
+                            result.ctx.device.destroy_pipeline(p, None);
+                        }
+                    }
+                }
+                return Err(Error::vk("vkCreateComputePipelines", e));
+            }
+        }
+        drop(module);
+        Ok(result)
+    }
+
+    pub(crate) fn descriptors<'a>(
+        &'a self,
+        allocations: [&'a Allocation; 4],
+    ) -> Result<Descriptors<'a>> {
+        self.ctx.check_health()?;
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(4)];
+        let pool = unsafe {
+            self.ctx.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&sizes),
+                None,
+            )
+        }
+        .map_err(|e| Error::vk("vkCreateDescriptorPool", e))?;
+        let mut desc = Descriptors {
+            ctx: &self.ctx,
+            pool,
+            set: vk::DescriptorSet::null(),
+        };
+        let layouts = [self.set_layout];
+        let sets = unsafe {
+            self.ctx.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )
+        }
+        .map_err(|e| Error::vk("vkAllocateDescriptorSets", e))?;
+        desc.set = *sets
+            .first()
+            .ok_or_else(|| Error::Internal("empty descriptor allocation".into()))?;
+        let infos: Vec<vk::DescriptorBufferInfo> = allocations
+            .iter()
+            .map(|alloc| {
+                vk::DescriptorBufferInfo::default()
+                    .buffer(alloc.buffer)
+                    .offset(0)
+                    .range(alloc.bytes)
+            })
+            .collect();
+        let writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(binding, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(desc.set)
+                    .dst_binding(binding as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info))
+            })
+            .collect();
+        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+        Ok(desc)
+    }
+}
+struct ShaderModule<'a> {
+    ctx: &'a Context,
+    shader: vk::ShaderModule,
+}
+impl Drop for ShaderModule<'_> {
+    fn drop(&mut self) {
+        if self.ctx.may_destroy() {
+            unsafe { self.ctx.device.destroy_shader_module(self.shader, None) }
+        }
+    }
+}
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        if self.ctx.may_destroy() {
+            unsafe {
+                if self.pipeline != vk::Pipeline::null() {
+                    self.ctx.device.destroy_pipeline(self.pipeline, None);
+                }
+                if self.layout != vk::PipelineLayout::null() {
+                    self.ctx.device.destroy_pipeline_layout(self.layout, None);
+                }
+                self.ctx
+                    .device
+                    .destroy_descriptor_set_layout(self.set_layout, None);
+            }
+        }
+    }
+}
+pub(crate) struct Descriptors<'a> {
+    ctx: &'a Context,
+    pool: vk::DescriptorPool,
+    pub(crate) set: vk::DescriptorSet,
+}
+impl Drop for Descriptors<'_> {
+    fn drop(&mut self) {
+        if self.ctx.may_destroy() {
+            unsafe { self.ctx.device.destroy_descriptor_pool(self.pool, None) }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bundled_modules_have_valid_headers() {
+        for kernel in [
+            Kernel::Binary,
+            Kernel::Unary,
+            Kernel::Matmul,
+            Kernel::BiasRelu,
+        ] {
+            assert!(parse_spirv(kernel.code()).unwrap().len() > 5);
+        }
+        assert!(parse_spirv(&[0; 20]).is_err());
+        assert!(parse_spirv(&[0; 19]).is_err());
+    }
+}

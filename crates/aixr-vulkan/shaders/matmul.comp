@@ -1,0 +1,36 @@
+#version 450
+// Row-major A[m,k] × B[k,n], block size 8×8 to keep workgroup
+// requirements conservative across Vulkan compute implementations.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer X { float values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Y { float values[]; } y;
+layout(set=0,binding=2,std430) writeonly buffer Z { float values[]; } z;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
+shared float tile_a[8][8];
+shared float tile_b[8][8];
+void main() {
+    uint m = params.values[0];
+    uint k = params.values[1];
+    uint n = params.values[2];
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    float acc = 0.0;
+    uint tiles = k / 8u + uint(k % 8u != 0u);
+    for (uint t = 0u; t < tiles; ++t) {
+        uint ka = t * 8u + lx;
+        uint kb = t * 8u + ly;
+        tile_a[ly][lx] = 0.0;
+        tile_b[ly][lx] = 0.0;
+        if (row < m && ka < k) tile_a[ly][lx] = x.values[row*k+ka];
+        if (kb < k && col < n) tile_b[ly][lx] = y.values[kb*n+col];
+        barrier();
+        for (uint j = 0u; j < 8u; ++j) {
+            // Avoid performing extra operations for padded positions.
+            if (t * 8u + j < k) acc += tile_a[ly][j] * tile_b[j][lx];
+        }
+        barrier();
+    }
+    if (row < m && col < n) z.values[row*n+col] = acc;
+}

@@ -1,0 +1,62 @@
+use ash::vk;
+use std::{error, fmt};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Explicit backend errors. No error triggers an implicit CPU fallback.
+#[derive(Debug)]
+pub enum Error {
+    Loader(String),
+    Unsupported(String),
+    DeviceNotFound {
+        requested: usize,
+        available: usize,
+    },
+    DeviceKindMismatch(String),
+    InvalidShape(String),
+    ForeignBuffer,
+    Overflow,
+    Limit {
+        name: &'static str,
+        requested: u64,
+        maximum: u64,
+    },
+    NoMemoryType {
+        required: vk::MemoryPropertyFlags,
+        type_bits: u32,
+    },
+    Vulkan {
+        operation: &'static str,
+        code: vk::Result,
+    },
+    InvalidShader(String),
+    UnusableDevice,
+    Internal(String),
+}
+
+impl Error {
+    pub(crate) fn vk(operation: &'static str, code: vk::Result) -> Self {
+        Self::Vulkan { operation, code }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Loader(message) => write!(f,"Vulkan loader unavailable: {message}"),
+            Self::Unsupported(message) => write!(f,"unsupported Vulkan capability: {message}"),
+            Self::DeviceNotFound{requested, available} => write!(f,"Vulkan adapter {requested} not found ({available} available)"),
+            Self::DeviceKindMismatch(message) => write!(f,"Vulkan adapter policy rejected: {message}"),
+            Self::InvalidShape(message) => write!(f,"invalid Vulkan operation shape: {message}"),
+            Self::ForeignBuffer => write!(f,"buffer belongs to another Vulkan device context"),
+            Self::Overflow => write!(f,"Vulkan size or index arithmetic overflow"),
+            Self::Limit{name,requested,maximum} => write!(f,"Vulkan {name} limit exceeded: requested {requested}, maximum {maximum}"),
+            Self::NoMemoryType{required,type_bits} => write!(f,"no compatible Vulkan memory type (required {required:?}, allowed mask {type_bits:#x})"),
+            Self::Vulkan{operation,code} => write!(f,"{operation}: {code:?}"),
+            Self::InvalidShader(message) => write!(f,"invalid bundled SPIR-V: {message}"),
+            Self::UnusableDevice => write!(f,"Vulkan device is no longer usable"),
+            Self::Internal(message) => write!(f,"Vulkan backend internal error: {message}"),
+        }
+    }
+}
+impl error::Error for Error {}

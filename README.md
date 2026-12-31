@@ -1,144 +1,71 @@
-# 🧠 **AixrTensor** - The Next-Gen AI Tensor Library
+# AixrTensor
 
-[![License](https://img.shields.io/github/license/MeforgersDev/AixrTensor)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.6%2B-blue)](https://www.python.org/downloads/)
-[![GitHub issues](https://img.shields.io/github/issues/MeforgersDev/Aixrtensor)](https://github.com/MeforgersDev/AixrTensor/issues)
+A native Rust tensor execution library and experimental numerical runtime.
 
-AixrTensor is a **customizable and dynamic tensor library** designed to outperform TensorFlow with enhanced memory management, dynamic model structures, automated hyperparameter tuning, and simplified AI training workflows. Build, train, and deploy your machine learning models with **efficiency** and **ease**!
+The Rust implementation replaces the early Python prototype. The historical
+prototype remains available in Git history. The current runtime does not require
+Python, NumPy, PyTorch or another tensor execution framework.
 
----
+## Implementation
 
-## 🌟 **Key Features**
+- Checked F32/F64 CPU tensor storage, scalar and empty shapes, strided views,
+  slicing, permutation, broadcasting, reshaping and explicit dtype conversion.
+- Native CPU elementwise mathematics, reductions, matrix products, normalization,
+  indexing and selected neural-network primitives.
+- Validated graphs with CPU execution, independent scalar reference checking,
+  and native JSON / F32-F64 SafeTensors data I/O.
+- Reverse-mode differentiation for the documented operator subset, gradient
+  accumulation and native optimizer updates.
+- Restricted tensor formulas with forward-mode directional derivatives.
+- Measured-topology scheduling and budgeted arena/placement primitives;
+  the cost-model tests are not physical multi-GPU performance evidence.
+- Native Vulkan compute backend targeting a tested F32 operator subset, with
+  explicit staging, shader dispatch and readback; driver support is checked.
+- Deterministic input benchmarks, numerical checks and measured timing.
 
-- **Automatic Device Selection**: Automatically selects the best available hardware (CPU, GPU or TPU) for optimal performance.
-- **Mixed Precision Training**: Supports `float16` and `float32` for memory optimization without sacrificing accuracy.
-- **Dynamic Model Structure**: Modify your neural network's structure during training! Add or remove layers as needed.
-- **Automated Hyperparameter Tuning**: Built-in random and grid search for automatic hyperparameter optimization.
-- **Advanced Memory Management**: Monitors system memory and moves tensors between devices dynamically to prevent memory overloads.
-- **Built-in Checkpointing**: Automatically saves and loads model checkpoints during training.
-- **Visualize Training**: Real-time plotting of loss and performance metrics for quick feedback on model performance.
+The project is in early development. In particular, a physical Intel Arc or
+NVIDIA qualification, full model training/inference coverage, fused graphs,
+general quantized kernels and distributed execution should not be inferred
+from this list. See [architecture](docs/ARCHITECTURE.md) and
+[validation](docs/VALIDATION.md).
 
----
+## Build and verify
 
-## 🚀 **Installation**
+Install the pinned Rust toolchain using rustup. No Python environment is required.
 
-To install AixrTensor from GitHub, simply run:
-
-```bash
-pip install git+https://github.com/MeforgersDev/AixrTensor_.git
-```
-Make sure to have numpy, matplotlib, and psutil installed for full functionality:
-```bash
-pip install numpy matplotlib psutil
-```
-
-## 📖 **Getting Started**
-
-AixrTensor is designed to be intuitive and user-friendly. Below is a quick example to get you started.
-
-**Example: Building and Training a Neural Network**
-```python
-import numpy as np
-from aixrtensor import AixrTensor, AixrNeuralNetwork, AixrLinear, AixrReLU, AixrSGD, mse_loss
-
-# Define a simple neural network
-model = AixrNeuralNetwork([
-    AixrLinear(10, 20),   # Fully connected layer
-    AixrReLU(),           # Activation function
-    AixrLinear(20, 1),    # Output layer
-])
-
-# Compile the model with SGD optimizer and mean squared error loss function
-optimizer = AixrSGD(model.parameters(), lr=0.01)
-model.compile(optimizer=optimizer, loss=mse_loss)
-
-# Generate dummy data
-x_train = AixrTensor(np.random.randn(100, 10))
-y_train = AixrTensor(np.random.randn(100, 1))
-
-# Train the model for 10 epochs
-model.train(x_train, y_train, epochs=10)
-```
-**Adding Dynamic Layers During Training**
-AixrTensor allows you to modify the model structure dynamically:
-```python
-# Add a new layer during training
-model.add_layer(AixrLinear(1, 5), position=2)
-```
-## 🛠️ **Advanced Features**
-
-- **Automatic Hyperparameter Tuning**
-Easily perform random search or grid search for hyperparameter tuning during model training:
-```python
-from aixrtensor import HyperparameterTuner
-
-# Define a parameter grid
-param_grid = {
-    'optimizer': [AixrSGD, AixrAdam],
-    'loss': [mse_loss],
-    'epochs': [5, 10]
-}
-
-# Initialize the tuner and search for the best parameters
-tuner = HyperparameterTuner(model, param_grid)
-best_params = tuner.grid_search(x_train, y_train, epochs=5)
-print("Best Parameters:", best_params)
-```
-- **Mixed Precision Training**
-For memory-efficient training, AixrTensor supports mixed precision training, allowing layers to use different floating-point precisions:
-```python
-# Set the first layer's weights to float16 precision
-model.layers[0].weights.set_precision('float16')
-```
-- **Real-time Training Visualization**
-Track the training progress with real-time plotting of loss:
-```python
-# Real-time visualization of training loss
-model.visualizer.on_epoch_end(epoch, loss)
-```
-- **Advanced Memory Management**
-Monitor memory usage and dynamically offload tensors to CPU when memory exceeds a certain threshold:
-```python
-# Monitor memory usage and optimize
-model.memory_optimizer.monitor()
-```
-- **Model Checkpointing**
-Save and load model checkpoints automatically during training:
-```python
-# Save model after each epoch
-model.checkpoint.save(epoch=10)
-
-# Load the saved model
-model = model.checkpoint.load(epoch=10)
+```sh
+cargo test --locked
+cargo build --release --locked
+cargo run -p aixr-graph --bin aixr -- devices --json
+cargo run -p aixr-graph --bin aixr -- run crates/aixr-graph/fixtures/matmul_bias_relu.axt.json --device cpu --strict-device
+cargo run -p aixr-graph --bin aixr -- verify crates/aixr-graph/fixtures/matmul_bias_relu.axt.json --candidate cpu --reference cpu-f64
+cargo run -p aixr-formula -- 'x/(1+abs(x))' x=-2,-1,0,1,2 --direction x=1,1,1,1,1
 ```
 
-## 📊 **Visualizing Training with Loss Graphs**
+The last example evaluates the known softsign function and its directional
+derivative through AixrTensor CPU tensor operations. Its expected values are
+[-2/3, -1/2, 0, 1/2, 2/3], and its derivative for a unit direction is
+[1/9, 1/4, 1, 1/4, 1/9].
 
-Training visualization is built into AixrTensor. Each epoch's loss can be visualized with real-time graphs:
-```python
-import matplotlib.pyplot as plt
+The Vulkan crate uses a real Vulkan loader and embedded validated compute
+shaders. Its build and software-adapter validation are separate from physical
+hardware qualification.
 
-# Sample loss visualization code
-def plot_loss(epochs, losses):
-    plt.plot(epochs, losses)
-    plt.title('Training Loss over Time')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.show()
-
-# Collect and visualize losses
-plot_loss([1, 2, 3, 4, 5], [0.5, 0.4, 0.3, 0.25, 0.2])
+```sh
+cargo test --locked -p aixr-vulkan
+cargo run -p aixr-graph --features vulkan --bin aixr -- devices --json
+cargo run -p aixr-graph --features vulkan --bin aixr -- run crates/aixr-graph/fixtures/matmul_bias_relu.axt.json --device vulkan:0 --strict-device
 ```
 
-## 🤝 **Contributing**
+Use `--allow-software-vulkan` only when explicitly testing a software adapter,
+such as Mesa Lavapipe. The expected graph output is a 2×2 tensor with elements
+`[1, 4, 0, 0]`. Software adapter execution does not establish the performance
+of a physical GPU.
 
-We welcome contributions from the community! If you'd like to contribute to AixrTensor, please follow these steps:
-- Fork the repository.
-- Create a new branch.
-- Commit your changes.
-- Push to the branch.
-- Open a pull request.
-  
-## 📄 **License**
+See [development instructions](docs/DEVELOPMENT.md) for contribution and validation
+requirements. Vulkan shader sources and regeneration instructions are included
+in the backend crate.
 
-**This project is licensed under the MIT License**
+## License
+
+MIT. See [LICENSE](LICENSE).

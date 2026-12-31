@@ -1,0 +1,14 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X { float values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Bias { float values[]; } bias;
+layout(set=0,binding=2,std430) writeonly buffer Z { float values[]; } z;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint count = params.values[0];
+    uint cols = params.values[1];
+    if (i >= count) return;
+    float a = x.values[i] + bias.values[i % cols];
+    z.values[i] = params.values[2] == 0u ? a : (isnan(a) ? a : max(a,0.0));
+}

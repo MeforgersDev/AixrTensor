@@ -1,0 +1,8 @@
+[package]
+name = "aixr-autograd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }

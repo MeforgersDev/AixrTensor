@@ -1,0 +1,378 @@
+use crate::{context::Context, Error, Result};
+use ash::vk;
+use std::sync::Arc;
+
+pub(crate) struct Allocation {
+    pub(crate) ctx: Arc<Context>,
+    pub(crate) buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    /// Descriptor range and buffer size, not the allocator's padded size.
+    pub(crate) bytes: vk::DeviceSize,
+    allocation_bytes: vk::DeviceSize,
+    flags: vk::MemoryPropertyFlags,
+}
+
+impl Allocation {
+    pub(crate) fn new(
+        ctx: Arc<Context>,
+        bytes: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+    ) -> Result<Self> {
+        ctx.check_health()?;
+        if bytes == 0 {
+            return Err(Error::Internal("zero physical buffer size".into()));
+        }
+        let create_info = vk::BufferCreateInfo::default()
+            .size(bytes)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { ctx.device.create_buffer(&create_info, None) }
+            .map_err(|e| Error::vk("vkCreateBuffer", e))?;
+        let requirements = unsafe { ctx.device.get_buffer_memory_requirements(buffer) };
+        let mem_type = choose_memory_type(
+            &ctx.memory,
+            requirements.memory_type_bits,
+            required,
+            preferred,
+        );
+        let (memory_type_index, flags) = match mem_type {
+            Some(value) => value,
+            None => {
+                if ctx.may_destroy() {
+                    unsafe { ctx.device.destroy_buffer(buffer, None) }
+                }
+                return Err(Error::NoMemoryType {
+                    required,
+                    type_bits: requirements.memory_type_bits,
+                });
+            }
+        };
+        let allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type_index);
+        let memory = match unsafe { ctx.device.allocate_memory(&allocate_info, None) } {
+            Ok(memory) => memory,
+            Err(e) => {
+                if ctx.may_destroy() {
+                    unsafe { ctx.device.destroy_buffer(buffer, None) }
+                }
+                return Err(Error::vk("vkAllocateMemory", e));
+            }
+        };
+        if let Err(e) = unsafe { ctx.device.bind_buffer_memory(buffer, memory, 0) } {
+            if ctx.may_destroy() {
+                unsafe {
+                    ctx.device.destroy_buffer(buffer, None);
+                    ctx.device.free_memory(memory, None);
+                }
+            }
+            return Err(Error::vk("vkBindBufferMemory", e));
+        }
+        Ok(Self {
+            ctx,
+            buffer,
+            memory,
+            bytes,
+            allocation_bytes: requirements.size,
+            flags,
+        })
+    }
+
+    pub(crate) fn device_storage(ctx: Arc<Context>, bytes: u64) -> Result<Self> {
+        Self::new(
+            ctx,
+            bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        )
+    }
+
+    pub(crate) fn staging(
+        ctx: Arc<Context>,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self> {
+        Self::new(
+            ctx,
+            bytes,
+            usage,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+            vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+        )
+    }
+
+    /// Map a uniquely borrowed staging allocation and copy native-endian words.
+    /// The memory is unmapped after the operation; the descriptor holds no host
+    /// pointer and asynchronous work never references the caller slice.
+    pub(crate) fn write_f32(&mut self, values: &[f32]) -> Result<()> {
+        self.write_bytes_from_slice(values)
+    }
+    pub(crate) fn write_u32(&mut self, values: &[u32]) -> Result<()> {
+        self.write_bytes_from_slice(values)
+    }
+    fn write_bytes_from_slice<T: Copy>(&mut self, values: &[T]) -> Result<()> {
+        self.ctx.check_health()?;
+        let byte_count = values
+            .len()
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(Error::Overflow)?;
+        if u64::try_from(byte_count).map_err(|_| Error::Overflow)? > self.bytes {
+            return Err(Error::InvalidShape(
+                "staging write exceeds buffer size".into(),
+            ));
+        }
+        if byte_count == 0 {
+            return Ok(());
+        }
+        if !self.flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            return Err(Error::Internal(
+                "attempt to map non-host-visible allocation".into(),
+            ));
+        }
+        let map = Mapping::new(self)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                values.as_ptr().cast::<u8>(),
+                map.ptr.cast::<u8>(),
+                byte_count,
+            );
+        }
+        if !map
+            .allocation
+            .flags
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(map.allocation.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            unsafe { map.allocation.ctx.device.flush_mapped_memory_ranges(&range) }
+                .map_err(|e| Error::vk("vkFlushMappedMemoryRanges", e))?;
+        }
+        Ok(())
+    }
+    pub(crate) fn read_f32(&mut self, count: usize) -> Result<Vec<f32>> {
+        self.ctx.check_health()?;
+        let byte_count = count.checked_mul(4).ok_or(Error::Overflow)?;
+        if u64::try_from(byte_count).map_err(|_| Error::Overflow)? > self.bytes {
+            return Err(Error::InvalidShape(
+                "staging read exceeds buffer size".into(),
+            ));
+        }
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(count)
+            .map_err(|e| Error::Internal(format!("host output allocation: {e}")))?;
+        result.resize(count, 0.0f32);
+        if byte_count == 0 {
+            return Ok(result);
+        }
+        if !self.flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            return Err(Error::Internal(
+                "attempt to map non-host-visible allocation".into(),
+            ));
+        }
+        let map = Mapping::new(self)?;
+        if !map
+            .allocation
+            .flags
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(map.allocation.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            unsafe {
+                map.allocation
+                    .ctx
+                    .device
+                    .invalidate_mapped_memory_ranges(&range)
+            }
+            .map_err(|e| Error::vk("vkInvalidateMappedMemoryRanges", e))?;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                map.ptr.cast::<u8>(),
+                result.as_mut_ptr().cast::<u8>(),
+                byte_count,
+            );
+        }
+        Ok(result)
+    }
+}
+struct Mapping<'a> {
+    allocation: &'a Allocation,
+    ptr: *mut std::ffi::c_void,
+}
+impl<'a> Mapping<'a> {
+    fn new(allocation: &'a mut Allocation) -> Result<Self> {
+        let ptr = unsafe {
+            allocation.ctx.device.map_memory(
+                allocation.memory,
+                0,
+                allocation.allocation_bytes,
+                vk::MemoryMapFlags::empty(),
+            )
+        }
+        .map_err(|e| Error::vk("vkMapMemory", e))?;
+        if ptr.is_null() {
+            unsafe { allocation.ctx.device.unmap_memory(allocation.memory) };
+            return Err(Error::Internal(
+                "vkMapMemory returned a null pointer".into(),
+            ));
+        }
+        Ok(Self { allocation, ptr })
+    }
+}
+impl Drop for Mapping<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.allocation
+                .ctx
+                .device
+                .unmap_memory(self.allocation.memory);
+        }
+    }
+}
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        if self.ctx.may_destroy() {
+            unsafe {
+                self.ctx.device.destroy_buffer(self.buffer, None);
+                self.ctx.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+fn choose_memory_type(
+    properties: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required: vk::MemoryPropertyFlags,
+    preferred: vk::MemoryPropertyFlags,
+) -> Option<(u32, vk::MemoryPropertyFlags)> {
+    properties.memory_types[..properties.memory_type_count as usize]
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| (type_bits & (1u32 << i)) != 0 && t.property_flags.contains(required))
+        .max_by_key(|(_, t)| (t.property_flags & preferred).as_raw().count_ones())
+        .map(|(i, t)| (i as u32, t.property_flags))
+}
+
+/// Device-resident immutable contiguous F32 storage. The allocation is not a
+/// view of host memory. A buffer can be reused as input to later Vulkan ops;
+/// readback is an explicit transfer, and new operations allocate new outputs.
+pub struct GpuBuffer {
+    pub(crate) allocation: Arc<Allocation>,
+    pub(crate) elements: usize,
+}
+impl GpuBuffer {
+    pub fn len(&self) -> usize {
+        self.elements
+    }
+    pub fn is_empty(&self) -> bool {
+        self.elements == 0
+    }
+    pub fn logical_bytes(&self) -> u64 {
+        (self.elements as u64) * 4
+    }
+    /// Device allocation size from Vulkan, including driver alignment padding.
+    pub fn allocation_bytes(&self) -> u64 {
+        self.allocation.allocation_bytes
+    }
+}
+impl Clone for GpuBuffer {
+    fn clone(&self) -> Self {
+        Self {
+            allocation: self.allocation.clone(),
+            elements: self.elements,
+        }
+    }
+}
+impl std::fmt::Debug for GpuBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuBuffer")
+            .field("elements", &self.elements)
+            .field("device", &self.allocation.ctx.info.name)
+            .finish_non_exhaustive()
+    }
+}
+pub(crate) fn f32_buffer_bytes(elements: usize, maximum: u32) -> Result<u64> {
+    if elements > u32::MAX as usize {
+        return Err(Error::Overflow);
+    }
+    let bytes = u64::try_from(elements)
+        .map_err(|_| Error::Overflow)?
+        .checked_mul(4)
+        .ok_or(Error::Overflow)?;
+    // Vulkan forbids zero-sized buffers. Empty logical tensors use a private
+    // 4-byte sentinel, and no shader invocation accesses the sentinel.
+    let physical = bytes.max(4);
+    if physical > u64::from(maximum) {
+        return Err(Error::Limit {
+            name: "maxStorageBufferRange",
+            requested: physical,
+            maximum: u64::from(maximum),
+        });
+    }
+    Ok(physical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn byte_counts_and_limits() {
+        assert_eq!(f32_buffer_bytes(0, 32).unwrap(), 4);
+        assert_eq!(f32_buffer_bytes(5, 32).unwrap(), 20);
+        assert!(matches!(f32_buffer_bytes(9, 32), Err(Error::Limit { .. })));
+        assert!(matches!(
+            f32_buffer_bytes(usize::MAX, u32::MAX),
+            Err(Error::Overflow)
+        ));
+    }
+    #[test]
+    fn memory_type_prefers_eligible_flags() {
+        let mut properties = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 3,
+            ..Default::default()
+        };
+        properties.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        properties.memory_types[1].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        properties.memory_types[2].property_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        assert_eq!(
+            choose_memory_type(
+                &properties,
+                0b111,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+                vk::MemoryPropertyFlags::HOST_COHERENT
+            )
+            .unwrap()
+            .0,
+            2
+        );
+        assert_eq!(
+            choose_memory_type(
+                &properties,
+                0b011,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+                vk::MemoryPropertyFlags::HOST_COHERENT
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        assert!(choose_memory_type(
+            &properties,
+            0b001,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+            vk::MemoryPropertyFlags::HOST_COHERENT
+        )
+        .is_none());
+    }
+}

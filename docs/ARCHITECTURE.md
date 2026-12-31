@@ -1,0 +1,42 @@
+# Runtime architecture
+
+AixrTensor separates tensor semantics from actual device execution. The initial
+native implementation is deliberately small. Supported operations must return
+computed values, not plans or approximations presented as verified results.
+
+## Core boundaries
+
+- **aixr-core** owns typed CPU tensors, checked shape/stride semantics, and
+  native arithmetic. Views share immutable storage and expose logical order.
+- **aixr-graph** parses and validates a bounded graph and executes supported
+  operators through the core. User-facing execution reports its actual device.
+- **aixr-autograd** records per-tape dependencies and accumulates mathematical
+  vector-Jacobian products. Shape reduction is necessary for broadcast operands.
+- **aixr-plan** contains checked placement, reservation, and topology-cost
+  calculations. Cost-model unit tests are not physical-device measurements.
+- **aixr-vulkan** is an independent native compute backend. Capability discovery,
+  supported dtype and layouts, buffer lifetimes, explicit synchronization,
+  dispatch and readback must be qualified separately for each driver/device.
+- **aixr-formula** evaluates restricted pointwise formulas through native tensor
+  operators and computes forward directional derivatives (JVP).
+- **aixr-bench** provides reproducible execution benchmarks and reference checks.
+
+The first CPU implementation does not depend on another tensor framework.
+GPU and CPU backends use different native execution mechanisms. A software
+Vulkan driver may execute valid Vulkan compute commands on a CPU; it is not
+evidence of physical GPU acceleration.
+
+## Planned integration sequence
+
+1. CPU graph execution with deterministic tensor and operator conformance.
+2. Genuine Vulkan execution and independent reference parity.
+3. Reverse-mode derivatives and tested native optimization steps.
+4. Unified runtime device dispatch with explicit queue/event scheduling.
+5. Graph optimization, memory liveness and safe allocation reuse.
+6. Measured data residency, cross-device routes and adaptive placement.
+7. Quantized kernels, advanced mathematical operators and formula experiments.
+8. Native model interop, benchmark adapters, fuzzing and release qualification.
+
+The current README and source/tests define the implemented surface rather
+than this sequence. Every new operator requires a mathematical specification,
+error conditions, supported dtype/layout matrix, and reference tests.

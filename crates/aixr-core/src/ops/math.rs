@@ -1,0 +1,283 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+enum Binary {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Max,
+    Min,
+    Equal,
+    Greater,
+}
+impl Binary {
+    fn eval<T: Float>(self, a: T, b: T) -> T {
+        match self {
+            Self::Add => a + b,
+            Self::Sub => a - b,
+            Self::Mul => a * b,
+            Self::Div => a / b,
+            Self::Max => max_value(a, b),
+            Self::Min => min_value(a, b),
+            Self::Equal => {
+                if a == b {
+                    T::ONE
+                } else {
+                    T::ZERO
+                }
+            }
+            Self::Greater => {
+                if a > b {
+                    T::ONE
+                } else {
+                    T::ZERO
+                }
+            }
+        }
+    }
+}
+fn binary_typed<T: Float>(a: &Tensor, b: &Tensor, shape: &[usize], op: Binary) -> Result<Tensor> {
+    let n = checked_numel(shape)?;
+    if n == 0 {
+        return T::tensor(Vec::new(), shape);
+    }
+    let av = T::read(a)?;
+    let bv = T::read(b)?;
+    let a_strides = broadcast_strides(a.shape(), shape)?;
+    let b_strides = broadcast_strides(b.shape(), shape)?;
+    let mut output = reserve(n)?;
+    // Identical logical shapes avoid per-element index conversion.
+    if a.shape() == shape && b.shape() == shape {
+        output.extend(av.into_iter().zip(bv).map(|(x, y)| op.eval(x, y)));
+    } else {
+        for i in 0..n {
+            output.push(op.eval(
+                av[strided_offset(i, shape, &a_strides)],
+                bv[strided_offset(i, shape, &b_strides)],
+            ));
+        }
+    }
+    T::tensor(output, shape)
+}
+fn binary(a: &Tensor, b: &Tensor, op: Binary) -> Result<Tensor> {
+    let shape = broadcast_shape(a.shape(), b.shape())?;
+    match promoted(a, b) {
+        DType::F32 => binary_typed::<f32>(a, b, &shape, op),
+        DType::F64 => binary_typed::<f64>(a, b, &shape, op),
+    }
+}
+macro_rules! binary_op {
+    ($name:ident, $variant:ident, $doc:literal) => {
+        #[doc = $doc]
+        pub fn $name(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+            binary(a, b, Binary::$variant)
+        }
+    };
+}
+binary_op!(add, Add, "Broadcast addition.");
+binary_op!(sub, Sub, "Broadcast subtraction.");
+binary_op!(mul, Mul, "Broadcast multiplication.");
+binary_op!(
+    div,
+    Div,
+    "Broadcast IEEE floating-point division, including zero divisors."
+);
+binary_op!(maximum, Max, "Broadcast maximum, propagating NaNs.");
+binary_op!(minimum, Min, "Broadcast minimum, propagating NaNs.");
+binary_op!(
+    equal,
+    Equal,
+    "Broadcast ordered equality as numeric zero/one masks."
+);
+binary_op!(
+    greater,
+    Greater,
+    "Broadcast ordered greater-than as numeric zero/one masks."
+);
+
+#[derive(Clone, Copy)]
+enum Unary {
+    Neg,
+    Abs,
+    Exp,
+    Log,
+    Sqrt,
+    Relu,
+    Sigmoid,
+    Tanh,
+    Silu,
+    Clamp(f64, f64),
+}
+impl Unary {
+    fn eval<T: Float>(self, x: T) -> T {
+        match self {
+            Self::Neg => -x,
+            Self::Abs => x.abs(),
+            Self::Exp => x.exp(),
+            Self::Log => x.ln(),
+            Self::Sqrt => x.sqrt(),
+            Self::Relu => max_value(x, T::ZERO),
+            Self::Sigmoid => stable_sigmoid(x),
+            Self::Tanh => x.tanh(),
+            Self::Silu => {
+                if x == T::NEG_INF {
+                    -T::ZERO
+                } else {
+                    x * stable_sigmoid(x)
+                }
+            }
+            Self::Clamp(lo, hi) => min_value(max_value(x, T::from_f64(lo)), T::from_f64(hi)),
+        }
+    }
+}
+fn stable_sigmoid<T: Float>(x: T) -> T {
+    if x >= T::ZERO {
+        T::ONE / (T::ONE + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (T::ONE + e)
+    }
+}
+fn unary_typed<T: Float>(a: &Tensor, op: Unary) -> Result<Tensor> {
+    let mut data = T::read(a)?;
+    for x in &mut data {
+        *x = op.eval(*x);
+    }
+    T::tensor(data, a.shape())
+}
+fn unary(a: &Tensor, op: Unary) -> Result<Tensor> {
+    match a.dtype() {
+        DType::F32 => unary_typed::<f32>(a, op),
+        DType::F64 => unary_typed::<f64>(a, op),
+    }
+}
+macro_rules! unary_op {
+    ($name:ident, $variant:ident, $doc:literal) => {
+        #[doc = $doc]
+        pub fn $name(a: &Tensor) -> Result<Tensor> {
+            unary(a, Unary::$variant)
+        }
+    };
+}
+unary_op!(neg, Neg, "Element-wise arithmetic negation.");
+unary_op!(abs, Abs, "Element-wise magnitude.");
+unary_op!(exp, Exp, "Element-wise natural exponential.");
+unary_op!(
+    log,
+    Log,
+    "Element-wise natural logarithm with IEEE domain behavior."
+);
+unary_op!(
+    sqrt,
+    Sqrt,
+    "Element-wise square root with IEEE domain behavior."
+);
+unary_op!(relu, Relu, "Rectified linear activation, propagating NaNs.");
+unary_op!(sigmoid, Sigmoid, "Numerically stable logistic sigmoid.");
+unary_op!(tanh, Tanh, "Hyperbolic tangent.");
+unary_op!(silu, Silu, "SiLU activation with stable sigmoid.");
+/// Clamp values to an inclusive interval, rejecting NaN or reversed bounds.
+pub fn clamp(a: &Tensor, lo: f64, hi: f64) -> Result<Tensor> {
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return Err(Error::InvalidArgument("invalid clamp bounds".into()));
+    }
+    unary(a, Unary::Clamp(lo, hi))
+}
+
+struct MatmulLayout {
+    batch: Vec<usize>,
+    output: Vec<usize>,
+    a_batch: Vec<usize>,
+    b_batch: Vec<usize>,
+    m: usize,
+    n: usize,
+    k: usize,
+}
+fn matmul_layout(a: &[usize], b: &[usize]) -> Result<MatmulLayout> {
+    if a.is_empty() || b.is_empty() {
+        return Err(Error::Shape("matmul requires rank >= 1".into()));
+    }
+    let a_vec = a.len() == 1;
+    let b_vec = b.len() == 1;
+    let (m, k, a_batch) = if a_vec {
+        (1, a[0], Vec::new())
+    } else {
+        (a[a.len() - 2], a[a.len() - 1], a[..a.len() - 2].to_vec())
+    };
+    let (b_k, n, b_batch) = if b_vec {
+        (b[0], 1, Vec::new())
+    } else {
+        (b[b.len() - 2], b[b.len() - 1], b[..b.len() - 2].to_vec())
+    };
+    if k != b_k {
+        return Err(Error::Shape(format!(
+            "matmul contracting dimensions {k} and {b_k} differ"
+        )));
+    }
+    let batch = broadcast_shape(&a_batch, &b_batch)?;
+    let mut output = batch.clone();
+    if !a_vec {
+        output.push(m);
+    }
+    if !b_vec {
+        output.push(n);
+    }
+    Ok(MatmulLayout {
+        batch,
+        output,
+        a_batch,
+        b_batch,
+        m,
+        n,
+        k,
+    })
+}
+fn matmul_typed<T: Float>(a: &Tensor, b: &Tensor, l: &MatmulLayout) -> Result<Tensor> {
+    let out_len = checked_numel(&l.output)?;
+    let mut output = initialized(out_len, T::ZERO)?;
+    if out_len == 0 || l.k == 0 {
+        return T::tensor(output, &l.output);
+    }
+    let av = T::read(a)?;
+    let bv = T::read(b)?;
+    let a_batch_strides = broadcast_strides(&l.a_batch, &l.batch)?;
+    let b_batch_strides = broadcast_strides(&l.b_batch, &l.batch)?;
+    let a_matrix = checked_product(l.m, l.k)?;
+    let b_matrix = checked_product(l.k, l.n)?;
+    let out_matrix = checked_product(l.m, l.n)?;
+    let batch_count = checked_numel(&l.batch)?;
+    // I-K-J order makes B and output row accesses contiguous. Tiling avoids
+    // materializing any transposed matrix or expanded batch copies.
+    const TILE: usize = 32;
+    for batch in 0..batch_count {
+        let a_base = checked_product(strided_offset(batch, &l.batch, &a_batch_strides), a_matrix)?;
+        let b_base = checked_product(strided_offset(batch, &l.batch, &b_batch_strides), b_matrix)?;
+        let out_base = checked_product(batch, out_matrix)?;
+        for ii in (0..l.m).step_by(TILE) {
+            for kk in (0..l.k).step_by(TILE) {
+                for jj in (0..l.n).step_by(TILE) {
+                    for i in ii..ii.saturating_add(TILE).min(l.m) {
+                        for k in kk..kk.saturating_add(TILE).min(l.k) {
+                            let x = av[a_base + i * l.k + k];
+                            for j in jj..jj.saturating_add(TILE).min(l.n) {
+                                let index = out_base + i * l.n + j;
+                                output[index] = output[index] + x * bv[b_base + k * l.n + j];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    T::tensor(output, &l.output)
+}
+/// Matrix multiplication with trailing matrix dimensions, broadcast batch
+/// dimensions, vector/matrix operands and scalar vector dot-product output.
+pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    let layout = matmul_layout(a.shape(), b.shape())?;
+    match promoted(a, b) {
+        DType::F32 => matmul_typed::<f32>(a, b, &layout),
+        DType::F64 => matmul_typed::<f64>(a, b, &layout),
+    }
+}

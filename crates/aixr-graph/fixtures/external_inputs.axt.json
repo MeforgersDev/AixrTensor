@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "inputs": [
+    {"id":"x","shape":[2,2],"dtype":"f64"},
+    {"id":"y","shape":[2],"dtype":"f64"}
+  ],
+  "nodes":[{"id":"z","op":"add","inputs":["x","y"]}],
+  "outputs":["z"]
+}
