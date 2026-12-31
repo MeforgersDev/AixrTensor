@@ -1,0 +1,35 @@
+#version 450
+// Bitwise copying of F32 storage: no arithmetic conversion, so signed zeros
+// and NaN payloads survive gather, concat, slice and transpose.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer A { uint words[]; } a;
+layout(set=0,binding=1,std430) readonly buffer B { uint words[]; } b;
+layout(set=0,binding=2,std430) writeonly buffer C { uint words[]; } c;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } p;
+void main() {
+    uint i=gl_GlobalInvocationID.x, count=p.values[0], mode=p.values[1];
+    if(i>=count) return;
+    uint source_width=p.values[2], output_width=p.values[3], inner=p.values[4];
+    if(mode==4u) {
+        // source [rows,cols], flattened output [cols,rows].
+        uint row=i%source_width, col=i/source_width;
+        c.words[i]=a.words[row*output_width+col];
+        return;
+    }
+    uint outer=i/(output_width*inner), axis=(i/inner)%output_width, suffix=i%inner;
+    if(mode==0u || mode==1u) {
+        uint index=b.words[mode==0u?i:axis];
+        // Host has already verified the device-resident index bounds. This
+        // guard additionally prevents unexpected out-of-bounds access.
+        if(index<source_width) c.words[i]=a.words[(outer*source_width+index)*inner+suffix];
+        else c.words[i]=0u;
+    } else if(mode==2u) {
+        // Concat: source_width is left axis width, p[5] right width.
+        uint right_width=p.values[5];
+        if(axis<source_width) c.words[i]=a.words[(outer*source_width+axis)*inner+suffix];
+        else c.words[i]=b.words[(outer*right_width+axis-source_width)*inner+suffix];
+    } else {
+        uint start=p.values[5], step=p.values[6];
+        c.words[i]=a.words[(outer*source_width+start+axis*step)*inner+suffix];
+    }
+}

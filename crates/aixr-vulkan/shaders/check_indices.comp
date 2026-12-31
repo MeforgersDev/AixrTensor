@@ -1,0 +1,21 @@
+#version 450
+// Validate all device-resident u32 indices for one explicit axis extent.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X { uint values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Unused { uint values[]; } unused_input;
+layout(set=0,binding=2,std430) writeonly buffer Z { float values[]; } z;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
+shared uint partial[64];
+void main() {
+    uint lane=gl_LocalInvocationID.x;
+    uint count=params.values[0], extent=params.values[1];
+    uint bad=0u;
+    for(uint i=lane;i<count;i+=64u) bad |= uint(x.values[i]>=extent);
+    partial[lane]=bad;
+    barrier();
+    for(uint step=32u;step>0u;step>>=1u) {
+        if(lane<step) partial[lane]|=partial[lane+step];
+        barrier();
+    }
+    if(lane==0u) z.values[0]=float(partial[0]);
+}

@@ -495,6 +495,258 @@ impl VulkanBackend {
         Ok(out)
     }
 
+    /// Upload exact integer indices as resident u32 words. The target axis
+    /// extent is checked by each indexing operation; no float conversion.
+    pub fn upload_indices(&self, indices: &[usize]) -> Result<crate::GpuIndices> {
+        let bytes = memory::f32_buffer_bytes(indices.len(), self.info().max_storage_buffer_range)?;
+        let words = crate::indexing::integer_words(indices)?;
+        let allocation = Arc::new(Allocation::device_storage(self.ctx.clone(), bytes)?);
+        if !words.is_empty() {
+            let mut staging =
+                Allocation::staging(self.ctx.clone(), bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            staging.write_u32(&words)?;
+            self.copy_upload(&staging, &allocation, bytes)?;
+            add_counter(&self.stats.tensor_upload_bytes, bytes);
+        }
+        Ok(crate::GpuIndices {
+            allocation,
+            elements: indices.len(),
+        })
+    }
+
+    fn validate_indices(&self, indices: &crate::GpuIndices, extent: u32) -> Result<()> {
+        if !Arc::ptr_eq(&indices.allocation.ctx, &self.ctx) {
+            return Err(Error::ForeignBuffer);
+        }
+        self.check_health()?;
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let flag = self.empty_or_output(1)?;
+        let count = u32::try_from(indices.len()).map_err(|_| Error::Overflow)?;
+        self.dispatch_allocations(
+            Kernel::CheckIndices,
+            &[&indices.allocation, &indices.allocation],
+            &flag,
+            &[count, extent, 0, 0],
+            [1, 1, 1],
+        )?;
+        let value = self.download(&flag)?;
+        add_counter(&self.stats.validation_download_bytes, 4);
+        if value == [0.0] {
+            Ok(())
+        } else if value == [1.0] {
+            Err(Error::IndexOutOfBounds {
+                extent: extent as usize,
+            })
+        } else {
+            Err(Error::Internal("invalid index-check flag".into()))
+        }
+    }
+
+    fn copy_axis_kernel(
+        &self,
+        a: &Allocation,
+        b: &Allocation,
+        count: usize,
+        parameters: [u32; 8],
+    ) -> Result<GpuBuffer> {
+        let count32 = u32::try_from(count).map_err(|_| Error::Overflow)?;
+        let groups = [groups_for(count32, 64), 1, 1];
+        if count != 0 {
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let output = self.empty_or_output(count)?;
+        self.dispatch_allocations(Kernel::Indexing, &[a, b], &output, &parameters, groups)?;
+        Ok(output)
+    }
+
+    /// Gather individual elements along an explicit flattened selected
+    /// axis. Index tensor shape is [outer,index_axis,inner]; other extents
+    /// match the input. Output is bit-preserving F32 storage of that shape.
+    pub fn gather_buffers(
+        &self,
+        input: &GpuBuffer,
+        indices: &crate::GpuIndices,
+        source: crate::AxisShape,
+        index_axis: usize,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        let src = crate::indexing::AxisDimensions::new(source)?;
+        src.check_len(input.len())?;
+        let out = src.with_axis(index_axis)?;
+        out.check_len(indices.len())?;
+        // Check output size and dispatch before native bounds validation.
+        memory::f32_buffer_bytes(out.count, self.info().max_storage_buffer_range)?;
+        if out.count != 0 {
+            check_dispatch(
+                [groups_for(out.count as u32, 64), 1, 1],
+                self.info().max_compute_work_group_count,
+            )?;
+        }
+        self.validate_indices(indices, src.axis)?;
+        self.copy_axis_kernel(
+            &input.allocation,
+            &indices.allocation,
+            out.count,
+            [out.count as u32, 0, src.axis, out.axis, src.inner, 0, 0, 0],
+        )
+    }
+
+    /// Select slices by one shared rank-one index list, including repeated
+    /// values. Bounds are checked even if outer/inner makes output empty.
+    pub fn index_select_buffers(
+        &self,
+        input: &GpuBuffer,
+        indices: &crate::GpuIndices,
+        source: crate::AxisShape,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        let src = crate::indexing::AxisDimensions::new(source)?;
+        src.check_len(input.len())?;
+        let out = src.with_axis(indices.len())?;
+        memory::f32_buffer_bytes(out.count, self.info().max_storage_buffer_range)?;
+        if out.count != 0 {
+            check_dispatch(
+                [groups_for(out.count as u32, 64), 1, 1],
+                self.info().max_compute_work_group_count,
+            )?;
+        }
+        self.validate_indices(indices, src.axis)?;
+        self.copy_axis_kernel(
+            &input.allocation,
+            &indices.allocation,
+            out.count,
+            [out.count as u32, 1, src.axis, out.axis, src.inner, 0, 0, 0],
+        )
+    }
+
+    /// Nonmutating deterministic scatter-add, base [outer,axis,inner],
+    /// indices/updates [outer,index_axis,inner]. Every output invocation
+    /// accumulates duplicate updates in ascending input-axis order.
+    pub fn scatter_add_buffers(
+        &self,
+        base: &GpuBuffer,
+        indices: &crate::GpuIndices,
+        updates: &GpuBuffer,
+        destination: crate::AxisShape,
+        index_axis: usize,
+    ) -> Result<GpuBuffer> {
+        self.check(base)?;
+        self.check(updates)?;
+        let dest = crate::indexing::AxisDimensions::new(destination)?;
+        let src = dest.with_axis(index_axis)?;
+        dest.check_len(base.len())?;
+        src.check_len(indices.len())?;
+        src.check_len(updates.len())?;
+        let groups = [groups_for(dest.count as u32, 64), 1, 1];
+        if dest.count != 0 {
+            Kernel::ScatterAdd.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        self.validate_indices(indices, dest.axis)?;
+        let output = self.empty_or_output(dest.count)?;
+        self.dispatch_allocations(
+            Kernel::ScatterAdd,
+            &[&base.allocation, &indices.allocation, &updates.allocation],
+            &output,
+            &[dest.count as u32, dest.axis, src.axis, dest.inner],
+            groups,
+        )?;
+        Ok(output)
+    }
+
+    /// Concatenate two contiguous tensors along one explicit axis. Both
+    /// use equal outer/inner flattened dimensions; right_axis may differ.
+    pub fn concat_axis_buffers(
+        &self,
+        left: &GpuBuffer,
+        right: &GpuBuffer,
+        left_shape: crate::AxisShape,
+        right_axis: usize,
+    ) -> Result<GpuBuffer> {
+        self.check(left)?;
+        self.check(right)?;
+        let a = crate::indexing::AxisDimensions::new(left_shape)?;
+        let b = a.with_axis(right_axis)?;
+        a.check_len(left.len())?;
+        b.check_len(right.len())?;
+        let combined = left_shape
+            .axis
+            .checked_add(right_axis)
+            .ok_or(Error::Overflow)?;
+        let out = a.with_axis(combined)?;
+        self.copy_axis_kernel(
+            &left.allocation,
+            &right.allocation,
+            out.count,
+            [out.count as u32, 2, a.axis, out.axis, a.inner, b.axis, 0, 0],
+        )
+    }
+
+    /// Positive-step contiguous output slice of one selected axis. The
+    /// source can be flattened from an arbitrary contiguous logical rank.
+    pub fn slice_axis_buffer(
+        &self,
+        input: &GpuBuffer,
+        source: crate::AxisShape,
+        start: usize,
+        end: usize,
+        step: usize,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        let src = crate::indexing::AxisDimensions::new(source)?;
+        src.check_len(input.len())?;
+        if step == 0 || start > end || end > source.axis {
+            return Err(Error::InvalidShape(
+                "invalid positive-step axis slice".into(),
+            ));
+        }
+        let step32 = u32::try_from(step).map_err(|_| Error::Overflow)?;
+        let start32 = u32::try_from(start).map_err(|_| Error::Overflow)?;
+        let out = src.with_axis((end - start).div_ceil(step))?;
+        self.copy_axis_kernel(
+            &input.allocation,
+            &input.allocation,
+            out.count,
+            [
+                out.count as u32,
+                3,
+                src.axis,
+                out.axis,
+                src.inner,
+                start32,
+                step32,
+                0,
+            ],
+        )
+    }
+
+    /// Materialize the transposed contiguous matrix [cols,rows], preserving
+    /// raw F32 bits. No host-side rearrangement or buffer readback.
+    pub fn transpose_matrix_buffer(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.check(input)?;
+        let r = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        let c = u32::try_from(cols).map_err(|_| Error::Overflow)?;
+        let count = checked_count(r, c)?;
+        if input.len() != count {
+            return Err(Error::InvalidShape(
+                "transpose matrix length mismatch".into(),
+            ));
+        }
+        self.copy_axis_kernel(
+            &input.allocation,
+            &input.allocation,
+            count,
+            [count as u32, 4, r, c, 1, 0, 0, 0],
+        )
+    }
+
     /// Upload canonical rank-one/two compact F16/BF16 input bits. Reject
     /// nonfinite encodings and BF16 subnormal values before device upload.
     pub fn upload_compact_tensor(

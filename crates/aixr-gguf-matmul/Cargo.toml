@@ -1,0 +1,8 @@
+[package]
+name = "aixr-gguf-matmul"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+[dependencies]
+aixr-gguf = { path = "../aixr-gguf" }
+aixr-precision = { path = "../aixr-precision" }

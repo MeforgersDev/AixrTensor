@@ -10,6 +10,7 @@ mod backend;
 mod compact;
 mod context;
 mod error;
+mod indexing;
 mod instance;
 mod memory;
 mod pipeline;
@@ -21,6 +22,7 @@ pub use backend::{
 };
 pub use compact::{GpuCompactOperand, GpuCompactTensor};
 pub use error::{Error, Result};
+pub use indexing::{AxisShape, GpuIndices};
 pub use instance::{
     enumerate_devices, AdapterKind, AdapterPolicy, AdapterSelector, DeviceInfo, MemoryHeap,
 };

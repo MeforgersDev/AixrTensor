@@ -16,6 +16,9 @@ pub(crate) enum Kernel {
     QuantizedMatmul,
     CheckFinite,
     CompactMatmul,
+    CheckIndices,
+    Indexing,
+    ScatterAdd,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -32,12 +35,16 @@ impl Kernel {
             Self::QuantizedMatmul => include_bytes!("../shaders/spv/quantized_matmul.comp.spv"),
             Self::CheckFinite => include_bytes!("../shaders/spv/check_finite.comp.spv"),
             Self::CompactMatmul => include_bytes!("../shaders/spv/compact_matmul.comp.spv"),
+            Self::CheckIndices => include_bytes!("../shaders/spv/check_indices.comp.spv"),
+            Self::Indexing => include_bytes!("../shaders/spv/indexing.comp.spv"),
+            Self::ScatterAdd => include_bytes!("../shaders/spv/scatter_add.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {
         match self {
             Self::Attention => 6,
             Self::QuantizedMatmul => 5,
+            Self::ScatterAdd => 5,
             _ => 4,
         }
     }
@@ -297,6 +304,9 @@ mod tests {
             Kernel::QuantizedMatmul,
             Kernel::CheckFinite,
             Kernel::CompactMatmul,
+            Kernel::CheckIndices,
+            Kernel::Indexing,
+            Kernel::ScatterAdd,
         ] {
             assert!(parse_spirv(kernel.code()).unwrap().len() > 5);
         }

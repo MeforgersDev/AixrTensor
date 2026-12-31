@@ -64,6 +64,15 @@ Python, NumPy, PyTorch or another tensor execution framework.
 - Bounded symbolic/dynamic graph specialization and actual native execution.
 - Compact native Vulkan FP16/BF16 and mixed F32 products with explicit transfer
   accounting and no full dense compact-input expansion.
+- Opt-in packed AVX2 CPU microkernel path with checked scratch budget.
+- Native direct GGUF compact matrix operations and decoder inference without
+  dense weight expansion for the checked Aixr GGUF dialect.
+- Actual bounded host arena liveness execution and native slot reuse.
+- Native F64 second-order directional derivatives and Hessian-vector products.
+- Native Vulkan gather, deterministic scatter-add, indexing, concat, slice
+  and transpose with device-side bounds validation.
+- DLPack v1.4 CPU copy-only managed-tensor import/export with native C ABI
+  and exactly-once ownership/deleter tests.
 - Deterministic input benchmarks, numerical checks and measured timing.
 
 The project is in early development. In particular, a physical Intel Arc or

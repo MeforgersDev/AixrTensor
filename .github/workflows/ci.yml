@@ -30,6 +30,16 @@ jobs:
       - name: Native C caller (Linux)
         if: runner.os == 'Linux'
         run: sh crates/aixr-capi/tests/run_c_harness.sh release
+      - name: Native DLPack ABI (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          REF="$RUNNER_TEMP/aixr-dlpack-reference"
+          git init -q "$REF"
+          git -C "$REF" remote add origin https://github.com/dmlc/dlpack.git
+          git -C "$REF" fetch --depth 1 origin 6eca9e643fcf7e870b7a1c99ee7fb166c5c2c459
+          git -C "$REF" checkout --detach 6eca9e643fcf7e870b7a1c99ee7fb166c5c2c459
+          echo "61d04d0898d4eda1b7fca6a63d8076892c24d04d2dd44aca16452b13acef0ef2  $REF/include/dlpack/dlpack.h" | sha256sum -c
+          DLPACK_INCLUDE="$REF/include" sh crates/aixr-dlpack/tests/run_c_harness.sh release
 
   vulkan-build:
     runs-on: ubuntu-latest
@@ -68,6 +78,8 @@ jobs:
           AIXR_VULKAN_TEST_DEVICE: "0"
           AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
         run: cargo test --locked -p aixr-graph --features vulkan --test vulkan_cli --test vulkan_attention_edges -- --ignored --test-threads=1 --nocapture
+      - name: Actual software Vulkan indexing and deterministic scatter
+        run: cargo test --locked -p aixr-vulkan --test vulkan_indexing -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan compact FP16 and BF16
         run: cargo test --locked -p aixr-vulkan --test vulkan_compact -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan compact Q4 and Q8

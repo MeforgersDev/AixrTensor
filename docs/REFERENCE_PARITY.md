@@ -100,3 +100,28 @@ not qualified; the Rust workspace has a separate Windows CI lane.
 
 Read the per-crate comparison reports for full names, fixture details,
 reference execution instructions, and explicit unsupported semantics.
+
+## Packed CPU microkernels, direct compact inference, memory and HVP
+
+| Area | Reference and native corresponding code | Executed comparison / limits |
+|---|---|---|
+| Packed CPU GEMM | [Candle CPU matmul](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/cpu_backend/mod.rs), gemm 0.19.0 VCS `86102c5b712737978371ac9ef7a11982f686d7bc` MIT; [packed native path](../crates/aixr-cpu-opt/README.md) | Native direct vs packed strict bit parity, actual Candle same-input execution. Examples single-thread strict F32 p50 0.3856→0.2941 ms (192³) and 1.3159→0.9938 ms (257×251×259); F64 0.8307→0.5965 and 2.7166→1.6037. Some FMA workloads regress; default stays unchanged and packed is opt-in. |
+| Direct GGUF linear | [ggml CPU dot](https://github.com/ggml-org/llama.cpp/blob/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1/ggml/src/ggml-cpu/quants.c), MIT; [aixr-gguf-matmul](../crates/aixr-gguf-matmul/README.md) | Direct actual upstream exact-grid Q4/Q8 generic kernels 12/12 F32 bits. Off-grid activation illustrates the different Q8 activation quantization contract; no blanket parity. 180 independent five-format native tests and no full dense weight expansion. |
+| Compact decoder | [llama.cpp model graph](https://github.com/ggml-org/llama.cpp/blob/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1/src/models/llama.cpp), [compact native decoder](../crates/aixr-compact-decoder/README.md) | 12 same-file mixed-format synthetic models, 360 logits exact vs native dense decoder. Actual packed matrix payload 57,096 B, owned norms 1,280 B, dense equivalent 151,296 B, KV 1,536 B. Input file remains in memory; not RSS. Full external model NOT_RUN. |
+| Host arena liveness | [ONNX Runtime memory planner](https://github.com/microsoft/onnxruntime/tree/f217402897f40ebba457e2421bc0a4702771968e/onnxruntime/core/framework), MIT; [execution plan](../crates/aixr-execution-plan/README.md) | Actual identical native kernels with reuse disabled/enabled: physical allocation capacity 240→112 bytes, 8→4 allocations, four measured slot reassignments. Actual ORT CPU fixture outputs [1,4,0,0] match; not an ORT allocator benchmark. |
+| GPU indexing | [ggml Vulkan shader source](https://github.com/ggml-org/llama.cpp/tree/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1/ggml/src/ggml-vulkan/vulkan-shaders), MIT; [native indexing](../crates/aixr-vulkan/INDEXING_OPERATIONS.md) | Actual software Vulkan, independent coordinate math, exact duplicate scatter input order/bit-preserving copy. A resident gather→scatter→transpose produced [1,3,15,4,8,6], 5 dispatches, 8 mid-chain scalar bounds bytes and 24 output bytes. External GPU runtime/physical acceleration NOT_RUN. |
+| Second-order formula | [JAX transformation API](https://github.com/jax-ml/jax/blob/843c313e5e9b8d30551203a18d9e28ff83f0/jax/_src/api.py), Apache-2.0; [native numerical formulas](../crates/aixr-formula-numeric/REFERENCES.md) | Native second directional dual and reverse HVP, 100-point central gradient finite-difference max abs error 2.480e-11. Actual JAX execution NOT_RUN; no JAX dependency. |
+
+## DLPack managed tensor ownership
+
+[Official DLPack v1.4 header](https://github.com/dmlc/dlpack/blob/6eca9e643fcf7e870b7a1c99ee7fb166c5c2c459/include/dlpack/dlpack.h)
+(Apache-2.0) was used for the actual independent C11 harness. The native
+[DLPack bridge](../crates/aixr-dlpack/REFERENCE_DLPACK.md) implements CPU
+F32/F64 copy-only ownership transfer, signed strides, explicit byte bounds,
+aligned copied exports, and exactly-once producer callbacks. The C
+harness verified DLTensor 48 bytes, legacy managed 64 bytes, versioned
+managed 80 bytes and all offsets on Linux. The adapted ABI declarations
+preserve the Apache license and attribution. DLPack does not encode an
+allocation length; the caller must honestly provide the readable extent.
+No claim of arbitrary untrusted pointer validity, Python capsule support,
+GPU or zero-copy interop, or Windows C qualification.

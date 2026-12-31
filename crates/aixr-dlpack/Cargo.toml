@@ -1,0 +1,13 @@
+[package]
+name = "aixr-dlpack"
+version = "0.1.0"
+edition = "2021"
+license = "MIT AND Apache-2.0"
+repository = "https://github.com/MeforgersDev/AixrTensor"
+description = "Checked DLPack CPU copy interop and managed ownership for AixrTensor"
+
+[lib]
+crate-type = ["rlib","cdylib","staticlib"]
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }

@@ -1,6 +1,6 @@
 # Reproducible native Vulkan kernels
 
-The twelve SPIR-V modules in spv/ are generated directly from the GLSL
+The fifteen SPIR-V modules in spv/ are generated directly from the GLSL
 compute sources in this directory. The runtime embeds these modules; Cargo
 does not require Python, GLSL tooling, an external tensor engine, or a driver
 just to compile the crate.
@@ -105,3 +105,17 @@ four SSBOs [lhs, rhs, output, parameters], eight parameter words
 [M,K,N,lhs_tag,rhs_tag,0,0,0], tags 0/1/2 F32/F16/BF16. The finite-scan
 kernel from Wave 4 validates dense input and final output with scalar
 flags. See COMPACT_OPERATIONS.md for domain and transfer contract.
+
+## Resident indexing and copy operations (Wave 7)
+
+check_indices.comp uses one 64-lane raw-u32 bounds scan, four SSBOs
+(indices, unused alias, output flag, parameters), and [count,extent,0,0].
+indexing.comp uses 64-lane 1-D groups, four SSBOs (A,B,out,parameters),
+raw uint copies, and eight parameter words [count,mode,source_width,
+output_width,inner,aux0,aux1,0]. Modes are gather=0, index_select=1,
+concat=2 (aux0 right width), slice=3 (aux0 start, aux1 step), and
+transpose=4 (source_width rows, output_width columns). scatter_add.comp
+uses five SSBOs (base,indices,updates,out,params) and [count,dest_width,
+update_width,inner]. One invocation owns each destination and adds
+duplicates sequentially; no float atomics. See INDEXING_OPERATIONS.md
+for validation, bounds, finite value, order and transfer contracts.

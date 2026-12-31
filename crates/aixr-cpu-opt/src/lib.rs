@@ -10,6 +10,9 @@ mod caps;
 mod error;
 mod gemm;
 mod layout;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod packed_simd;
+mod packing;
 mod scalar;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod simd;
@@ -18,4 +21,7 @@ pub use caps::{CpuCapabilities, KernelPolicy, ResolvedKernel};
 pub use error::{CpuError, Result};
 pub use gemm::{
     matmul, matmul_with_report, Activation, Epilogue, GemmConfig, GemmOutcome, GemmReport,
+};
+pub use packing::{
+    matmul_packed, matmul_packed_with_report, PackedOutcome, PackingConfig, PackingReport,
 };

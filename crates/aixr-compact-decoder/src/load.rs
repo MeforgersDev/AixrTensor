@@ -1,0 +1,313 @@
+use crate::{add, finite, mul, zeros, Error, Result, Session};
+use aixr_decoder::Config;
+use aixr_gguf::{Gguf, Type, Value};
+use aixr_gguf_matmul::{Config as MatrixConfig, Limits as MatrixLimits, Matrix};
+use aixr_precision::{Bf16, F16};
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Same container, layout, weight, cache and geometry bounds as dense loader.
+    pub loader: aixr_model_loader::Limits,
+    /// Aggregate logical dot-product terms over one append call (projections
+    /// plus attention score/value accumulation; excludes elementwise work).
+    pub max_dot_terms: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            loader: aixr_model_loader::Limits::default(),
+            max_dot_terms: 2_000_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightReport {
+    /// Borrowed encoded matrix payload, including embedding.
+    pub borrowed_matrix_bytes: usize,
+    /// Owned F32 normalization-vector payload only.
+    pub owned_norm_bytes: usize,
+    /// Total encoded payload in caller-owned GGUF file, excluding padding.
+    pub encoded_weight_bytes: usize,
+    /// Hypothetical F32 dense payload for every parameter, including norms.
+    pub dense_equivalent_bytes: usize,
+    pub max_cache_bytes: usize,
+    pub f32_matrices: usize,
+    pub f16_matrices: usize,
+    pub bf16_matrices: usize,
+    pub q4_matrices: usize,
+    pub q8_matrices: usize,
+}
+pub(crate) struct Layer<'a> {
+    pub attention_norm: Vec<f32>,
+    pub query: Matrix<'a>,
+    pub key: Matrix<'a>,
+    pub value: Matrix<'a>,
+    pub output: Matrix<'a>,
+    pub ffn_norm: Vec<f32>,
+    pub gate: Matrix<'a>,
+    pub up: Matrix<'a>,
+    pub down: Matrix<'a>,
+}
+pub struct Model<'a> {
+    pub(crate) config: Config,
+    pub(crate) layers: Vec<Layer<'a>>,
+    pub(crate) embedding: Matrix<'a>,
+    pub(crate) final_norm: Vec<f32>,
+    pub(crate) output: Matrix<'a>,
+    pub(crate) frequencies: Vec<f32>,
+    pub(crate) matrix_config: MatrixConfig,
+    pub(crate) projection_terms: usize,
+    pub(crate) max_dot_terms: usize,
+    report: WeightReport,
+}
+const KEYS: &[&str] = &[
+    "general.architecture",
+    "general.alignment",
+    "aixr.dialect_version",
+    "aixr.rope_layout",
+    "aixr.vocab_size",
+    "aixr.embedding_length",
+    "aixr.block_count",
+    "aixr.attention.head_count",
+    "aixr.attention.head_count_kv",
+    "aixr.feed_forward_length",
+    "aixr.context_length",
+    "aixr.rope.freq_base",
+    "aixr.rms_epsilon",
+];
+fn config(g: &Gguf<'_>, limits: &Limits) -> Result<Config> {
+    for &key in g.metadata.keys() {
+        if !KEYS.contains(&key) {
+            return Err(Error::UnknownMetadata(key.to_string()));
+        }
+    }
+    let uint = |key: &'static str| match g.metadata.get(key) {
+        Some(Value::U32(n)) => Ok(*n as usize),
+        _ => Err(Error::Metadata(key)),
+    };
+    let string = |key: &'static str, expected: &str| match g.metadata.get(key) {
+        Some(Value::String(s)) if *s == expected => Ok(()),
+        _ => Err(Error::Metadata(key)),
+    };
+    let float = |key: &'static str| match g.metadata.get(key) {
+        Some(Value::F32(n)) => Ok(f64::from(*n)),
+        Some(Value::F64(n)) => Ok(*n),
+        _ => Err(Error::Metadata(key)),
+    };
+    string("general.architecture", "aixr-decoder")?;
+    if uint("aixr.dialect_version")? != 1 {
+        return Err(Error::Metadata("aixr.dialect_version"));
+    }
+    string("aixr.rope_layout", "adjacent-pairs-unscaled")?;
+    let l = &limits.loader;
+    let c = Config {
+        vocab: uint("aixr.vocab_size")?,
+        width: uint("aixr.embedding_length")?,
+        layers: uint("aixr.block_count")?,
+        query_heads: uint("aixr.attention.head_count")?,
+        kv_heads: uint("aixr.attention.head_count_kv")?,
+        hidden: uint("aixr.feed_forward_length")?,
+        max_sequence: uint("aixr.context_length")?,
+        rope_base: float("aixr.rope.freq_base")?,
+        epsilon: float("aixr.rms_epsilon")?,
+        max_elements: l.max_weight_elements.max(l.max_cache_elements),
+    };
+    if c.layers > l.max_layers || c.max_sequence > l.max_sequence {
+        return Err(Error::Limit("geometry"));
+    }
+    c.validate()?;
+    if !(c.epsilon as f32).is_finite() || c.epsilon as f32 <= 0. {
+        return Err(Error::Metadata("aixr.rms_epsilon"));
+    }
+    Ok(c)
+}
+pub fn load<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Model<'a>> {
+    if bytes.len() > limits.loader.max_file_bytes {
+        return Err(Error::Limit("file bytes"));
+    }
+    let g = aixr_gguf::parse(bytes, &limits.loader.container)?;
+    let c = config(&g, limits)?;
+    let shapes = aixr_model_loader::expected_shapes(&c)?;
+    let cache = mul(mul(mul(2, c.kv_width()?)?, c.max_sequence)?, c.layers)?;
+    if cache > limits.loader.max_cache_elements {
+        return Err(Error::Limit("cache elements"));
+    }
+    let mut report = WeightReport {
+        borrowed_matrix_bytes: 0,
+        owned_norm_bytes: 0,
+        encoded_weight_bytes: 0,
+        dense_equivalent_bytes: 0,
+        max_cache_bytes: mul(cache, 4)?,
+        f32_matrices: 0,
+        f16_matrices: 0,
+        bf16_matrices: 0,
+        q4_matrices: 0,
+        q8_matrices: 0,
+    };
+    let mut total = 0;
+    let mut projection_terms = 0;
+    for d in g.descriptors() {
+        if shapes.get(d.name) != Some(&d.dimensions) {
+            return Err(Error::Tensor(d.name.to_owned()));
+        }
+        total = add(total, d.elements)?;
+        if total > limits.loader.max_weight_elements
+            || d.elements > limits.loader.container.max_elements
+        {
+            return Err(Error::Limit("weight elements"));
+        }
+        report.encoded_weight_bytes = add(report.encoded_weight_bytes, d.bytes)?;
+        if d.dimensions.len() == 1 {
+            if matches!(d.dtype, Type::Q4_0 | Type::Q8_0) {
+                return Err(Error::Tensor(d.name.to_owned()));
+            }
+            report.owned_norm_bytes = add(report.owned_norm_bytes, mul(d.elements, 4)?)?;
+        } else {
+            report.borrowed_matrix_bytes = add(report.borrowed_matrix_bytes, d.bytes)?;
+            if d.name != "token_embd.weight" {
+                projection_terms = add(projection_terms, d.elements)?;
+            }
+            match d.dtype {
+                Type::F32 => report.f32_matrices += 1,
+                Type::F16 => report.f16_matrices += 1,
+                Type::Bf16 => report.bf16_matrices += 1,
+                Type::Q4_0 => report.q4_matrices += 1,
+                Type::Q8_0 => report.q8_matrices += 1,
+            }
+        }
+    }
+    // Duplicate tensor names are rejected by GGUF; equality of count and
+    // membership implies every required descriptor is present.
+    if g.descriptors().len() != shapes.len() {
+        return Err(Error::Tensor("missing tensor".into()));
+    }
+    report.dense_equivalent_bytes = mul(total, 4)?;
+    let matrix_limits = MatrixLimits {
+        max_weight_elements: limits.loader.max_weight_elements,
+        max_activation_elements: limits.loader.max_weight_elements,
+        max_output_elements: limits.loader.max_weight_elements,
+        max_multiply_adds: limits.max_dot_terms,
+    };
+    let read_matrix = |name: &str| -> Result<Matrix<'a>> {
+        Ok(Matrix::from_tensor(&g.tensor(name)?, matrix_limits)?)
+    };
+    let read_norm = |name: &str| -> Result<Vec<f32>> {
+        let v = g.tensor(name)?.decode()?;
+        finite(&v)?;
+        Ok(v)
+    };
+    let embedding = read_matrix("token_embd.weight")?;
+    let output = read_matrix("output.weight")?;
+    let final_norm = read_norm("output_norm.weight")?;
+    let mut layers = Vec::new();
+    layers
+        .try_reserve_exact(c.layers)
+        .map_err(|_| Error::Allocation)?;
+    for i in 0..c.layers {
+        let matrix = |name: &str| read_matrix(&format!("blk.{i}.{name}.weight"));
+        let norm = |name: &str| read_norm(&format!("blk.{i}.{name}.weight"));
+        layers.push(Layer {
+            attention_norm: norm("attn_norm")?,
+            query: matrix("attn_q")?,
+            key: matrix("attn_k")?,
+            value: matrix("attn_v")?,
+            output: matrix("attn_output")?,
+            ffn_norm: norm("ffn_norm")?,
+            gate: matrix("ffn_gate")?,
+            up: matrix("ffn_up")?,
+            down: matrix("ffn_down")?,
+        });
+    }
+    let hd = c.head_dim()?;
+    let mut frequencies = zeros(hd / 2)?;
+    for (i, f) in frequencies.iter_mut().enumerate() {
+        *f = c.rope_base.powf(-2. * i as f64 / hd as f64) as f32;
+    }
+    Ok(Model {
+        config: c,
+        layers,
+        embedding,
+        final_norm,
+        output,
+        frequencies,
+        projection_terms,
+        max_dot_terms: limits.max_dot_terms,
+        matrix_config: MatrixConfig {
+            activation_tile: 1,
+            limits: matrix_limits,
+        },
+        report,
+    })
+}
+impl Model<'_> {
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    pub fn weight_report(&self) -> &WeightReport {
+        &self.report
+    }
+    pub fn session(&self) -> Result<Session<'_, '_>> {
+        Session::new(self)
+    }
+    pub(crate) fn project(&self, m: &Matrix<'_>, x: &[f32]) -> Result<Vec<f32>> {
+        Ok(m.matvec(x, self.matrix_config)?.values)
+    }
+    /// Decode one selected embedding row only. The Matrix validated storage
+    /// and finite data once during load; no other embedding row is expanded.
+    pub(crate) fn embed(&self, token: usize) -> Result<Vec<f32>> {
+        if token >= self.config.vocab {
+            return Err(Error::InvalidToken(token));
+        }
+        let d = self.config.width;
+        let (block, bytes) = self.embedding.dtype().block();
+        let row_bytes = d / block * bytes;
+        let raw = &self.embedding.bytes()[token * row_bytes..(token + 1) * row_bytes];
+        let mut out = zeros(d)?;
+        match self.embedding.dtype() {
+            Type::F32 => {
+                for (x, b) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+                    *x = f32::from_le_bytes(*b);
+                }
+            }
+            Type::F16 => {
+                for (x, b) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+                    *x = F16::from_bits(u16::from_le_bytes(*b)).to_f32();
+                }
+            }
+            Type::Bf16 => {
+                for (x, b) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+                    *x = Bf16::from_bits(u16::from_le_bytes(*b)).to_f32();
+                }
+            }
+            Type::Q4_0 => {
+                for (x, b) in out
+                    .as_chunks_mut::<32>()
+                    .0
+                    .iter_mut()
+                    .zip(raw.as_chunks::<18>().0)
+                {
+                    let scale = F16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
+                    for (j, &q) in b[2..].iter().enumerate() {
+                        x[j] = scale * (i32::from(q & 15) - 8) as f32;
+                        x[j + 16] = scale * (i32::from(q >> 4) - 8) as f32;
+                    }
+                }
+            }
+            Type::Q8_0 => {
+                for (x, b) in out
+                    .as_chunks_mut::<32>()
+                    .0
+                    .iter_mut()
+                    .zip(raw.as_chunks::<34>().0)
+                {
+                    let scale = F16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
+                    for (x, &q) in x.iter_mut().zip(&b[2..]) {
+                        *x = scale * (q as i8) as f32;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}

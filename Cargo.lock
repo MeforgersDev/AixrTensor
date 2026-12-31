@@ -26,6 +26,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-compact-decoder"
+version = "0.1.0"
+dependencies = [
+ "aixr-decoder",
+ "aixr-gguf",
+ "aixr-gguf-matmul",
+ "aixr-model-loader",
+ "aixr-precision",
+]
+
+[[package]]
 name = "aixr-core"
 version = "0.1.0"
 
@@ -41,10 +52,27 @@ name = "aixr-decoder"
 version = "0.1.0"
 
 [[package]]
+name = "aixr-dlpack"
+version = "0.1.0"
+dependencies = [
+ "aixr-core",
+]
+
+[[package]]
 name = "aixr-dynamic"
 version = "0.1.0"
 dependencies = [
  "aixr-graph",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aixr-execution-plan"
+version = "0.1.0"
+dependencies = [
+ "aixr-graph",
+ "aixr-memory",
  "serde",
  "serde_json",
 ]
@@ -65,9 +93,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-formula-numeric"
+version = "0.1.0"
+dependencies = [
+ "aixr-formula-compiler",
+]
+
+[[package]]
 name = "aixr-gguf"
 version = "0.1.0"
 dependencies = [
+ "aixr-precision",
+]
+
+[[package]]
+name = "aixr-gguf-matmul"
+version = "0.1.0"
+dependencies = [
+ "aixr-gguf",
  "aixr-precision",
 ]
 

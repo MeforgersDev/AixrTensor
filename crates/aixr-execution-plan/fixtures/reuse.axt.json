@@ -1,0 +1,16 @@
+{
+ "version":1,
+ "inputs":[{"id":"A","shape":[2,3],"dtype":"f32","data":[1,2,3,-1,0,2]},
+ {"id":"B","shape":[3,2],"dtype":"f32","data":[2,-1,0,3,-2,1]},
+ {"id":"bias","shape":[2],"dtype":"f32","data":[5,-4]}],
+ "nodes":[
+  {"id":"Y","op":"relu","inputs":["S"]},
+  {"id":"P","op":"matmul","inputs":["A","B"]},
+  {"id":"S","op":"add","inputs":["P","bias"]},
+  {"id":"V","op":"reshape","inputs":["Y"],"attrs":{"shape":[4]}},
+  {"id":"N","op":"neg","inputs":["V"]},
+  {"id":"R","op":"abs","inputs":["N"]},
+  {"id":"F","op":"reshape","inputs":["R"],"attrs":{"shape":[2,2]}}
+ ],
+ "outputs":["V","F"]
+}

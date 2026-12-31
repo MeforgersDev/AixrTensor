@@ -1,0 +1,11 @@
+[package]
+name = "aixr-compact-decoder"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+[dependencies]
+aixr-decoder = { path = "../aixr-decoder" }
+aixr-model-loader = { path = "../aixr-model-loader" }
+aixr-gguf = { path = "../aixr-gguf" }
+aixr-precision = { path = "../aixr-precision" }
+aixr-gguf-matmul = { path = "../aixr-gguf-matmul" }

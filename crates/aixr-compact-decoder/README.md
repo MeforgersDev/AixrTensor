@@ -1,0 +1,98 @@
+# aixr-compact-decoder
+
+End-to-end compact-weight decoder-only inference for the strict original Aixr
+GGUF dialect v1 described by aixr-model-loader. No general checkpoint claim.
+Accepts file bytes and borrows encoded linear and embedding matrix payloads;
+the lifetime of a model is bound to those bytes. F32, F16, BF16,
+Q4_0 and Q8_0 matrices are supported; normalization vectors are floating
+formats only and are decoded into owned F32 vectors.
+
+Projection paths call aixr-gguf-matmul direct borrowed matvec, preserving
+the activation F32 and increasing inner-index sum order of the dense
+reference. No dense linear matrix is assembled, including output head.
+Embedding lookup decodes only the selected row directly from packed bytes.
+Native F32 RMSNorm, adjacent-pair full-head unscaled RoPE, grouped-query
+causal attention, SwiGLU, residual connections and final logits follow the
+same formulas as aixr-decoder. Per-layer F32 KV cache stores rotated keys
+and unrotated values. Session append validates token IDs and aggregate work,
+reserves cache, executes tokens causally, and rolls back logical cache
+lengths/position on failure. Rewind and reset retain or discard prefixes.
+
+Exact descriptor shapes and dialect metadata are checked; unknown
+architecture, metadata, rotary conventions, unexpected/missing matrices,
+unsupported types, invalid scales and nonfinite weights are rejected.
+Uses the dense loader's shared expected-shape specification and decoder
+configuration checks, **not** its dense model loading routine. Limits cover
+file size, metadata/descriptor sizes, weight/cache elements, context,
+layers, and aggregate projection plus attention dot terms per append.
+These are logical bounds, not peak process memory or latency guarantees.
+
+WeightReport separately records borrowed matrix payload, owned normalization
+payload, total encoded weight payload, hypothetical fully dense F32 parameter
+payload, and maximal KV payload. Entire original file remains caller-owned
+and resident for borrowed access; owned vector/cache storage coexists with
+it. Report excludes file headers/padding, metadata, allocator capacity and
+temporary activations. It is not measured RSS or memory savings.
+No quantized activation, quantized KV, batching, GPU, SIMD, mmap,
+full pretrained checkpoint compatibility, training, generation/sampling
+or performance superiority claim.
+
+## Tested execution
+
+The CLI accepts integer token IDs:
+    cargo run -p aixr-compact-decoder -- FILE TOKEN [TOKEN...]
+
+Actual original mixed-format synthetic checkpoint generated during test:
+width 64, two layers, two query heads, one KV head, hidden 32, vocabulary 5,
+context 8. The test writes a real temporary GGUF file and invokes the actual
+CLI on IDs 0,3,1. Report and output observed:
+
+    borrowed_matrix_bytes: 57096
+    owned_norm_bytes: 1280
+    encoded_weight_bytes: 57736
+    dense_equivalent_bytes: 151296
+    max_cache_bytes: 4096
+    f32_matrices: 2, f16_matrices: 2, bf16_matrices: 2
+    q4_matrices: 5, q8_matrices: 5
+    position=0 token=0 logits=[-1.1075668, 0.5152707, -0.4776375, -0.00071163476, 0.9281313]
+    position=1 token=3 logits=[-0.99229354, -0.066833645, 0.21277647, 0.0033050124, -0.02663237]
+    position=2 token=1 logits=[-0.76928174, -0.22263199, 0.20714623, 0.1983324, 0.34184903]
+    cache_payload_bytes=1536
+
+Twelve independently seeded mixed-format two-layer checkpoints, six tokens
+each, compare compact incremental vs dense loader layer-major full prefill
+using exactly the same serialized bytes. All logits equal as native F32 values.
+Test also compares rewind and reset, checks context dependence, analytic
+zero-projection case with nonzero quantized embedding/output, finite
+errors, rollback, malformed descriptor/dialect and budget rejection.
+The earlier W6 actual tiny F16/BF16 checkpoint with five tokens was also
+run through this CLI; all displayed logits matched the earlier dense run.
+
+## Pinned source comparison
+
+Actual upstream checkout https://github.com/ggml-org/llama.cpp commit
+7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1, MIT repository LICENSE.
+No upstream code copied.
+
+- src/models/llama.cpp, llama_model_llama::load_arch_tensors and
+  build_arch_graph: explicit input/output and layer weight mapping,
+  pre-RMS attention with rotary Q/K and residual, parallel gated SiLU
+  feed-forward and residual, final normalization and output.
+- src/llama-graph.cpp, llm_graph_context::build_norm/build_qkv/build_attn_mha/
+  build_ffn: corresponding normalization, separate grouped projections,
+  scaled attention and SwiGLU composition. Native implements a restricted
+  bias-free, no-scaling, single-sequence subset.
+- src/llama-kv-cache.cpp, llama_kv_cache::get_k/get_v and set_input_attn_mask:
+  causal KV persistence and masks. Native uses an append-only prefix cache,
+  not the upstream general slot management.
+- ggml/src/ggml-quants.c, dequantize_row_q4_0/q8_0: packed representation;
+  ggml/src/ggml-cpu/quants.c, ggml_vec_dot_q4_0_q8_0_generic and
+  ggml_vec_dot_q8_0_q8_0_generic: integer Q8-activation dots with block scale
+  aggregation. This bridge uses F32 activations rather than quantizing them;
+  prior direct matrix crate verified exact-grid outputs and documented the
+  real off-grid difference. No complete upstream tensor/runtime parity claim.
+
+Full upstream same-checkpoint execution **NOT_RUN**: original fixture is
+Aixr-specific dialect and not an upstream pretrained model. Actual comparison
+is native compact inference vs native dense inference with identical bytes,
+plus independent analytic case. No external inference engine in runtime.

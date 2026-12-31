@@ -1,4 +1,5 @@
 use crate::layout::{batch_offset, batch_strides, mul, MatmulLayout, MatrixDims};
+use crate::packing::PackingState;
 use crate::scalar::{self, Float};
 use crate::{CpuCapabilities, CpuError, KernelPolicy, ResolvedKernel, Result};
 use aixr_core::{DType, Tensor};
@@ -85,6 +86,15 @@ pub fn matmul_with_report(
     config: GemmConfig,
     epilogue: Epilogue<'_>,
 ) -> Result<GemmOutcome> {
+    matmul_dispatch(a, b, config, epilogue, None)
+}
+pub(crate) fn matmul_dispatch(
+    a: &Tensor,
+    b: &Tensor,
+    config: GemmConfig,
+    epilogue: Epilogue<'_>,
+    packing: Option<&PackingState>,
+) -> Result<GemmOutcome> {
     config.validate()?;
     let resolved = CpuCapabilities::detect().resolve(config.kernel)?;
     let layout = MatmulLayout::new(a.shape(), b.shape())?;
@@ -102,12 +112,24 @@ pub fn matmul_with_report(
         }
     }
     match dtype {
-        DType::F32 => run::<f32>(a, b, &layout, config, resolved, epilogue, kernel_f32),
-        DType::F64 => run::<f64>(a, b, &layout, config, resolved, epilogue, kernel_f64),
+        DType::F32 => run::<f32>(
+            a, b, &layout, config, resolved, epilogue, kernel_f32, packing,
+        ),
+        DType::F64 => run::<f64>(
+            a, b, &layout, config, resolved, epilogue, kernel_f64, packing,
+        ),
     }
 }
 
-type MatrixKernel<T> = fn(&[T], &[T], &mut [T], MatrixDims, &GemmConfig, ResolvedKernel);
+type MatrixKernel<T> = fn(
+    &[T],
+    &[T],
+    &mut [T],
+    MatrixDims,
+    &GemmConfig,
+    ResolvedKernel,
+    Option<&PackingState>,
+) -> Result<()>;
 fn kernel_f32(
     a: &[f32],
     b: &[f32],
@@ -115,16 +137,23 @@ fn kernel_f32(
     dims: MatrixDims,
     cfg: &GemmConfig,
     resolved: ResolvedKernel,
-) {
+    _packing: Option<&PackingState>,
+) -> Result<()> {
     match resolved {
         ResolvedKernel::Scalar => scalar::matrix(a, b, c, dims.m, dims.n, dims.k, cfg),
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         ResolvedKernel::Avx2 | ResolvedKernel::Avx2Fma => {
+            if let Some(state) = _packing {
+                if crate::packed_simd::matrix_f32(a, b, c, dims, cfg, resolved, state)? {
+                    return Ok(());
+                }
+            }
             crate::simd::matrix_f32(a, b, c, dims, cfg, resolved)
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         _ => unreachable!("runtime resolver rejects x86-only kernels"),
     }
+    Ok(())
 }
 fn kernel_f64(
     a: &[f64],
@@ -133,16 +162,23 @@ fn kernel_f64(
     dims: MatrixDims,
     cfg: &GemmConfig,
     resolved: ResolvedKernel,
-) {
+    _packing: Option<&PackingState>,
+) -> Result<()> {
     match resolved {
         ResolvedKernel::Scalar => scalar::matrix(a, b, c, dims.m, dims.n, dims.k, cfg),
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         ResolvedKernel::Avx2 | ResolvedKernel::Avx2Fma => {
+            if let Some(state) = _packing {
+                if crate::packed_simd::matrix_f64(a, b, c, dims, cfg, resolved, state)? {
+                    return Ok(());
+                }
+            }
             crate::simd::matrix_f64(a, b, c, dims, cfg, resolved)
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         _ => unreachable!("runtime resolver rejects x86-only kernels"),
     }
+    Ok(())
 }
 fn output_buffer<T: Float>(n: usize) -> Result<Vec<T>> {
     let mut out = Vec::new();
@@ -152,6 +188,7 @@ fn output_buffer<T: Float>(n: usize) -> Result<Vec<T>> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)] // Explicit dispatch context; avoid hidden mutable state.
 fn run<T: Float>(
     a: &Tensor,
     b: &Tensor,
@@ -160,6 +197,7 @@ fn run<T: Float>(
     resolved: ResolvedKernel,
     epilogue: Epilogue<'_>,
     kernel: MatrixKernel<T>,
+    packing: Option<&PackingState>,
 ) -> Result<GemmOutcome> {
     let mut output = output_buffer::<T>(layout.output_len)?;
     let dtype = a.dtype().promote(b.dtype());
@@ -220,6 +258,7 @@ fn run<T: Float>(
         bias: bias_values,
         activation: epilogue.activation,
         kernel,
+        packing,
     };
     if report.worker_partitions == 1 {
         context.execute(0, &mut output)?;
@@ -275,6 +314,7 @@ struct WorkerContext<'a, T: Float> {
     bias: Option<&'a [T]>,
     activation: Activation,
     kernel: MatrixKernel<T>,
+    packing: Option<&'a PackingState>,
 }
 impl<T: Float> WorkerContext<'_, T> {
     fn execute(&self, start_row: usize, output: &mut [T]) -> Result<()> {
@@ -321,7 +361,7 @@ impl<T: Float> WorkerContext<'_, T> {
                 n: l.n,
                 k: l.k,
             };
-            (self.kernel)(a, b, c, dims, &self.config, self.resolved);
+            (self.kernel)(a, b, c, dims, &self.config, self.resolved, self.packing)?;
             apply_epilogue(c, l.n, self.bias, self.activation);
             done += count;
         }

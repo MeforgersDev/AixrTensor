@@ -1,0 +1,28 @@
+#version 450
+// Every invocation owns exactly one destination element. Scan the source
+// axis in ascending order; duplicate updates therefore add in the same
+// per-element order as a deterministic row-major CPU scatter-add.
+// No float atomics, synchronization between workgroups, or mutation of base.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Base { uint values[]; } base;
+layout(set=0,binding=1,std430) readonly buffer Indices { uint values[]; } indices;
+layout(set=0,binding=2,std430) readonly buffer Updates { float values[]; } updates;
+layout(set=0,binding=3,std430) writeonly buffer Out { uint values[]; } output_buffer;
+layout(set=0,binding=4,std430) readonly buffer Params { uint values[]; } p;
+void main() {
+    uint i=gl_GlobalInvocationID.x, count=p.values[0];
+    if(i>=count) return;
+    uint dest_width=p.values[1], update_width=p.values[2], inner=p.values[3];
+    uint outer=i/(dest_width*inner), axis=(i/inner)%dest_width, suffix=i%inner;
+    precise float acc=uintBitsToFloat(base.values[i]);
+    bool touched=false;
+    for(uint j=0u;j<update_width;++j) {
+        uint idx=(outer*update_width+j)*inner+suffix;
+        if(indices.values[idx]==axis) {
+            acc+=updates.values[idx];
+            touched=true;
+        }
+    }
+    // Preserve the exact untouched bits (including NaN payloads/signed zero).
+    output_buffer.values[i]=touched?floatBitsToUint(acc):base.values[i];
+}

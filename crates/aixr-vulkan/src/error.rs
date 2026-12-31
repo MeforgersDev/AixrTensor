@@ -23,6 +23,9 @@ pub enum Error {
     },
     InvalidShape(String),
     ForeignBuffer,
+    IndexOutOfBounds {
+        extent: usize,
+    },
     NonFinite {
         operation: &'static str,
     },
@@ -64,6 +67,7 @@ impl fmt::Display for Error {
             Self::AdapterUuidMismatch { index, expected, actual } => write!(f,"Vulkan adapter {index} UUID mismatch: expected {expected:02x?}, actual {actual:02x?}"),
             Self::InvalidShape(message) => write!(f,"invalid Vulkan operation shape: {message}"),
             Self::ForeignBuffer => write!(f,"buffer belongs to another Vulkan device context"),
+            Self::IndexOutOfBounds { extent } => write!(f,"Vulkan index exceeds axis extent {extent}"),
             Self::NonFinite { operation } => write!(f,"non-finite Vulkan value in {operation}"),
             Self::Overflow => write!(f,"Vulkan size or index arithmetic overflow"),
             Self::Limit{name,requested,maximum} => write!(f,"Vulkan {name} limit exceeded: requested {requested}, maximum {maximum}"),
