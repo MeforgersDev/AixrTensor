@@ -212,6 +212,16 @@ fn unsupported_native_cpu_variants_fail_vulkan_preflight_before_device_traffic()
             op: FloatUnary::Softplus,
         },
         Op::FloatPowI { exponent: 3 },
+        Op::FloatUnaryChain {
+            steps: vec![
+                FloatUnaryStep::Unary {
+                    op: FloatUnary::Sin,
+                },
+                FloatUnaryStep::Unary {
+                    op: FloatUnary::Cos,
+                },
+            ],
+        },
         Op::FloatAssertFinite,
     ] {
         let g = Graph {
@@ -231,6 +241,33 @@ fn unsupported_native_cpu_variants_fail_vulkan_preflight_before_device_traffic()
         assert!(validate(&g, &Limits::default()).is_ok());
         assert!(execute_vulkan(&g, &TensorSet::new(), &Limits::default(), &gpu, 4096).is_err());
     }
+    let qdq = Graph {
+        version: 1,
+        inputs: vec![
+            constant(
+                "x",
+                &[2],
+                Data::F32(vec![FloatScalar::Number(1.), FloatScalar::Number(2.)]),
+            ),
+            constant("scale", &[], Data::F32(vec![FloatScalar::Number(0.5)])),
+            constant("zero", &[], Data::U8(vec![128])),
+        ],
+        nodes: vec![
+            Node {
+                id: "q".into(),
+                inputs: vec!["x".into(), "scale".into(), "zero".into()],
+                op: Op::QuantizeLinearU8 { axis: None },
+            },
+            Node {
+                id: "dq".into(),
+                inputs: vec!["q".into(), "scale".into(), "zero".into()],
+                op: Op::DequantizeLinearU8 { axis: None },
+            },
+        ],
+        outputs: vec!["dq".into()],
+    };
+    assert!(validate(&qdq, &Limits::default()).is_ok());
+    assert!(execute_vulkan(&qdq, &TensorSet::new(), &Limits::default(), &gpu, 4096).is_err());
     assert_eq!(gpu.stats(), before, "rejected graph issued device traffic");
     assert_eq!(gpu.memory_usage().total.live_bytes, 0);
     println!(

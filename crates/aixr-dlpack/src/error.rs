@@ -54,6 +54,11 @@ impl From<aixr_core::Error> for Error {
         Self::new(kind, e.to_string())
     }
 }
+impl From<aixr_precision::PrecisionError> for Error {
+    fn from(e: aixr_precision::PrecisionError) -> Self {
+        Self::new(ErrorKind::Native, e.to_string())
+    }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) fn err(k: ErrorKind, s: &str) -> Error {
     Error::new(k, s)

@@ -65,19 +65,23 @@ Native graph and CLI additionally test unsupported preflight and no
 intermediate tensor downloads. Physical GPU and reference-runtime typed
 performance/ABI equivalence are **NOT_RUN**.
 
-## Deterministic native reductions
+## Deterministic native reductions and policy-safe workgroup trees
 
 `typed_reduce` selects one or all axes; `typed_reduce_axes` accepts an
 arbitrary validated axis set and optional retained singleton dimensions.
 I8/I16/I32/I64/U8/U16/U32/U64 Sum/Product/Min/Max and Bool All/Any execute entirely on the
-selected Vulkan device. Each invocation owns an output lane and visits
+selected Vulkan device. The ordered kernel owns an output lane and visits
 the selected input coordinates in increasing original row-major order,
-independent of the order in which axes were requested. Checked and
-saturating accumulation cannot be reassociated. Checked overflow at any
+independent of the order in which axes were requested. Checked sum/product
+and signed saturating arithmetic cannot be reassociated. Checked overflow at any
 intermediate step fails even if a later term could yield an in-range
 mathematical final value. Explicit `TypedReductionLimits` default to
 65,536 terms per lane and 16,777,216 total terms; a long serial lane is
-not silently sent to a CPU or reordered into a tree reduction.
+not silently sent to a CPU. A capability-gated 64-thread shared tree is
+selected for 128+ terms per lane only for wrapping arithmetic, unsigned
+saturating arithmetic and min/max/all/any (exact regrouping equivalence).
+The explicit preference API selects ordered or requires parallel dispatch;
+an invalid policy/adapter rejects required parallel execution.
 
 Empty axis set is a pure immutable alias, empty selected lanes use sum/any
 zero and product/all one, and min/max with a nonempty output reject an
@@ -90,9 +94,10 @@ status protocol; only checked sum/product request scalar status readback.
 
 - `typed_matmul` implements rank-one vector and matrix contraction, arbitrary
   right-aligned batch broadcasting and checked K-order product/add narrowing.
-  8/16/32-bit integer eligible matrices use a shared-memory 8x8 native tile with bounded
-  tails; other shapes use a scalar lane kernel. I64 uses a separate native
-  scalar lane shader (also used for U64). `validate_typed_matmul` constrains address products,
+  Eligible integer matrices use a shared-memory 8x8 native tile with bounded
+  tails; other shapes use a scalar lane kernel. I64/U64 feature-gated
+  native tiled and scalar paths also support explicit <=32-bit input→64-bit
+  accumulator/result via the accumulator API. `validate_typed_matmul` constrains address products,
   dispatch dimensions, per-lane and total scalar term visits before transfer.
   Not a tensor-core or physical GPU performance claim.
 - `typed_cast_integer` and `typed_truthy` implement I32/U8/I64 explicit
@@ -144,7 +149,7 @@ software adapter UUID; no physical hardware results are implied.
   destination shape, infallible value policy, and no retained alias or
   in-flight owner. Any retained view/clone, broadcast destination or
   checked-fallible policy selects a distinct output.
-- Typed integer arithmetic, ordered reduction, matmul and compare cover
+- Typed integer arithmetic, policy-aware reduction, matmul and compare cover
   the new direct native dtype paths; the six-dtype graph schema remains
   unchanged. Cross-width casts involving new widths and IEEE conversion
   use native shaderInt64; the small-width normal arithmetic module does

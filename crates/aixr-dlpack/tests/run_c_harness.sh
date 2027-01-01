@@ -13,8 +13,11 @@ if [ "$profile" = release ]; then
 else
     cargo build --locked --manifest-path "$root/Cargo.toml"
 fi
-"${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -I"$root/include" \
-    -isystem "$DLPACK_INCLUDE" "$root/tests/dlpack_harness.c" \
-    -L"$target/$profile" -Wl,-rpath,"$target/$profile" -laixr_dlpack \
-    -o "$target/dlpack-harness-$profile"
-"$target/dlpack-harness-$profile"
+for source in dlpack_harness w18_harness; do
+    # CFLAGS/LDFLAGS are optional native test instrumentation controls.
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror ${CFLAGS:-} -I"$root/include" \
+        -isystem "$DLPACK_INCLUDE" "$root/tests/$source.c" \
+        -L"$target/$profile" -Wl,-rpath,"$target/$profile" -laixr_dlpack ${LDFLAGS:-} \
+        -o "$target/$source-$profile"
+    "$target/$source-$profile"
+done

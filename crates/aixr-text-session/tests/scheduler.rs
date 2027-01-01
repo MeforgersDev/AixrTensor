@@ -70,7 +70,7 @@ fn real_nonzero_model_interleaved_matches_independent_solo_execution() {
     assert!(events >= 4);
     let usage = scheduler.usage().unwrap();
     assert_eq!(usage.running_sequences, 0);
-    let expected_cache = direct.iter().map(|s| s.cache_bytes().unwrap()).sum();
+    let expected_cache: usize = direct.iter().map(|s| s.cache_bytes().unwrap()).sum();
     assert_eq!(usage.live_cache_bytes, expected_cache);
     assert_eq!(usage.reserved_cache_bytes, (6 + 6 + 6 + 7) * 256);
     assert_eq!(usage.reserved_dot_terms, 3 * 94_080 + 109_984);
@@ -330,7 +330,10 @@ fn randomized_dynamic_admission_oracle() {
             assert_eq!(u.running_sequences, order.len());
             assert_eq!(
                 u.live_cache_bytes,
-                reference.values().map(|s| s.cache_bytes().unwrap()).sum()
+                reference
+                    .values()
+                    .map(|s| s.cache_bytes().unwrap())
+                    .sum::<usize>()
             );
             let mut reserve_cache = 0;
             let mut reserve_dot = 0;

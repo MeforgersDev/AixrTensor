@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "typed_word_arithmetic.glsl"
+#include "typed_small_storage.glsl"
+#include "typed_parallel_reduce_common.glsl"

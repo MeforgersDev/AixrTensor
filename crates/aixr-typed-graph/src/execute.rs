@@ -39,6 +39,25 @@ impl Value {
             Self::Bool(_) => DType::Bool,
         }
     }
+    fn storage_bytes(&self) -> Result<usize> {
+        Ok(match self {
+            Self::Float(t) => t.storage_bytes(),
+            Self::I32(t) => t.storage_bytes()?,
+            Self::I64(t) => t.storage_bytes()?,
+            Self::U8(t) => t.storage_bytes()?,
+            Self::Bool(t) => t.storage_bytes()?,
+        })
+    }
+    fn shares_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Float(a), Self::Float(b)) => a.shares_storage(b),
+            (Self::I32(a), Self::I32(b)) => a.shares_storage(b),
+            (Self::I64(a), Self::I64(b)) => a.shares_storage(b),
+            (Self::U8(a), Self::U8(b)) => a.shares_storage(b),
+            (Self::Bool(a), Self::Bool(b)) => a.shares_storage(b),
+            _ => false,
+        }
+    }
     fn read(shape: &[usize], d: &Data) -> Result<Self> {
         Ok(match d {
             Data::F32(v) => Self::Float(Tensor::from_f32(
@@ -426,6 +445,30 @@ fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
             }?)
         }
         FloatPowI { exponent } => Value::Float(ops::powi(floats(a)?, exponent)?),
+        FloatUnaryChain { ref steps } => {
+            use crate::{FloatUnary as U, FloatUnaryStep as S};
+            use ops::UnaryChainStep as N;
+            let native = steps
+                .iter()
+                .map(|step| match step {
+                    S::PowI { exponent } => N::PowI(*exponent),
+                    S::Unary { op } => match op {
+                        U::Neg => N::Neg,
+                        U::Abs => N::Abs,
+                        U::Exp => N::Exp,
+                        U::Log => N::Log,
+                        U::Sqrt => N::Sqrt,
+                        U::Relu => N::Relu,
+                        U::Sigmoid => N::Sigmoid,
+                        U::Tanh => N::Tanh,
+                        U::Sin => N::Sin,
+                        U::Cos => N::Cos,
+                        U::Softplus => N::Softplus,
+                    },
+                })
+                .collect::<Vec<_>>();
+            Value::Float(ops::unary_chain(floats(a)?, &native)?)
+        }
         FloatAssertFinite => {
             let x = floats(a)?;
             let invalid = x.first_non_finite();
@@ -437,6 +480,18 @@ fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
             a.clone()
         }
         Select => select(bools(a)?, args[1], args[2])?,
+        QuantizeLinearU8 { axis } => {
+            let (Value::U8(z), Value::Float(s)) = (args[2], args[1]) else {
+                return Err(mismatch());
+            };
+            Value::U8(crate::linear_quant::quantize(floats(a)?, s, z, axis)?)
+        }
+        DequantizeLinearU8 { axis } => {
+            let (Value::U8(q), Value::Float(s), Value::U8(z)) = (a, args[1], args[2]) else {
+                return Err(mismatch());
+            };
+            Value::Float(crate::linear_quant::dequantize(q, s, z, axis)?)
+        }
         FloatReduce { op, axis } => {
             let a = floats(a)?;
             let axes: Vec<_> = if let Some(i) = axis {
@@ -622,6 +677,61 @@ pub struct ExecutionReport {
     pub validated_scalar_work: u64,
     pub outputs: TensorSet,
 }
+/// Events emitted by the real native dispatcher. They count operations,
+/// not scalar FLOPs: a kernel that fails after visiting some of its lanes
+/// is attempted but not completed. A guard is an ordinary native node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeEvent {
+    Started {
+        node: String,
+    },
+    Completed {
+        node: String,
+        /// Observed payload backing; excludes temporary/internal allocator
+        /// work, capacity, metadata and RSS. Aliased views charge zero.
+        new_result_backing: bool,
+        new_result_storage_bytes: usize,
+    },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExecutionProgress {
+    pub events: Vec<NodeEvent>,
+    pub attempted_nodes: usize,
+    pub completed_nodes: usize,
+}
+
+/// Unlike a successful report, a failed attempt never contains outputs.
+/// Input validation, dispatch, guard and output failures retain the exact
+/// operation-level progress observed at the native executor boundary.
+#[derive(Debug)]
+pub struct ObservedExecution {
+    pub result: Result<ExecutionReport>,
+    pub progress: ExecutionProgress,
+}
+
+pub fn execute_observed(g: &ValidatedGraph, external: &TensorSet) -> ObservedExecution {
+    let mut progress = ExecutionProgress::default();
+    let result = validate_external(g, external, None).and_then(|()| {
+        let events = g
+            .order
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| bad("event count overflow"))?;
+        progress
+            .events
+            .try_reserve_exact(events)
+            .map_err(|_| bad("execution event allocation failed"))?;
+        execute_checked_observed(g, external, None, &mut |event| {
+            match event {
+                NodeEvent::Started { .. } => progress.attempted_nodes += 1,
+                NodeEvent::Completed { .. } => progress.completed_nodes += 1,
+            }
+            progress.events.push(event);
+        })
+    });
+    ObservedExecution { result, progress }
+}
 pub fn execute(g: &Graph, external: &TensorSet, l: &Limits) -> Result<ExecutionReport> {
     execute_validated(&crate::validate(g, l)?, external)
 }
@@ -678,6 +788,22 @@ pub(crate) fn execute_checked(
     external: &TensorSet,
     cancel: Option<&aixr_cpu_executor::CancellationToken>,
 ) -> Result<ExecutionReport> {
+    execute_checked_impl(g, external, cancel, None)
+}
+fn execute_checked_observed(
+    g: &ValidatedGraph,
+    external: &TensorSet,
+    cancel: Option<&aixr_cpu_executor::CancellationToken>,
+    observe: &mut dyn FnMut(NodeEvent),
+) -> Result<ExecutionReport> {
+    execute_checked_impl(g, external, cancel, Some(observe))
+}
+fn execute_checked_impl(
+    g: &ValidatedGraph,
+    external: &TensorSet,
+    cancel: Option<&aixr_cpu_executor::CancellationToken>,
+    observe: Option<&mut dyn FnMut(NodeEvent)>,
+) -> Result<ExecutionReport> {
     checkpoint(cancel)?;
     let mut values = BTreeMap::new();
     for inp in &g.graph.inputs {
@@ -693,7 +819,7 @@ pub(crate) fn execute_checked(
         };
         values.insert(inp.id.clone(), Value::read(&meta.shape, data)?);
     }
-    run_nodes(g, &mut values, cancel)?;
+    run_nodes(g, &mut values, cancel, observe)?;
     let mut outputs = TensorSet::new();
     for id in &g.graph.outputs {
         checkpoint(cancel)?;
@@ -714,11 +840,15 @@ fn run_nodes(
     g: &ValidatedGraph,
     values: &mut BTreeMap<String, Value>,
     cancel: Option<&aixr_cpu_executor::CancellationToken>,
+    mut observe: Option<&mut dyn FnMut(NodeEvent)>,
 ) -> Result<()> {
     for &i in &g.order {
         checkpoint(cancel)?;
         let n = &g.graph.nodes[i];
         let args: Vec<_> = n.inputs.iter().map(|id| &values[id]).collect();
+        if let Some(f) = observe.as_deref_mut() {
+            f(NodeEvent::Started { node: n.id.clone() });
+        }
         let out = dispatch(&n.op, &args).map_err(|e| bad(format!("node {}: {e}", n.id)))?;
         checkpoint(cancel)?;
         let v = &g.values[&n.id];
@@ -726,6 +856,19 @@ fn run_nodes(
             return Err(bad(
                 "native dispatch result differs from validated metadata",
             ));
+        }
+        if let Some(f) = observe.as_deref_mut() {
+            let new_result_backing = !args.iter().any(|a| out.shares_storage(a));
+            let new_result_storage_bytes = if new_result_backing {
+                out.storage_bytes()?
+            } else {
+                0
+            };
+            f(NodeEvent::Completed {
+                node: n.id.clone(),
+                new_result_backing,
+                new_result_storage_bytes,
+            });
         }
         values.insert(n.id.clone(), out);
     }
@@ -779,7 +922,7 @@ pub fn execute_binary_validated(
         };
         values.insert(inp.id.clone(), value);
     }
-    run_nodes(g, &mut values, None)?;
+    run_nodes(g, &mut values, None, None)?;
     g.graph
         .outputs
         .iter()

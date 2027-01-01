@@ -9,7 +9,10 @@ mod matmul;
 mod reduction;
 mod scatter;
 pub use layout::{GpuTypedView, TypedLayout, TypedViewDescriptor};
-pub use reduction::{TypedReduction, TypedReductionLimits};
+pub use matmul::{TypedMatmulAccumulator, TypedMatmulAlgorithm};
+pub use reduction::{
+    TypedReduction, TypedReductionAlgorithm, TypedReductionLimits, TypedReductionPreference,
+};
 pub use scatter::TypedScatter;
 pub const MAX_TYPED_RANK: usize = 16;
 
@@ -391,12 +394,12 @@ fn aligned_strides(input: &[usize], output: &[usize]) -> Result<Vec<u32>> {
     }
     Ok(result)
 }
-struct WordPlan {
-    kernel: Kernel,
-    shape: Vec<usize>,
-    elements: usize,
-    params: Vec<u32>,
-    groups: [u32; 3],
+pub(super) struct WordPlan {
+    pub(super) kernel: Kernel,
+    pub(super) shape: Vec<usize>,
+    pub(super) elements: usize,
+    pub(super) params: Vec<u32>,
+    pub(super) groups: [u32; 3],
 }
 impl WordPlan {
     fn packed_word_owned(&mut self, dtype: TypedDType) {
@@ -991,8 +994,13 @@ impl VulkanBackend {
                 "typed plan shape changed after validation".into(),
             ));
         }
-        if matches!(plan.kernel, Kernel::TypedI64 | Kernel::TypedScatter)
-            && !self.info().shader_int64
+        if matches!(
+            plan.kernel,
+            Kernel::TypedI64
+                | Kernel::TypedScatter
+                | Kernel::TypedParallelReduce64
+                | Kernel::TypedTiledMatmul64
+        ) && !self.info().shader_int64
         {
             return Err(Error::Unsupported(
                 "native I64 requires advertised shaderInt64".into(),

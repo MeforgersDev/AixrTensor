@@ -1,6 +1,6 @@
-//! Native typed reductions with exact sequential per-lane accumulation.
-//! Distinct output lanes execute in parallel, while each lane observes
-//! selected input coordinates in canonical logical row-major order.
+//! Policy-aware native typed reductions. The ordered algorithm observes
+//! selected terms in canonical logical row-major order. A workgroup tree
+//! is permitted only where regrouping is exactly equivalent.
 use super::*;
 
 #[repr(u32)]
@@ -29,6 +29,44 @@ impl TypedReduction {
 pub struct TypedReductionLimits {
     pub max_terms_per_lane: u64,
     pub max_total_terms: u64,
+}
+
+/// An explicit comparison/control point: require a parallel tree rather
+/// than silently execute an order-dependent reduction through one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedReductionPreference {
+    Auto,
+    Ordered,
+    RequireParallel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedReductionAlgorithm {
+    IdentityAlias,
+    EmptyOutput,
+    Ordered,
+    ParallelTree,
+}
+
+/// Reassociation is proven only for the listed algebraic domains. Checked
+/// arithmetic observes intermediate overflow, so arbitrary cancellation or
+/// zero factors cannot erase an earlier failure. Signed saturation is
+/// generally non-associative. Unsigned saturation is exact: a cap at UMAX
+/// commutes with subsequent nonnegative sums and products (including
+/// multiplication by zero). Modulo 2^w addition and multiplication form
+/// associative operations, and extrema/logical folds are associative.
+fn tree_equivalent(dtype: TypedDType, op: TypedReduction, policy: TypedOverflow) -> bool {
+    if !op.allowed(dtype) {
+        return false;
+    }
+    if !op.may_overflow() || policy == TypedOverflow::Wrapping {
+        return true;
+    }
+    policy == TypedOverflow::Saturating
+        && matches!(
+            dtype,
+            TypedDType::U8 | TypedDType::U16 | TypedDType::U32 | TypedDType::U64
+        )
 }
 impl Default for TypedReductionLimits {
     fn default() -> Self {
@@ -196,9 +234,95 @@ impl ReductionPlan {
         }
         Ok(())
     }
+
+    fn select_algorithm(
+        &mut self,
+        gpu: &VulkanBackend,
+        dtype: TypedDType,
+        op: TypedReduction,
+        policy: TypedOverflow,
+        preference: TypedReductionPreference,
+    ) -> Result<TypedReductionAlgorithm> {
+        if self.identity_alias {
+            return Ok(TypedReductionAlgorithm::IdentityAlias);
+        }
+        if self.word.elements == 0 {
+            return Ok(TypedReductionAlgorithm::EmptyOutput);
+        }
+        let equivalent = tree_equivalent(dtype, op, policy);
+        let groups = [self.word.elements as u32, 1, 1];
+        let kernel = if dtype.is_wide() {
+            Kernel::TypedParallelReduce64
+        } else {
+            Kernel::TypedParallelReduce
+        };
+        let capable = gpu.info().max_compute_shared_memory_size
+            >= if dtype.is_wide() { 512 } else { 256 }
+            && gpu.info().max_compute_work_group_invocations >= 64
+            && gpu.info().max_compute_work_group_size[0] >= 64
+            && check_dispatch(groups, gpu.info().max_compute_work_group_count).is_ok()
+            && kernel.check_descriptor_limits(&gpu.ctx).is_ok();
+        let parallel = equivalent
+            && capable
+            && (preference == TypedReductionPreference::RequireParallel
+                || (preference == TypedReductionPreference::Auto && self.terms_per_lane >= 128));
+        if parallel {
+            self.word.kernel = kernel;
+            self.word.groups = groups;
+            // Both workgroup modules share the same six-word header even
+            // when the ordered I64 module uses its special op selector.
+            let rank = self.word.params[5];
+            self.word.params[..6].copy_from_slice(&[
+                self.word.elements as u32,
+                self.terms_per_lane,
+                op as u32,
+                policy as u32,
+                dtype as u32,
+                rank,
+            ]);
+            Ok(TypedReductionAlgorithm::ParallelTree)
+        } else if preference == TypedReductionPreference::RequireParallel {
+            Err(Error::Unsupported(
+                if equivalent {
+                    "typed reduction workgroup tree unavailable on this adapter"
+                } else {
+                    "typed reduction policy does not permit reassociation"
+                }
+                .into(),
+            ))
+        } else {
+            Ok(TypedReductionAlgorithm::Ordered)
+        }
+    }
 }
 
 impl VulkanBackend {
+    // Same validated shader path used by synchronous and native-fence DAGs.
+    pub(in crate::backend) fn typed_fence_reduce_plan(
+        &self,
+        shape: &[usize],
+        dtype: TypedDType,
+        axes: &[usize],
+        keepdim: bool,
+        op: TypedReduction,
+        policy: TypedOverflow,
+    ) -> Result<(WordPlan, bool)> {
+        let mut plan = ReductionPlan::new(
+            shape,
+            dtype,
+            axes,
+            keepdim,
+            op,
+            policy,
+            TypedReductionLimits::default(),
+        )?;
+        plan.device_check(self, shape, dtype)?;
+        plan.select_algorithm(self, dtype, op, policy, TypedReductionPreference::Auto)?;
+        let validate =
+            plan.terms_per_lane != 0 && op.may_overflow() && policy == TypedOverflow::Checked;
+        Ok((plan.word, validate))
+    }
+
     /// Preflight reduction metadata and explicitly limited scalar term visits
     /// without allocating, uploading, or executing any input. Returns the
     /// checked output shape and exact planned logical term visit count.
@@ -225,9 +349,9 @@ impl VulkanBackend {
     }
 
     /// Native integer Sum/Product/Min/Max and Bool All/Any over a checked
-    /// set of axes. Output lanes run in parallel, terms within each lane
-    /// follow increasing original logical row-major input coordinates.
-    /// In particular, checked/saturating arithmetic is never reassociated.
+    /// set of axes. The default auto selector uses workgroup trees only
+    /// where exact policy equivalence is proven. Other cases retain serial
+    /// per-lane order.
     /// Empty axes are an immutable alias. Empty reduced lanes have sum/any
     /// identity zero, product/all identity one, and no min/max identity.
     pub fn typed_reduce_axes(
@@ -239,8 +363,33 @@ impl VulkanBackend {
         policy: TypedOverflow,
         limits: TypedReductionLimits,
     ) -> Result<GpuTypedTensor> {
+        self.typed_reduce_axes_with_preference(
+            input,
+            axes,
+            keepdim,
+            op,
+            policy,
+            limits,
+            TypedReductionPreference::Auto,
+        )
+        .map(|(value, _)| value)
+    }
+
+    /// Returns the algorithm actually selected, with ordered and required
+    /// parallel paths available for same-input correctness/performance tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn typed_reduce_axes_with_preference(
+        &self,
+        input: &GpuTypedTensor,
+        axes: &[usize],
+        keepdim: bool,
+        op: TypedReduction,
+        policy: TypedOverflow,
+        limits: TypedReductionLimits,
+        preference: TypedReductionPreference,
+    ) -> Result<(GpuTypedTensor, TypedReductionAlgorithm)> {
         self.typed_check(input)?;
-        let plan = ReductionPlan::new(
+        let mut plan = ReductionPlan::new(
             input.shape(),
             input.dtype,
             axes,
@@ -250,12 +399,16 @@ impl VulkanBackend {
             limits,
         )?;
         plan.device_check(self, input.shape(), input.dtype)?;
+        let algorithm = plan.select_algorithm(self, input.dtype, op, policy, preference)?;
         if plan.identity_alias {
-            return Ok(input.clone());
+            return Ok((input.clone(), algorithm));
         }
         let check_status =
             plan.terms_per_lane != 0 && op.may_overflow() && policy == TypedOverflow::Checked;
-        self.dispatch_typed(input, input, input.dtype, plan.word, check_status)
+        Ok((
+            self.dispatch_typed(input, input, input.dtype, plan.word, check_status)?,
+            algorithm,
+        ))
     }
 
     /// Reduce a single axis or all axes (None) using the same deterministic

@@ -211,3 +211,14 @@ are necessary for the interim half-index milestone. These are overlapping
 engineering acceptance entries, not hours or total competitor parity.
 See [W17 milestone](MILESTONE_17.md) and linked per-row technical evidence.
 The denominator and original criteria have not changed.
+
+## W18 qualification: interim half-index milestone exceeded
+
+The frozen W15 [qualification record](competitive-audit/qualification.json)
+now records 97 newly satisfied bounded rows and 857 accumulated points
+of the original 1,354 open points (63.3%). W18 adds 28 entries / 227
+points. The half-index milestone (677) is exceeded by 180 points;
+34 open entries / 497 points remain. This is a relative engineering
+acceptance index, not measured work-hours or a claim of competitor
+feature equivalence. Original catalog and acceptance criteria are unchanged.
+See [W18 native conformance](MILESTONE_18.md) and per-entry evidence.

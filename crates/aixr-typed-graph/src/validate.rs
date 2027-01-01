@@ -110,6 +110,8 @@ fn arity(op: &Op) -> usize {
         | GatherAxis { .. }
         | GatherNd { .. } => 2,
         Select
+        | QuantizeLinearU8 { .. }
+        | DequantizeLinearU8 { .. }
         | IntegerScatterAdd { .. }
         | FloatScatterAdd { .. }
         | ScatterSet { .. }
@@ -220,6 +222,37 @@ fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
                 broadcast(&broadcast(&a.shape, &b.shape)?, &c.shape)?,
                 b.dtype,
             )
+        }
+        QuantizeLinearU8 { axis } | DequantizeLinearU8 { axis } => {
+            let scale = args[1];
+            let zero = args[2];
+            if !scale.dtype.is_float() || zero.dtype != DType::U8 || scale.shape != zero.shape {
+                return Err(bad(
+                    "linear quantization scale/zero-point dtype or shape mismatch",
+                ));
+            }
+            let quant = matches!(op, QuantizeLinearU8 { .. });
+            if (quant && dt != scale.dtype) || (!quant && dt != DType::U8) {
+                return Err(bad("linear quantization input dtype mismatch"));
+            }
+            if let Some(axis) = axis {
+                if *axis >= a.shape.len() || scale.shape != [a.shape[*axis]] {
+                    return Err(bad("linear quantization channel geometry mismatch"));
+                }
+            } else if !scale.shape.is_empty() {
+                return Err(bad(
+                    "per-tensor linear quantization requires scalar parameters",
+                ));
+            }
+            (a.shape.clone(), if quant { DType::U8 } else { scale.dtype })
+        }
+        FloatUnaryChain { steps } => {
+            if !dt.is_float() || !(2..=aixr_core::ops::MAX_UNARY_CHAIN_STEPS).contains(&steps.len())
+                || steps.iter().any(|s| matches!(s, crate::FloatUnaryStep::PowI {exponent} if !(-1025..=1024).contains(exponent)))
+            {
+                return Err(bad("invalid native floating unary chain shape/dtype/steps"));
+            }
+            (a.shape.clone(), dt)
         }
         FloatPowI { exponent } => {
             if !dt.is_float() || !(-1025..=1024).contains(exponent) {

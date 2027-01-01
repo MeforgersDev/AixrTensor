@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod binary;
 mod execute;
+mod linear_quant;
 pub use binary::{decode_binary, encode_binary, BinaryLiteral, BinaryTensorSet};
 mod schema;
 mod session;
@@ -22,7 +23,8 @@ pub use native_fence::{
 };
 mod work;
 pub use execute::{
-    execute, execute_binary, execute_binary_validated, execute_validated, ExecutionReport,
+    execute, execute_binary, execute_binary_validated, execute_observed, execute_validated,
+    ExecutionProgress, ExecutionReport, NodeEvent, ObservedExecution,
 };
 pub use schema::*;
 use std::fmt;

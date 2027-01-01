@@ -646,7 +646,7 @@ impl SignedFenceExecution {
             },
         ))
     }
-    /// Native rank-2 tiled I32/scalar I64 kernel. Other matmul rank contracts
+    /// Native rank-2 capability-gated tiled I32/I64 kernel. Other matmul rank contracts
     /// are rejected before issue by the graph preflight.
     pub fn matmul(
         &mut self,
@@ -661,35 +661,16 @@ impl SignedFenceExecution {
                 "signed fence matmul requires equal dtype rank-2".into(),
             ));
         }
-        let (shape, _) = self.backend.validate_typed_matmul(
-            &x.shape,
-            &y.shape,
-            x.dtype.typed(),
-            TypedReductionLimits::default(),
-        )?;
-        let n = checked_shape(&shape)?.0;
-        let (m, k, col) = (x.shape[0] as u32, x.shape[1] as u32, y.shape[1] as u32);
-        let tiled = x.dtype == SignedFenceDType::I32;
+        let (word, validate) =
+            self.backend
+                .typed_fence_matmul_plan(&x.shape, &y.shape, x.dtype.typed(), policy)?;
         let plan = Plan {
             dtype: x.dtype,
-            shape,
-            params: vec![
-                n as u32,
-                if tiled { 24 } else { 20 },
-                policy as u32,
-                x.dtype.typed() as u32,
-                0,
-                m,
-                col,
-                k,
-            ],
-            groups: if tiled {
-                [groups_for(col, 8), groups_for(m, 8), 1]
-            } else {
-                [groups_for(n as u32, 64), 1, 1]
-            },
-            kernel: x.dtype.kernel(),
-            validate: policy == TypedOverflow::Checked,
+            shape: word.shape,
+            params: word.params,
+            groups: word.groups,
+            kernel: word.kernel,
+            validate,
         };
         self.dispatch([x, y], plan, &[a, b])
     }
@@ -702,59 +683,24 @@ impl SignedFenceExecution {
         policy: TypedOverflow,
     ) -> Result<SignedFenceEvent> {
         let x = self.value(a)?;
-        let (shape, terms) = self.backend.validate_typed_reduction(
+        let (word, validate) = self.backend.typed_fence_reduce_plan(
             &x.shape,
             x.dtype.typed(),
             axes,
             keepdim,
             op,
-            TypedReductionLimits::default(),
+            policy,
         )?;
         if axes.is_empty() {
-            return self.reshape(a, &shape);
-        }
-        let n = checked_shape(&shape)?.0;
-        let width = if n == 0 {
-            0
-        } else {
-            u32::try_from(terms / n as u64).map_err(|_| Error::Overflow)?
-        };
-        let (_, strides) = checked_shape(&x.shape)?;
-        let wide = x.dtype == SignedFenceDType::I64;
-        let mut params = if wide {
-            vec![
-                n as u32,
-                26,
-                width,
-                op as u32,
-                policy as u32,
-                x.shape.len() as u32,
-            ]
-        } else {
-            vec![
-                n as u32,
-                width,
-                op as u32,
-                policy as u32,
-                x.dtype.typed() as u32,
-                x.shape.len() as u32,
-            ]
-        };
-        for i in (0..x.shape.len()).rev() {
-            params.extend([x.shape[i] as u32, strides[i], u32::from(axes.contains(&i))]);
+            return self.reshape(a, &word.shape);
         }
         let plan = Plan {
             dtype: x.dtype,
-            shape,
-            params,
-            groups: [groups_for(n as u32, 64), 1, 1],
-            kernel: if wide {
-                Kernel::TypedI64
-            } else {
-                Kernel::TypedReduce
-            },
-            validate: policy == TypedOverflow::Checked
-                && matches!(op, TypedReduction::Sum | TypedReduction::Product),
+            shape: word.shape,
+            params: word.params,
+            groups: word.groups,
+            kernel: word.kernel,
+            validate,
         };
         self.dispatch([x.clone(), x], plan, &[a])
     }

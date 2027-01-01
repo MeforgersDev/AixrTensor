@@ -264,16 +264,12 @@ fn convert(
                 noop,
             )?;
             let out = reduced_shape(&a.shape, &axes, keepdim)?;
-            // ONNX defines identity values for empty min/max, whereas native
-            // min/max fail on nonempty outputs with empty reduction lanes.
-            // Mean over empty lanes is undefined. Reject these explicit
-            // unsupported cases rather than manufacture a result.
-            if matches!(op, Mean | Max | Min)
-                && !out.contains(&0)
-                && axes.iter().any(|&d| a.shape[d] == 0)
-            {
+            // Mean over empty lanes is undefined. ONNX extrema have defined
+            // identities; the outer lowering materializes a bounded constant
+            // for those lanes instead of invoking the native strict extrema.
+            if op == Mean && !out.contains(&0) && axes.iter().any(|&d| a.shape[d] == 0) {
                 return Err(invalid(
-                    "empty reduction lane is unsupported for ReduceMean/Max/Min",
+                    "empty reduction lane is unsupported for ReduceMean",
                 ));
             }
             attrs.axes = Some(axes);
@@ -616,7 +612,7 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
             return Err(invalid("expanded ONNX nodes exceed limit"));
         }
         for op in expanded {
-            let (native, spec) = convert(
+            let (mut native, spec) = convert(
                 op,
                 &specs,
                 &constants,
@@ -629,6 +625,53 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
                 .ok_or_else(|| invalid("logical element count overflow"))?;
             if total > limits.max_total_elements {
                 return Err(invalid("logical element budget exceeded"));
+            }
+            let empty_extrema = matches!(native.op, Operation::Max | Operation::Min)
+                && !spec.shape.contains(&0)
+                && native.attrs.axes.as_ref().is_some_and(|axes| {
+                    let source = &specs[&native.inputs[0]].shape;
+                    axes.iter().any(|&d| source[d] == 0)
+                });
+            if empty_extrema {
+                if graph
+                    .inputs
+                    .len()
+                    .checked_add(constants.len())
+                    .is_none_or(|n| n >= limits.max_inputs)
+                {
+                    return Err(invalid("empty extrema identity exceeds graph input budget"));
+                }
+                let value = if native.op == Operation::Min {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let scalar = fresh_id(&mut reserved, &mut serial)?;
+                total = total
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("logical element count overflow"))?;
+                if total > limits.max_total_elements {
+                    return Err(invalid("empty extrema identity logical budget exceeded"));
+                }
+                specs.insert(
+                    scalar.clone(),
+                    Spec {
+                        shape: vec![],
+                        dtype: spec.dtype,
+                    },
+                );
+                graph.inputs.push(Input {
+                    id: scalar.clone(),
+                    shape: vec![],
+                    dtype: spec.dtype,
+                    data: Some(vec![Scalar::from_value(value)]),
+                });
+                native.op = Operation::BroadcastTo;
+                native.inputs = vec![scalar];
+                native.attrs = Attributes {
+                    shape: Some(spec.shape.clone()),
+                    ..Default::default()
+                };
             }
             specs.insert(native.id.clone(), spec);
             graph.nodes.push(native);

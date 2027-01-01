@@ -16,7 +16,8 @@ pub use convolution::{avg_pool2d, conv2d, max_pool2d, Conv2dOptions, Pool2dOptio
 pub use indexing::{concat, gather, index_select, scatter_add, stack};
 pub use math::{
     abs, add, clamp, cos, div, equal, exp, greater, log, matmul, maximum, minimum, mul, neg, powi,
-    relu, sigmoid, silu, sin, softplus, sqrt, sub, tanh,
+    relu, sigmoid, silu, sin, softplus, sqrt, sub, tanh, unary_chain, UnaryChainStep,
+    MAX_UNARY_CHAIN_STEPS,
 };
 pub use norm::{layer_norm, rms_norm};
 pub use reduction::{log_softmax, logsumexp, max, mean, min, softmax, sum};

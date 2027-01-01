@@ -682,8 +682,8 @@ fn native_u8_broadcast_bool_canonical_and_invalid_byte_cleanup() {
 #[test]
 fn typed_descriptor_rejections_and_legacy_float_api_contract() {
     for bad in [
-        dtype(K_DL_INT, 16),
-        dtype(K_DL_UINT, 32),
+        dtype(K_DL_INT, 4),
+        dtype(K_DL_UINT, 128),
         dtype(K_DL_BOOL, 1),
         DLDataType {
             code: K_DL_INT,

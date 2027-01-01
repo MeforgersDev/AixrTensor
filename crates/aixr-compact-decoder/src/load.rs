@@ -171,6 +171,7 @@ enum Dialect {
     Custom,
     CustomText,
     Llama,
+    LlamaHf,
     Qwen2,
     Qwen3,
     Gemma,
@@ -220,6 +221,13 @@ pub fn load_shards<'a>(
     };
     load_parsed(g, hash.finalize().into(), limits, dialect)
 }
+pub fn load_llama_safetensors<'a>(
+    source: &'a aixr_model_loader::safetensors::LlamaSafeModel<'_>,
+    limits: &Limits,
+) -> Result<Model<'a>> {
+    let index = source.borrowed_index(&limits.loader)?;
+    load_parsed(index, source.fingerprint(), limits, Dialect::LlamaHf)
+}
 fn load_parsed<'a>(
     g: Gguf<'a>,
     fingerprint: [u8; 32],
@@ -228,10 +236,12 @@ fn load_parsed<'a>(
 ) -> Result<Model<'a>> {
     let (c, shapes, tied_output, hd) = if matches!(
         dialect,
-        Dialect::Llama | Dialect::Qwen2 | Dialect::Qwen3 | Dialect::Gemma
+        Dialect::Llama | Dialect::LlamaHf | Dialect::Qwen2 | Dialect::Qwen3 | Dialect::Gemma
     ) {
         let layout = match dialect {
-            Dialect::Llama => aixr_model_loader::llama_layout(&g, &limits.loader)?,
+            Dialect::Llama | Dialect::LlamaHf => {
+                aixr_model_loader::llama_layout(&g, &limits.loader)?
+            }
             Dialect::Qwen2 => aixr_model_loader::qwen2_layout(&g, &limits.loader)?,
             Dialect::Qwen3 => aixr_model_loader::qwen3_layout(&g, &limits.loader)?,
             Dialect::Gemma => aixr_model_loader::gemma_layout(&g, &limits.loader)?,
@@ -396,7 +406,10 @@ fn load_parsed<'a>(
         output,
         frequencies,
         output_bias: read_bias("output.bias")?,
-        split_half_rope: matches!(dialect, Dialect::Qwen2 | Dialect::Qwen3 | Dialect::Gemma),
+        split_half_rope: matches!(
+            dialect,
+            Dialect::LlamaHf | Dialect::Qwen2 | Dialect::Qwen3 | Dialect::Gemma
+        ),
         head_dim: hd,
         gemma: dialect == Dialect::Gemma,
         gemma_fp16_gelu: false,

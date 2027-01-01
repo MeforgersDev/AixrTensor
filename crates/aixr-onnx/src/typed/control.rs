@@ -31,10 +31,21 @@ pub struct RegionTrace {
     pub else_branches: u64,
     pub loop_iterations: u64,
 }
+/// Optimizations performed while constructing this region SSA plan. These
+/// are compile-time counts, not measured runtime stage reductions; a nested
+/// region in an untaken branch can still be validated and analyzed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RegionOptimizationTrace {
+    pub scalar_predicates_folded: u64,
+    pub known_if_regions_pruned: u64,
+    pub duplicate_scalar_predicates_eliminated: u64,
+    pub zero_iteration_loops_eliminated: u64,
+}
 #[derive(Debug)]
 pub struct RegionReport {
     pub outputs: BinaryTensorSet,
     pub trace: RegionTrace,
+    pub optimization: RegionOptimizationTrace,
     pub validated_worst_case_stages: u64,
     pub validated_worst_case_scalar_work: u64,
     /// Conservative sum of logical byte admissions across all compiled
@@ -171,6 +182,20 @@ impl Scope {
         self.constants.insert(id, Arc::new(lit));
         Ok(())
     }
+    fn bool_constant(&self, id: &str) -> Option<bool> {
+        let lit = self.constants.get(id)?;
+        match &lit.data {
+            Data::Bool(v) if lit.shape.is_empty() && v.len() == 1 => Some(v[0]),
+            _ => None,
+        }
+    }
+    fn i64_constant(&self, id: &str) -> Option<i64> {
+        let lit = self.constants.get(id)?;
+        match &lit.data {
+            Data::I64(v) if lit.shape.is_empty() && v.len() == 1 => Some(v[0]),
+            _ => None,
+        }
+    }
 }
 struct Plan {
     scope: Scope,
@@ -189,6 +214,15 @@ enum Step {
         cond: String,
         then: Box<Plan>,
         otherwise: Box<Plan>,
+        output: String,
+    },
+    KnownIf {
+        take_then: bool,
+        branch: Box<Plan>,
+        output: String,
+    },
+    Alias {
+        source: String,
         output: String,
     },
     Loop {
@@ -252,6 +286,34 @@ fn info_cost(meta: &ValueInfo) -> Cost {
         bytes: meta.logical_bytes,
     }
 }
+struct Optimization {
+    enabled: bool,
+    trace: RegionOptimizationTrace,
+}
+type PredicateKey = (String, Vec<String>);
+/// Speculation and reuse are limited to immutable, scalar, total Boolean
+/// expressions. In particular Div, Gather, casts and user-visible checks
+/// are not eligible even when operands are constants. The regional verifier
+/// still shape-checks all branches and all source stages before pruning.
+fn predicate_key(node: &Node, output: &ValueInfo) -> Option<PredicateKey> {
+    (output.shape.is_empty()
+        && output.dtype == DType::Bool
+        && node.attrs.is_empty()
+        && matches!(
+            node.op.as_str(),
+            "Identity"
+                | "Not"
+                | "And"
+                | "Or"
+                | "Xor"
+                | "Equal"
+                | "Greater"
+                | "Less"
+                | "GreaterOrEqual"
+                | "LessOrEqual"
+        ))
+    .then(|| (node.op.clone(), node.inputs.clone()))
+}
 fn compile(
     m: &Model,
     inherited: &Scope,
@@ -259,6 +321,7 @@ fn compile(
     limits: &Limits,
     region: &RegionLimits,
     depth: usize,
+    opt: &mut Optimization,
 ) -> Result<Plan> {
     if depth > region.max_depth || m.inputs.len() != parameters.len() {
         return Err(invalid("regional input arity/depth mismatch"));
@@ -288,6 +351,9 @@ fn compile(
         cost: initial_cost,
     };
     let mut bindings = BTreeMap::new();
+    // SSA identifiers cannot be redefined; this table is scoped to one
+    // region invocation. No sharing across branches or loop iterations.
+    let mut predicates = BTreeMap::<PredicateKey, String>::new();
     for (d, meta) in m.inputs.iter().zip(parameters) {
         declare(d, meta, &mut bindings, &BTreeMap::new())?;
         p.scope.value(d.name.clone(), meta.clone())?;
@@ -318,20 +384,41 @@ fn compile(
                 {
                     return Err(invalid("bounded If requires two single-output lexical capture branches, no extra attrs/inputs"));
                 }
-                let t = compile(&t, &p.scope, &[], limits, region, depth + 1)?;
-                let f = compile(&f, &p.scope, &[], limits, region, depth + 1)?;
+                let t = compile(&t, &p.scope, &[], limits, region, depth + 1, opt)?;
+                let f = compile(&f, &p.scope, &[], limits, region, depth + 1, opt)?;
                 let info = output_meta(&t, 0)?;
                 if info != output_meta(&f, 0)? {
                     return Err(invalid("If branch output dtype/shape mismatch"));
                 }
                 p.cost = p.cost.plus(t.cost)?.plus(f.cost)?.plus(info_cost(&info))?;
                 p.scope.value(n.output.clone(), info)?;
-                p.steps.push(Step::If {
-                    cond: n.inputs[0].clone(),
-                    then: Box::new(t),
-                    otherwise: Box::new(f),
-                    output: n.output,
-                });
+                if let Some(take_then) = opt
+                    .enabled
+                    .then(|| p.scope.bool_constant(&n.inputs[0]))
+                    .flatten()
+                {
+                    let branch = if take_then { t } else { f };
+                    // The branch still runs (unless it has no work), even
+                    // if it yields a known value. Hidden checked producer
+                    // failures must remain observable when selected.
+                    if let Some(lit) = branch.scope.constants.get(&branch.outputs[0]) {
+                        p.scope.constants.insert(n.output.clone(), lit.clone());
+                    }
+                    opt.trace.known_if_regions_pruned =
+                        checked_u64(opt.trace.known_if_regions_pruned, 1)?;
+                    p.steps.push(Step::KnownIf {
+                        take_then,
+                        branch: Box::new(branch),
+                        output: n.output,
+                    });
+                } else {
+                    p.steps.push(Step::If {
+                        cond: n.inputs[0].clone(),
+                        then: Box::new(t),
+                        otherwise: Box::new(f),
+                        output: n.output,
+                    });
+                }
             }
             "Loop" => {
                 Compiler::arity(n, 3, 3)?;
@@ -359,6 +446,7 @@ fn compile(
                     limits,
                     region,
                     depth + 1,
+                    opt,
                 )?;
                 scalar(&output_meta(&body, 0)?, DType::Bool)?;
                 if output_meta(&body, 1)? != init {
@@ -369,14 +457,37 @@ fn compile(
                     .plus(body.cost.repeats(region.max_loop_iterations)?)?
                     .plus(info_cost(&init))?;
                 p.scope.value(n.output.clone(), init)?;
-                p.steps.push(Step::Loop {
-                    trip: n.inputs[0].clone(),
-                    cond: n.inputs[1].clone(),
-                    initial: n.inputs[2].clone(),
-                    body: Box::new(body),
-                    body_inputs: names,
-                    output: n.output,
+                let static_trip = p
+                    .scope
+                    .i64_constant(&n.inputs[0])
+                    .and_then(|v| usize::try_from(v).ok());
+                let no_iterations = static_trip.is_some_and(|v| {
+                    v <= region.max_loop_iterations
+                        && (v == 0 || p.scope.bool_constant(&n.inputs[1]) == Some(false))
                 });
+                if opt.enabled && no_iterations {
+                    // Preserve compile-time body type checks and conservative
+                    // resource admission. Runtime trip validation is only
+                    // omitted for a statically known valid nonnegative count.
+                    if let Some(lit) = p.scope.constants.get(&n.inputs[2]) {
+                        p.scope.constants.insert(n.output.clone(), lit.clone());
+                    }
+                    opt.trace.zero_iteration_loops_eliminated =
+                        checked_u64(opt.trace.zero_iteration_loops_eliminated, 1)?;
+                    p.steps.push(Step::Alias {
+                        source: n.inputs[2].clone(),
+                        output: n.output,
+                    });
+                } else {
+                    p.steps.push(Step::Loop {
+                        trip: n.inputs[0].clone(),
+                        cond: n.inputs[1].clone(),
+                        initial: n.inputs[2].clone(),
+                        body: Box::new(body),
+                        body_inputs: names,
+                        output: n.output,
+                    });
+                }
             }
             _ => {
                 let mut c = Compiler::new(m, limits);
@@ -415,12 +526,60 @@ fn compile(
                             .checked_mul(3)
                             .ok_or_else(|| invalid("regional logical bound overflow"))?,
                     })?;
-                    p.scope.value(n.output.clone(), meta)?;
-                    p.steps.push(Step::Native {
-                        plan: Arc::new(plan),
-                        feeds,
-                        output: n.output.clone(),
-                    });
+                    let key = if opt.enabled {
+                        predicate_key(n, &meta)
+                    } else {
+                        None
+                    };
+                    if let Some(key) = key {
+                        if feeds.is_empty() {
+                            // Native evaluation of a proven-total scalar
+                            // predicate; no speculation of checked data ops.
+                            let mut result = tg::execute_binary_validated(
+                                &plan,
+                                &BinaryTensorSet::new(),
+                                limits,
+                            )
+                            .map_err(err)?;
+                            let v = result
+                                .remove(&n.output)
+                                .ok_or_else(|| invalid("folded predicate missing output"))?;
+                            if !matches_meta(&v, &meta) || v.bytes.len() != 1 || v.bytes[0] > 1 {
+                                return Err(invalid("folded predicate metadata mismatch"));
+                            }
+                            let literal = tg::Literal {
+                                shape: vec![],
+                                data: Data::Bool(vec![v.bytes[0] != 0]),
+                            };
+                            p.scope.constant(n.output.clone(), literal, limits)?;
+                            p.own_constants.insert(n.output.clone(), Arc::new(v));
+                            opt.trace.scalar_predicates_folded =
+                                checked_u64(opt.trace.scalar_predicates_folded, 1)?;
+                        } else if let Some(prior) = predicates.get(&key) {
+                            p.scope.value(n.output.clone(), meta)?;
+                            p.steps.push(Step::Alias {
+                                source: prior.clone(),
+                                output: n.output.clone(),
+                            });
+                            opt.trace.duplicate_scalar_predicates_eliminated =
+                                checked_u64(opt.trace.duplicate_scalar_predicates_eliminated, 1)?;
+                        } else {
+                            p.scope.value(n.output.clone(), meta)?;
+                            p.steps.push(Step::Native {
+                                plan: Arc::new(plan),
+                                feeds,
+                                output: n.output.clone(),
+                            });
+                            predicates.insert(key, n.output.clone());
+                        }
+                    } else {
+                        p.scope.value(n.output.clone(), meta)?;
+                        p.steps.push(Step::Native {
+                            plan: Arc::new(plan),
+                            feeds,
+                            output: n.output.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -521,6 +680,29 @@ fn execute(
                     .ok_or_else(|| invalid("conditional branch missing output"))?;
                 put(&mut store, output.clone(), v, plan)?;
             }
+            Step::KnownIf {
+                take_then,
+                branch,
+                output,
+            } => {
+                if *take_then {
+                    trace.then_branches = checked_u64(trace.then_branches, 1)?;
+                } else {
+                    trace.else_branches = checked_u64(trace.else_branches, 1)?;
+                }
+                let mut result = execute(branch, store.clone(), l, r, trace)?;
+                let value = result
+                    .remove(&branch.outputs[0])
+                    .ok_or_else(|| invalid("known branch missing output"))?;
+                put(&mut store, output.clone(), value, plan)?;
+            }
+            Step::Alias { source, output } => {
+                let value = store
+                    .get(source)
+                    .cloned()
+                    .ok_or_else(|| invalid("regional alias source unavailable"))?;
+                put(&mut store, output.clone(), value, plan)?;
+            }
             Step::Loop {
                 trip: limit,
                 cond,
@@ -586,6 +768,18 @@ fn execute(
 }
 impl TypedControlModel {
     pub fn run_binary(&self, inputs: &BinaryTensorSet) -> Result<RegionReport> {
+        self.run_with_optimization(inputs, true)
+    }
+    /// Comparison/debugging entry: execute the same bounded regional
+    /// semantics without predicate SCCP/CSE/known-branch pruning.
+    pub fn run_binary_unoptimized(&self, inputs: &BinaryTensorSet) -> Result<RegionReport> {
+        self.run_with_optimization(inputs, false)
+    }
+    fn run_with_optimization(
+        &self,
+        inputs: &BinaryTensorSet,
+        optimize: bool,
+    ) -> Result<RegionReport> {
         if inputs.len() != self.model.inputs.len() {
             return Err(invalid("control input count mismatch"));
         }
@@ -603,6 +797,10 @@ impl TypedControlModel {
             parameters.push(info);
             store.insert(d.name.clone(), Arc::new(lit.clone()));
         }
+        let mut optimization = Optimization {
+            enabled: optimize,
+            trace: RegionOptimizationTrace::default(),
+        };
         let p = compile(
             &self.model,
             &Scope::default(),
@@ -610,6 +808,7 @@ impl TypedControlModel {
             &self.limits,
             &self.region,
             0,
+            &mut optimization,
         )?;
         let mut trace = RegionTrace::default();
         let values = execute(&p, store, &self.limits, &self.region, &mut trace)?;
@@ -620,6 +819,7 @@ impl TypedControlModel {
         Ok(RegionReport {
             outputs,
             trace,
+            optimization: optimization.trace,
             validated_worst_case_stages: p.cost.stages,
             validated_worst_case_scalar_work: p.cost.work,
             validated_worst_case_logical_bytes: p.cost.bytes,

@@ -88,3 +88,22 @@ Remaining device-wide layout/effect/provider IR, full typed native
 GPU event/operator coverage, wider model formats/families, actual
 physical training/inference, interop and platform/fuzz/ABI gates are
 not qualified merely by these native subsets.
+
+## W18 verified extensions and remaining gates
+
+W18 now has native bound shared CPU constants and primitive/scratch
+admission, actual typed CSE/constant folding and guarded domain stop,
+CPU unary fusion and checked owned storage effects, native parallel
+integer reduction and widened tiled matmul, software Vulkan CSR/BSR
+and I8 sparse chains, indexed and adaptive physical allocation ledgers
+and direct C telemetry, dynamic ONNX reductions/scatter and bounded
+region SSA, native calibrated GGUF conversion, mapped SafeTensors Llama,
+constrained and speculative native sampling, and 17 native DLPack scalar
+representations with provenance and actual C/sanitizer tests.
+See [W18 milestone](MILESTONE_18.md) and the
+[frozen acceptance record](competitive-audit/qualification.json).
+The remaining 34 entries explicitly cover common layout/provider and
+lifetime/codegen, cross-provider/physical transport and training, broader
+ISA and allocator/resource capabilities, wider models and GPU model
+execution, and complete device/exchange/ABI/platform qualification. No
+physical hardware or full production framework claim is inferred.

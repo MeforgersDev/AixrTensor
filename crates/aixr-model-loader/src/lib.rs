@@ -5,6 +5,7 @@ use aixr_gguf::{Gguf, Type, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
 mod llama;
+pub mod safetensors;
 pub use llama::{gemma_layout, llama_layout, qwen2_layout, qwen3_layout, LlamaLayout};
 
 #[derive(Debug)]

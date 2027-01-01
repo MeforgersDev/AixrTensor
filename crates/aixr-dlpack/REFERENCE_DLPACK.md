@@ -34,9 +34,8 @@ in `src/abi.rs`; the exact upstream license and attribution notice accompany
 them. No producer/consumer implementation, upstream binary, Python capsule
 code or third-party tensor framework is vendored.
 
-The Rust and C tests exercise the supported CPU F32/F64/I32/I64/U8/BOOL8 **copy-only** subset.
-They do not qualify Python exchange protocol support or any GPU/device
-interop, zero-copy or physical memory security claim.
+The initial Rust and C tests exercised the CPU F32/F64/I32/I64/U8/BOOL8 copy-only subset. W16–W18 incrementally expand the actual native CPU capability; see the current README and W18 conformance report.
+These checks do not qualify Python exchange protocol support, any GPU/device interop, or physical memory security claims.
 
 ## Pinned actual consumer source comparison (W15)
 
@@ -50,3 +49,28 @@ ATen handles broader dtype/device capabilities and wraps managed storage with
 lifetime callbacks. Aixr deliberately creates independent checked CPU copies
 and retains strict caller extent/ownership obligations; this is a source
 comparison only. No PyTorch runtime or ABI equivalence claim.
+
+
+## Pinned W18 actual source re-read
+
+- DLPack v1.4 `include/dlpack/dlpack.h`, exact SHA above, lines 152–206:
+  signed/unsigned, half/BF16 and complex pairs, including the v1.4
+  `kDLBcomplex` code 18 and explicit complex-F16/complex-BF16 layouts.
+  Lines 390–420 define the allocator callback and specify only four
+  initialized prototype fields. Lines 473–493 establish CPU NULL stream
+  behavior; lines 522–654 define the framework/Python exchange function table
+  with mandatory PyObject callbacks. Our native-only table intentionally
+  cannot be passed as that official table.
+- ATen `DLConvertor.cpp` at the exact pinned commit above, locally verified
+  SHA-256 `1e24af91fb09743a7d1b42b23b6bd09232fa358da9a6e7c52531a3d1c66189ae`,
+  repository LICENSE SHA-256
+  `a8a2c6b67cf8a597ffaa5c82380a6bd1b82629c0417e00673d8013d662eb500a`.
+  `toScalarType` lines 168–264 explicitly maps all eight ordinary integer
+  widths, F16/F32/F64, BF16, complex half/float/double and BOOL8 with one lane.
+  `toDLPack` and `fromDLPack` lines 274–339 retain ATen ownership through
+  an actual deleter. Native Aixr implementations now exercise these CPU
+  scalar widths plus v1.4 complex BF16, independent i128/u128 integer
+  arithmetic, precise backing bounds, negotiated read-only foreign views,
+  and fresh official-signature allocator callbacks with managed ownership.
+  These are source-level references and official-header C conformance,
+  not actual PyTorch runtime equivalence. No source implementation copied.

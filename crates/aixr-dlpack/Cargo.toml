@@ -12,3 +12,7 @@ crate-type = ["rlib","cdylib","staticlib"]
 [dependencies]
 aixr-core = { path = "../aixr-core" }
 aixr-integer = { path = "../aixr-integer" }
+aixr-precision = { path = "../aixr-precision" }
+
+[dev-dependencies]
+memmap2 = "=0.9.8"

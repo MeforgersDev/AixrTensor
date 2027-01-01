@@ -26,6 +26,10 @@ pub(crate) enum Kernel {
     TypedI64,
     TypedReduce,
     TypedScatter,
+    TypedParallelReduce,
+    TypedParallelReduce64,
+    TypedTiledMatmul64,
+    SparseMatmul,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -52,15 +56,31 @@ impl Kernel {
             Self::TypedI64 => include_bytes!("../shaders/spv/typed_i64.comp.spv"),
             Self::TypedReduce => include_bytes!("../shaders/spv/typed_reduce.comp.spv"),
             Self::TypedScatter => include_bytes!("../shaders/spv/typed_scatter.comp.spv"),
+            Self::TypedParallelReduce => {
+                include_bytes!("../shaders/spv/typed_parallel_reduce.comp.spv")
+            }
+            Self::TypedParallelReduce64 => {
+                include_bytes!("../shaders/spv/typed_parallel_reduce64.comp.spv")
+            }
+            Self::TypedTiledMatmul64 => {
+                include_bytes!("../shaders/spv/typed_tiled_matmul64.comp.spv")
+            }
+            Self::SparseMatmul => include_bytes!("../shaders/spv/sparse_matmul.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {
         match self {
-            Self::Attention | Self::TypedScatter => 6,
+            Self::Attention | Self::TypedScatter | Self::SparseMatmul => 6,
             Self::QuantizedMatmul => 5,
             Self::ScatterAdd => 5,
             Self::Conv2d => 5,
-            Self::NormRowsAffine | Self::TypedWords | Self::TypedReduce | Self::TypedI64 => 5,
+            Self::NormRowsAffine
+            | Self::TypedWords
+            | Self::TypedReduce
+            | Self::TypedI64
+            | Self::TypedParallelReduce
+            | Self::TypedParallelReduce64
+            | Self::TypedTiledMatmul64 => 5,
             _ => 4,
         }
     }
@@ -327,6 +347,10 @@ mod tests {
             Kernel::TypedI64,
             Kernel::TypedScatter,
             Kernel::TypedReduce,
+            Kernel::TypedParallelReduce,
+            Kernel::TypedParallelReduce64,
+            Kernel::TypedTiledMatmul64,
+            Kernel::SparseMatmul,
         ] {
             assert!(parse_spirv(kernel.code()).unwrap().len() > 5);
         }

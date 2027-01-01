@@ -44,6 +44,9 @@ pub struct PlanStats {
 pub struct TypedOnnxModel {
     model: Model,
     limits: tg::Limits,
+    /// External vectors consumed as lowering metadata, not ordinary data.
+    /// Their exact contents participate in the specialization key.
+    metadata_inputs: BTreeSet<String>,
 }
 fn err(e: tg::GraphError) -> crate::ImportError {
     invalid(e.to_string())
@@ -159,6 +162,8 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         "Gather",
         "GatherElements",
         "GatherND",
+        "ScatterND",
+        "ScatterElements",
         "Slice",
         "Squeeze",
         "Unsqueeze",
@@ -212,9 +217,24 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
 pub fn import_typed(bytes: &[u8], limits: &tg::Limits) -> Result<TypedOnnxModel> {
     let model = typed_proto::model(bytes, limits)?;
     check_structure(&model, limits)?;
+    let names: BTreeSet<_> = model.inputs.iter().map(|d| &d.name).collect();
+    let mut metadata_inputs = BTreeSet::new();
+    for node in &model.nodes {
+        let positions: &[usize] = match node.op.as_str() {
+            "ReduceSum" | "Reshape" | "Expand" | "Squeeze" | "Unsqueeze" => &[1],
+            "Slice" => &[1, 2, 3, 4],
+            _ => &[],
+        };
+        for position in positions {
+            if let Some(name) = node.inputs.get(*position).filter(|n| names.contains(n)) {
+                metadata_inputs.insert(name.clone());
+            }
+        }
+    }
     Ok(TypedOnnxModel {
         model,
         limits: limits.clone(),
+        metadata_inputs,
     })
 }
 pub fn load_typed(path: &Path, limits: &tg::Limits) -> Result<TypedOnnxModel> {
@@ -223,7 +243,13 @@ pub fn load_typed(path: &Path, limits: &tg::Limits) -> Result<TypedOnnxModel> {
         limits,
     )
 }
-type ShapeKey = Vec<(Vec<usize>, tg::DType)>;
+#[derive(Debug, PartialEq, Eq)]
+struct InputKey {
+    shape: Vec<usize>,
+    dtype: tg::DType,
+    metadata: Option<Vec<i64>>,
+}
+type ShapeKey = Vec<InputKey>;
 impl TypedOnnxModel {
     pub fn inputs(&self) -> &[Declaration] {
         &self.model.inputs
@@ -257,6 +283,7 @@ impl TypedOnnxModel {
     fn key_from<'a>(
         &self,
         external: impl Iterator<Item = (&'a String, (&'a [usize], tg::DType))>,
+        metadata: impl Fn(&str, usize) -> Result<Vec<i64>>,
     ) -> Result<ShapeKey> {
         let map: BTreeMap<_, _> = external.collect();
         if map.len() != self.model.inputs.len() {
@@ -275,7 +302,23 @@ impl TypedOnnxModel {
                 if shape.iter().any(|&v| v > self.limits.max_elements) {
                     return Err(invalid("ONNX input axis limit"));
                 }
-                Ok((shape.to_vec(), *dt))
+                let metadata = if self.metadata_inputs.contains(&d.name) {
+                    if *dt != tg::DType::I64 || shape.len() != 1 {
+                        return Err(invalid("dynamic ONNX metadata must be rank-one INT64"));
+                    }
+                    // Every vector used by this profile is at most max_rank
+                    // elements (axes, shapes, starts, ends, steps). Admission
+                    // precedes copying any runtime metadata into a cache key.
+                    count(shape[0], self.limits.max_rank, "metadata vector length")?;
+                    Some(metadata(&d.name, shape[0])?)
+                } else {
+                    None
+                };
+                Ok(InputKey {
+                    shape: shape.to_vec(),
+                    dtype: *dt,
+                    metadata,
+                })
             })
             .collect()
     }
@@ -285,10 +328,19 @@ impl TypedOnnxModel {
         bounds: &BTreeMap<String, ShapeBounds>,
     ) -> Result<tg::Graph> {
         self.validate_bounds(bounds)?;
+        if !self.metadata_inputs.is_empty() {
+            // A raw exported Graph has no runtime guard for specialization
+            // values. Never let a caller reuse a shape-only graph with stale
+            // axes/reshape data. The session checks these values on each run.
+            return Err(invalid(
+                "value-dependent ONNX graph requires TypedOnnxSession",
+            ));
+        }
         let key = self.key_from(
             external
                 .iter()
                 .map(|(k, v)| (k, (v.shape.as_slice(), v.data.dtype()))),
+            |_, _| Err(invalid("unexpected specialization metadata")),
         )?;
         self.compile(&key, bounds).map(|p| p.0)
     }
@@ -299,10 +351,22 @@ impl TypedOnnxModel {
     ) -> Result<(tg::Graph, tg::ValidatedGraph)> {
         let mut c = Compiler::new(&self.model, &self.limits);
         let mut bindings = BTreeMap::new();
-        for (d, (shape, dt)) in self.model.inputs.iter().zip(key) {
-            let info = tg::native_value_info(shape.clone(), *dt, &self.limits).map_err(err)?;
+        for (d, item) in self.model.inputs.iter().zip(key) {
+            let info =
+                tg::native_value_info(item.shape.clone(), item.dtype, &self.limits).map_err(err)?;
             declare(d, &info, &mut bindings, bounds)?;
-            c.input(d.name.clone(), shape.clone(), *dt, None)?;
+            c.input(d.name.clone(), item.shape.clone(), item.dtype, None)?;
+            if let Some(data) = &item.metadata {
+                // Only compile-time interpretation. The graph still has the
+                // true external input, including any ordinary data consumers.
+                c.constants.insert(
+                    d.name.clone(),
+                    tg::Literal {
+                        shape: item.shape.clone(),
+                        data: tg::Data::I64(data.clone()),
+                    },
+                );
+            }
         }
         for (id, lit) in &self.model.constants {
             c.constant(id.clone(), lit.clone())?;
@@ -398,6 +462,10 @@ impl TypedOnnxSession {
             external
                 .iter()
                 .map(|(k, v)| (k, (v.shape.as_slice(), v.data.dtype()))),
+            |name, len| match &external[name].data {
+                tg::Data::I64(v) if v.len() == len => Ok(v.clone()),
+                _ => Err(invalid("ONNX metadata element count mismatch")),
+            },
         )?;
         let plan = self.plan(key)?;
         tg::execute_validated(&plan, external).map_err(err)
@@ -407,6 +475,21 @@ impl TypedOnnxSession {
             external
                 .iter()
                 .map(|(k, v)| (k, (v.shape.as_slice(), v.dtype))),
+            |name, len| {
+                let b = &external[name].bytes;
+                if b.len()
+                    != len
+                        .checked_mul(8)
+                        .ok_or_else(|| invalid("metadata byte overflow"))?
+                {
+                    return Err(invalid("ONNX metadata byte length mismatch"));
+                }
+                Ok(b.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|v| i64::from_le_bytes(*v))
+                    .collect())
+            },
         )?;
         let plan = self.plan(key)?;
         tg::execute_binary_validated(&plan, external, &self.model.limits).map_err(err)
@@ -682,7 +765,101 @@ impl<'a> Compiler<'a> {
         )?;
         self.tmp(vec![negative, wrapped, ix], tg::Op::Select)
     }
-    fn reduce(&mut self, n: &mut Node, rank: usize, dt: tg::DType) -> Result<tg::Op> {
+    /// Vectorized negative-index normalization for ONNX coordinate indices.
+    /// This intentionally does not clamp: out-of-range positive or negative
+    /// indices remain invalid for the native coordinate kernel.
+    fn normalize_nd_indices(&mut self, ix: String, dims: &[usize]) -> Result<String> {
+        let width = dims.len();
+        let dims = dims
+            .iter()
+            .map(|&v| i64::try_from(v).map_err(|_| invalid("coordinate dimension overflow")))
+            .collect::<Result<Vec<_>>>()?;
+        let zero = self.i64_constant(vec![], vec![0])?;
+        let dims = self.i64_constant(vec![width], dims)?;
+        let negative = self.tmp(
+            vec![ix.clone(), zero],
+            tg::Op::Compare {
+                op: tg::Compare::Lt,
+            },
+        )?;
+        let wrapped = self.tmp(
+            vec![ix.clone(), dims],
+            tg::Op::IntegerBinary {
+                op: tg::IntegerBinary::Add,
+                overflow: tg::Overflow::Wrapping,
+            },
+        )?;
+        self.tmp(vec![negative, wrapped, ix], tg::Op::Select)
+    }
+    /// ScatterElements maps every update element to a full coordinate in
+    /// the destination. The native ScatterNdSet kernel supports all six
+    /// dtypes, unlike the legacy axis-set op which is integer-only. Build
+    /// the coordinate columns from bounded row-major metadata; the actual
+    /// index column is dynamic and normalized in the native graph.
+    fn scatter_elements_indices(
+        &mut self,
+        index: String,
+        data_shape: &[usize],
+        axis: usize,
+    ) -> Result<String> {
+        let info = self.info(&index)?.clone();
+        let rank = data_shape.len();
+        if info.shape.len() != rank
+            || info
+                .shape
+                .iter()
+                .enumerate()
+                .any(|(i, &d)| i != axis && d > data_shape[i])
+        {
+            return Err(invalid("ScatterElements index shape exceeds destination"));
+        }
+        let mut output_shape = info.shape.clone();
+        output_shape.push(rank);
+        let coord_info =
+            tg::native_value_info(output_shape, tg::DType::I64, self.l).map_err(err)?;
+        count(
+            add(self.logical_bytes, coord_info.logical_bytes)?,
+            self.l.max_logical_bytes,
+            "ScatterElements coordinate bytes",
+        )?;
+        let mut strides = vec![1usize; rank];
+        for i in (0..rank.saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1]
+                .checked_mul(info.shape[i + 1])
+                .ok_or_else(|| invalid("ScatterElements index strides overflow"))?;
+        }
+        let normalized = self.normalize_indices(index, data_shape[axis])?;
+        let mut expanded_shape = info.shape.clone();
+        expanded_shape.push(1);
+        let mut columns = Vec::with_capacity(rank);
+        for i in 0..rank {
+            let id = if i == axis {
+                self.tmp(
+                    vec![normalized.clone()],
+                    tg::Op::Reshape {
+                        shape: expanded_shape.clone(),
+                    },
+                )?
+            } else {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(info.elements)
+                    .map_err(|_| invalid("ScatterElements coordinate allocation failed"))?;
+                for flat in 0..info.elements {
+                    let c = (flat / strides[i]) % info.shape[i];
+                    values.push(
+                        i64::try_from(c)
+                            .map_err(|_| invalid("ScatterElements coordinate overflow"))?,
+                    );
+                }
+                self.i64_constant(expanded_shape.clone(), values)?
+            };
+            columns.push(id);
+        }
+        self.tmp(columns, tg::Op::Concat { axis: rank })
+    }
+    fn reduce(&mut self, n: &mut Node, shape: &[usize], dt: tg::DType) -> Result<tg::Op> {
+        let rank = shape.len();
         let keepdim = Self::flag(n, "keepdims", true)?;
         let axes = if n.op == "ReduceSum" {
             Self::arity(n, 1, 2)?;
@@ -706,6 +883,64 @@ impl<'a> Compiler<'a> {
                 Some(x) => Self::axes(&x, rank)?,
             }
         };
+        // Native reductions reject a min/max lane with zero elements. ONNX
+        // defines the empty set identities, so lower such lanes to an actual
+        // scalar constant and a native broadcast. Output axes that are not
+        // reduced may themselves be zero: these create no output elements
+        // and never need an identity.
+        if matches!(n.op.as_str(), "ReduceMin" | "ReduceMax") {
+            let reduced_shape: Vec<_> = shape
+                .iter()
+                .enumerate()
+                .filter_map(|(axis, &dim)| {
+                    if axes.contains(&axis) {
+                        keepdim.then_some(1)
+                    } else {
+                        Some(dim)
+                    }
+                })
+                .collect();
+            if axes.iter().any(|&axis| shape[axis] == 0) && !reduced_shape.contains(&0) {
+                let min = n.op == "ReduceMin";
+                let identity = tg::FloatScalar::from_value(if min {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                });
+                let data = match dt {
+                    tg::DType::F32 => tg::Data::F32(vec![identity]),
+                    tg::DType::F64 => tg::Data::F64(vec![identity]),
+                    tg::DType::I32 => tg::Data::I32(vec![if min { i32::MAX } else { i32::MIN }]),
+                    tg::DType::I64 => tg::Data::I64(vec![if min { i64::MAX } else { i64::MIN }]),
+                    tg::DType::U8 => tg::Data::U8(vec![if min { u8::MAX } else { u8::MIN }]),
+                    tg::DType::Bool => return Err(invalid("Bool extrema require opset20")),
+                };
+                let id = self.generated()?;
+                self.constant(
+                    id.clone(),
+                    tg::Literal {
+                        shape: vec![],
+                        data,
+                    },
+                )?;
+                n.inputs = vec![id];
+                return Ok(tg::Op::Broadcast {
+                    shape: reduced_shape,
+                });
+            }
+        }
+        if axes.is_empty() {
+            // Includes scalar reduction with omitted axes. Validate dtype
+            // before changing the opcode, so no-op cannot accept Bool Sum.
+            if (dt.is_float() && n.op != "ReduceProd")
+                || matches!(dt, tg::DType::I32 | tg::DType::I64) && n.op != "ReduceMean"
+                || dt == tg::DType::U8 && matches!(n.op.as_str(), "ReduceMin" | "ReduceMax")
+            {
+                return Ok(tg::Op::Reshape {
+                    shape: shape.to_vec(),
+                });
+            }
+        }
         if dt.is_float() {
             let op = match n.op.as_str() {
                 "ReduceSum" => tg::FloatReduce::Sum,
@@ -716,7 +951,9 @@ impl<'a> Compiler<'a> {
             };
             Ok(tg::Op::FloatReduceAxes { op, axes, keepdim })
         } else {
-            if !matches!(dt, tg::DType::I32 | tg::DType::I64) {
+            if !(matches!(dt, tg::DType::I32 | tg::DType::I64)
+                || dt == tg::DType::U8 && matches!(n.op.as_str(), "ReduceMin" | "ReduceMax"))
+            {
                 return Err(invalid("unsupported integer reduction dtype"));
             }
             let op = match n.op.as_str() {
@@ -952,7 +1189,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             "ReduceSum" | "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" => {
-                self.reduce(&mut n, rank, dt)?
+                self.reduce(&mut n, &a.shape, dt)?
             }
             "Gather" | "GatherElements" => {
                 Self::arity(&n, 2, 2)?;
@@ -964,10 +1201,16 @@ impl<'a> Compiler<'a> {
                     Op::Gather { axis }
                 }
             }
-            "GatherND" => {
-                Self::arity(&n, 2, 2)?;
-                let batch_dims = usize::try_from(Self::take_int(&mut n, "batch_dims", Some(0))?)
-                    .map_err(|_| invalid("negative GatherND batch_dims"))?;
+            "GatherND" | "ScatterND" => {
+                let scatter = n.op == "ScatterND";
+                let arity = if scatter { 3 } else { 2 };
+                Self::arity(&n, arity, arity)?;
+                let batch_dims = if scatter {
+                    0
+                } else {
+                    usize::try_from(Self::take_int(&mut n, "batch_dims", Some(0))?)
+                        .map_err(|_| invalid("negative GatherND batch_dims"))?
+                };
                 let indices = self.info(&n.inputs[1])?.clone();
                 if indices.dtype != tg::DType::I64 || indices.shape.is_empty() {
                     return Err(invalid("GatherND indices must be rank>=1 I64"));
@@ -976,28 +1219,21 @@ impl<'a> Compiler<'a> {
                 if batch_dims > rank || width > rank - batch_dims || width == 0 {
                     return Err(invalid("GatherND coordinate width"));
                 }
-                let dims = a.shape[batch_dims..batch_dims + width]
-                    .iter()
-                    .map(|&v| i64::try_from(v).map_err(|_| invalid("GatherND dimension overflow")))
-                    .collect::<Result<Vec<_>>>()?;
-                let ix = n.inputs[1].clone();
-                let zero = self.i64_constant(vec![], vec![0])?;
-                let dims = self.i64_constant(vec![width], dims)?;
-                let negative = self.tmp(
-                    vec![ix.clone(), zero],
-                    Op::Compare {
-                        op: tg::Compare::Lt,
-                    },
+                n.inputs[1] = self.normalize_nd_indices(
+                    n.inputs[1].clone(),
+                    &a.shape[batch_dims..batch_dims + width],
                 )?;
-                let wrapped = self.tmp(
-                    vec![ix.clone(), dims],
-                    Op::IntegerBinary {
-                        op: I::Add,
-                        overflow: Overflow::Wrapping,
-                    },
-                )?;
-                n.inputs[1] = self.tmp(vec![negative, wrapped, ix], Op::Select)?;
-                Op::GatherNd { batch_dims }
+                if scatter {
+                    Op::ScatterNdSet { batch_dims }
+                } else {
+                    Op::GatherNd { batch_dims }
+                }
+            }
+            "ScatterElements" => {
+                Self::arity(&n, 3, 3)?;
+                let axis = Self::axis(Self::take_int(&mut n, "axis", Some(0))?, rank)?;
+                n.inputs[1] = self.scatter_elements_indices(n.inputs[1].clone(), &a.shape, axis)?;
+                Op::ScatterNdSet { batch_dims: 0 }
             }
             "Slice" => {
                 Self::arity(&n, 3, 5)?;
@@ -1034,6 +1270,50 @@ impl<'a> Compiler<'a> {
                         let axis = axes[ix];
                         let dim = i64::try_from(a.shape[axis])
                             .map_err(|_| invalid("slice dim overflow"))?;
+                        if steps[ix] < 0 {
+                            // Reverse step: ONNX has different start/end clipping
+                            // (exclusive -1 sentinel). Native gather of the exact
+                            // selected coordinates implements reverse slicing
+                            // without negative-stride storage or scalar host data.
+                            let adjust = |v: i64| if v < 0 { v.saturating_add(dim) } else { v };
+                            let mut indices = vec![];
+                            if dim != 0 {
+                                let first = adjust(starts[ix]).clamp(0, dim - 1);
+                                let last = adjust(ends[ix]).clamp(-1, dim - 1);
+                                let distance = i128::from(first) - i128::from(last);
+                                if distance > 0 {
+                                    let step = -i128::from(steps[ix]);
+                                    let len = usize::try_from((distance + step - 1) / step)
+                                        .map_err(|_| invalid("reverse Slice count overflow"))?;
+                                    count(len, self.l.max_elements, "reverse Slice indices")?;
+                                    let bytes = len
+                                        .checked_mul(8)
+                                        .ok_or_else(|| invalid("reverse Slice bytes overflow"))?;
+                                    count(
+                                        add(self.logical_bytes, bytes)?,
+                                        self.l.max_logical_bytes,
+                                        "reverse Slice index bytes",
+                                    )?;
+                                    indices.try_reserve_exact(len).map_err(|_| {
+                                        invalid("reverse Slice index allocation failed")
+                                    })?;
+                                    for j in 0..len {
+                                        let value = i128::from(first) - step * j as i128;
+                                        indices.push(i64::try_from(value).map_err(|_| {
+                                            invalid("reverse Slice index overflow")
+                                        })?);
+                                    }
+                                }
+                            }
+                            let indices = self.i64_constant(vec![indices.len()], indices)?;
+                            let op = Op::GatherAxis { axis };
+                            if ix + 1 == starts.len() {
+                                self.emit(n.output, vec![prior, indices], op)?;
+                                return Ok(());
+                            }
+                            prior = self.tmp(vec![prior, indices], op)?;
+                            continue;
+                        }
                         let clip=|v:i64|if v<0{v.saturating_add(dim).clamp(0,dim)}else{v.clamp(0,dim)} as usize;
                         let start = clip(starts[ix]);
                         let end = clip(ends[ix]).max(start);
@@ -1112,5 +1392,6 @@ impl<'a> Compiler<'a> {
 
 mod control;
 pub use control::{
-    import_control, load_control, RegionLimits, RegionReport, RegionTrace, TypedControlModel,
+    import_control, load_control, RegionLimits, RegionOptimizationTrace, RegionReport, RegionTrace,
+    TypedControlModel,
 };

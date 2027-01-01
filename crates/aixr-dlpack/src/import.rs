@@ -8,8 +8,13 @@ use crate::{
     },
     pointers, NativeTensor,
 };
+use crate::{Complex32, Complex64, ComplexBFloat, ComplexHalf, ComplexTensor};
 use aixr_core::{DType, Tensor};
-use aixr_integer::{BoolTensor, I32Tensor, I64Tensor, U8Tensor};
+use aixr_integer::{
+    BoolTensor, I16Tensor, I32Tensor, I64Tensor, I8Tensor, U16Tensor, U32Tensor, U64Tensor,
+    U8Tensor,
+};
+use aixr_precision::{CompactTensor, FloatFormat};
 use std::ptr;
 
 pub struct LegacyOwner {
@@ -89,7 +94,12 @@ impl VersionedOwner {
         pointers::check(prefix.cast_const(), 1)?;
         // Read only version/deleter, not manager_ctx, flags or DLTensor.
         let version = unsafe { ptr::addr_of!((*prefix).version).read() };
-        let deleter = unsafe { ptr::addr_of!((*prefix).deleter).read() };
+        let deleter = if crate::export::known_extent(ptr).is_some() {
+            // Our registered producer's original callback is authoritative.
+            Some(crate::export::drop_versioned as VersionedDeleter)
+        } else {
+            unsafe { ptr::addr_of!((*prefix).deleter).read() }
+        };
         Ok(Self {
             ptr,
             version,
@@ -111,6 +121,7 @@ impl VersionedOwner {
     /// readable data for every addressed element while the owner holds it.
     pub unsafe fn copy_tensor(&self, backing_bytes: usize, limits: ImportLimits) -> Result<Tensor> {
         let (desc, convention) = unsafe { self.checked_descriptor() }?;
+        let backing_bytes = self.bound_backing_bytes(backing_bytes)?;
         unsafe { copy_borrowed(&desc, backing_bytes, convention, limits) }
     }
     /// Copy any supported scalar native CPU dtype after validating the
@@ -123,7 +134,17 @@ impl VersionedOwner {
         limits: ImportLimits,
     ) -> Result<NativeTensor> {
         let (desc, convention) = unsafe { self.checked_descriptor() }?;
+        let backing_bytes = self.bound_backing_bytes(backing_bytes)?;
         unsafe { copy_native_borrowed(&desc, backing_bytes, convention, limits) }
+    }
+    pub(crate) fn bound_backing_bytes(&self, supplied: usize) -> Result<usize> {
+        if crate::export::known_extent(self.ptr).is_some_and(|known| supplied > known) {
+            return Err(err(
+                K::Bounds,
+                "supplied extent exceeds known producer allocation",
+            ));
+        }
+        Ok(supplied)
     }
     pub(crate) unsafe fn checked_descriptor(&self) -> Result<(DLTensor, StrideConvention)> {
         let v = self.version;
@@ -131,6 +152,7 @@ impl VersionedOwner {
             return Err(err(K::UnsupportedVersion, "unsupported DLPack version"));
         }
         pointers::check(self.ptr.cast_const(), 1)?;
+        unsafe { crate::export::validate_known_extent(self.ptr) }?;
         // Only now is the full versioned data layout known.
         let flags = unsafe { ptr::addr_of!((*self.ptr).flags).read() };
         if flags & !(FLAG_READ_ONLY | FLAG_IS_COPIED) != 0 {
@@ -205,7 +227,7 @@ unsafe fn copy_values<T: Copy, D: Copy + Into<DLPackDType>>(
     Ok(data)
 }
 
-/// Copy a plain borrowed CPU descriptor into a native six-dtype tensor;
+/// Copy a plain borrowed CPU descriptor into a native scalar tensor;
 /// this does not invoke a producer deleter. BOOL8 is read as bytes first,
 /// and noncanonical bytes are rejected without creating an invalid Rust bool.
 /// # Safety
@@ -226,6 +248,51 @@ pub unsafe fn copy_native_borrowed(
             unsafe { copy_values::<f64, _>(desc, &plan) }?,
             &plan.shape,
         )?),
+        DLPackDType::I8 => {
+            I8Tensor::from_vec(unsafe { copy_values::<i8, _>(desc, &plan) }?, &plan.shape)?.into()
+        }
+        DLPackDType::I16 => {
+            I16Tensor::from_vec(unsafe { copy_values::<i16, _>(desc, &plan) }?, &plan.shape)?.into()
+        }
+        DLPackDType::U16 => {
+            U16Tensor::from_vec(unsafe { copy_values::<u16, _>(desc, &plan) }?, &plan.shape)?.into()
+        }
+        DLPackDType::U32 => {
+            U32Tensor::from_vec(unsafe { copy_values::<u32, _>(desc, &plan) }?, &plan.shape)?.into()
+        }
+        DLPackDType::U64 => {
+            U64Tensor::from_vec(unsafe { copy_values::<u64, _>(desc, &plan) }?, &plan.shape)?.into()
+        }
+        DLPackDType::Complex32 => ComplexTensor::from_vec(
+            unsafe { copy_values::<ComplexHalf, _>(desc, &plan) }?,
+            &plan.shape,
+        )?
+        .into(),
+        DLPackDType::BComplex32 => ComplexTensor::from_vec(
+            unsafe { copy_values::<ComplexBFloat, _>(desc, &plan) }?,
+            &plan.shape,
+        )?
+        .into(),
+        DLPackDType::Complex64 => ComplexTensor::from_vec(
+            unsafe { copy_values::<Complex32, _>(desc, &plan) }?,
+            &plan.shape,
+        )?
+        .into(),
+        DLPackDType::Complex128 => ComplexTensor::from_vec(
+            unsafe { copy_values::<Complex64, _>(desc, &plan) }?,
+            &plan.shape,
+        )?
+        .into(),
+        DLPackDType::F16 | DLPackDType::BF16 => CompactTensor::from_bits(
+            if plan.dtype == DLPackDType::F16 {
+                FloatFormat::F16
+            } else {
+                FloatFormat::Bf16
+            },
+            &plan.shape,
+            unsafe { copy_values::<u16, _>(desc, &plan) }?,
+        )?
+        .into(),
         DLPackDType::I32 => NativeTensor::I32(I32Tensor::from_vec(
             unsafe { copy_values::<i32, _>(desc, &plan) }?,
             &plan.shape,

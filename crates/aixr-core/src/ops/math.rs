@@ -154,6 +154,80 @@ fn unary_typed<T: Float>(a: &Tensor, op: Unary) -> Result<Tensor> {
     }
     T::tensor(data, a.shape())
 }
+/// Ordered floating-point operations eligible for the native single-buffer
+/// unary fusion kernel. Every instruction computes at the storage dtype;
+/// no reassociation, precision widening, or hidden finite guard removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryChainStep {
+    Neg,
+    Abs,
+    Exp,
+    Log,
+    Sqrt,
+    Relu,
+    Sigmoid,
+    Tanh,
+    Sin,
+    Cos,
+    Softplus,
+    PowI(i32),
+}
+impl UnaryChainStep {
+    fn native(self) -> Unary {
+        match self {
+            Self::Neg => Unary::Neg,
+            Self::Abs => Unary::Abs,
+            Self::Exp => Unary::Exp,
+            Self::Log => Unary::Log,
+            Self::Sqrt => Unary::Sqrt,
+            Self::Relu => Unary::Relu,
+            Self::Sigmoid => Unary::Sigmoid,
+            Self::Tanh => Unary::Tanh,
+            Self::Sin => Unary::Sin,
+            Self::Cos => Unary::Cos,
+            Self::Softplus => Unary::Softplus,
+            Self::PowI(n) => Unary::PowI(n),
+        }
+    }
+}
+pub const MAX_UNARY_CHAIN_STEPS: usize = 64;
+
+fn unary_chain_typed<T: Float>(a: &Tensor, steps: &[UnaryChainStep]) -> Result<Tensor> {
+    // T::read creates one logical row-major buffer. Operate on its lanes
+    // in place and transfer ownership once to the final Tensor. There are
+    // no per-step output tensors or intermediate allocation copies.
+    let mut data = T::read(a)?;
+    for element in &mut data {
+        let mut value = *element;
+        for &step in steps {
+            value = step.native().eval(value);
+        }
+        *element = value;
+    }
+    T::tensor(data, a.shape())
+}
+/// Native CPU fused unary kernel, including noncontiguous read-only input
+/// through logical materialization. Arithmetic retains the separate
+/// operator semantics; explicit graph guards remain separate nodes.
+pub fn unary_chain(a: &Tensor, steps: &[UnaryChainStep]) -> Result<Tensor> {
+    if steps.len() < 2 || steps.len() > MAX_UNARY_CHAIN_STEPS {
+        return Err(Error::InvalidArgument(
+            "unary chain requires 2..=64 operations".into(),
+        ));
+    }
+    if steps
+        .iter()
+        .any(|s| matches!(s, UnaryChainStep::PowI(n) if !(-1025..=1024).contains(n)))
+    {
+        return Err(Error::InvalidArgument(
+            "unary chain powi exponent out of range".into(),
+        ));
+    }
+    match a.dtype() {
+        DType::F32 => unary_chain_typed::<f32>(a, steps),
+        DType::F64 => unary_chain_typed::<f64>(a, steps),
+    }
+}
 fn unary(a: &Tensor, op: Unary) -> Result<Tensor> {
     match a.dtype() {
         DType::F32 => unary_typed::<f32>(a, op),

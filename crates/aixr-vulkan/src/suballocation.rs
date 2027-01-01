@@ -13,6 +13,50 @@ use crate::{
 };
 use ash::vk;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+mod segregated;
+use segregated::SegregatedBook;
+
+/// Existing fixed best-fit remains the default. The optional two-level
+/// index uses size-class occupancy bitmaps and intrusive free-range lists,
+/// while preserving exactly the previous alignment/best-fit selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SuballocationFit {
+    #[default]
+    SortedBestFit,
+    SegregatedBestFit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SuballocationGrowth {
+    #[default]
+    Fixed,
+    /// Start each compatible category/type group at this size (or a
+    /// larger minimum fitting power of two). Grow geometrically as more
+    /// group blocks are needed, bounded by config.block_bytes. Under
+    /// native pressure retry the minimum fitting size before idle eviction.
+    Adaptive { min_block_bytes: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SuballocationPolicy {
+    pub fit: SuballocationFit,
+    pub growth: SuballocationGrowth,
+}
+impl SuballocationPolicy {
+    fn check(self, config: SuballocationConfig) -> Result<Self> {
+        if let SuballocationGrowth::Adaptive { min_block_bytes } = self.growth {
+            if !min_block_bytes.is_power_of_two()
+                || !config.block_bytes.is_power_of_two()
+                || min_block_bytes > config.block_bytes
+            {
+                return Err(Error::InvalidShape(
+                    "adaptive suballocation min/max blocks must be ordered powers of two".into(),
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
 
 /// Independent bounded shared-block policy. This mode replaces the
 /// whole-buffer device cache, while host staging may still use its cache.
@@ -77,6 +121,13 @@ pub struct SuballocationUsage {
     pub atom_alignment: u64,
     pub coherent_mapped_blocks: u64,
     pub noncoherent_mapped_blocks: u64,
+    pub policy: SuballocationPolicy,
+    /// Cumulative free-interval candidates visited by actual native
+    /// range requests; includes unsuccessful searches, not Vulkan time.
+    pub range_candidates_examined: u64,
+    pub adaptive_minimum_retries: u64,
+    pub smallest_block_bytes: u64,
+    pub largest_block_bytes: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +165,7 @@ struct RangeBook {
     free: Vec<Range>,
     live: u64,
     live_bytes: u64,
+    probes: u64,
 }
 impl RangeBook {
     fn new(capacity: u64) -> Result<Self> {
@@ -129,12 +181,14 @@ impl RangeBook {
             free,
             live: 0,
             live_bytes: 0,
+            probes: 0,
         })
     }
     fn reserve(&mut self, size: u64, alignment: u64) -> Result<Option<Range>> {
         if size == 0 || alignment == 0 || !alignment.is_power_of_two() {
             return Err(Error::Internal("invalid native range requirement".into()));
         }
+        self.probes = self.probes.saturating_add(self.free.len() as u64);
         let Some((idx, offset)) = self
             .free
             .iter()
@@ -222,6 +276,62 @@ impl RangeBook {
     }
 }
 
+// Uniform block owner: one of two independent coalescing implementations.
+enum BlockRanges {
+    Sorted(RangeBook),
+    Segregated(SegregatedBook),
+}
+impl BlockRanges {
+    fn new(bytes: u64, fit: SuballocationFit) -> Result<Self> {
+        Ok(match fit {
+            SuballocationFit::SortedBestFit => Self::Sorted(RangeBook::new(bytes)?),
+            SuballocationFit::SegregatedBestFit => Self::Segregated(SegregatedBook::new(bytes)?),
+        })
+    }
+    fn reserve(&mut self, size: u64, alignment: u64) -> Result<Option<Range>> {
+        match self {
+            Self::Sorted(x) => x.reserve(size, alignment),
+            Self::Segregated(x) => x.reserve(size, alignment),
+        }
+    }
+    fn release(&mut self, range: Range) {
+        match self {
+            Self::Sorted(x) => x.release(range),
+            Self::Segregated(x) => x.release(range),
+        }
+    }
+    fn live(&self) -> u64 {
+        match self {
+            Self::Sorted(x) => x.live,
+            Self::Segregated(x) => x.live,
+        }
+    }
+    fn live_bytes(&self) -> u64 {
+        match self {
+            Self::Sorted(x) => x.live_bytes,
+            Self::Segregated(x) => x.live_bytes,
+        }
+    }
+    fn free_bytes(&self) -> u64 {
+        match self {
+            Self::Sorted(x) => x.free_bytes(),
+            Self::Segregated(x) => x.free_bytes(),
+        }
+    }
+    fn largest(&self) -> u64 {
+        match self {
+            Self::Sorted(x) => x.largest(),
+            Self::Segregated(x) => x.largest(),
+        }
+    }
+    fn probes(&self) -> u64 {
+        match self {
+            Self::Sorted(x) => x.probes,
+            Self::Segregated(x) => x.probes,
+        }
+    }
+}
+
 // Isolate every staging allocation (including tail padding) to whole native
 // noncoherent atoms. Host operations on different leases can therefore never
 // flush/invalidate another live transfer range.
@@ -277,7 +387,7 @@ impl Drop for Block {
 }
 struct BlockEntry {
     block: Arc<Block>,
-    ranges: RangeBook,
+    ranges: BlockRanges,
     retired: bool,
 }
 #[derive(Default)]
@@ -293,10 +403,12 @@ struct State {
     dedicated_preferred_requests: u64,
     oversized_requests: u64,
     native_maps: u64,
+    reclaimed_probes: u64,
+    adaptive_minimum_retries: u64,
 }
 impl State {
     fn live_slices(&self) -> u64 {
-        self.entries.iter().map(|entry| entry.ranges.live).sum()
+        self.entries.iter().map(|entry| entry.ranges.live()).sum()
     }
     fn backing_bytes(&self) -> u64 {
         // The shared physical ledger rejects aggregate byte overflow.
@@ -311,9 +423,10 @@ impl State {
         // Drop only blocks with no range owners. Freeing the actual backing
         // releases its physical ledger reservation before a pressure retry.
         self.entries.retain(|entry| {
-            if entry.ranges.live == 0 {
+            if entry.ranges.live() == 0 {
                 report.removed_blocks += 1;
                 report.removed_bytes += entry.block.bytes;
+                self.reclaimed_probes = self.reclaimed_probes.saturating_add(entry.ranges.probes());
                 false
             } else {
                 true
@@ -326,14 +439,25 @@ pub(crate) struct Suballocator {
     ctx: Arc<Context>,
     config: SuballocationConfig,
     host_mapped: bool,
+    policy: SuballocationPolicy,
     state: Mutex<State>,
 }
 impl Suballocator {
     pub(crate) fn new(ctx: Arc<Context>, config: SuballocationConfig) -> Result<Arc<Self>> {
+        Self::new_with_policy(ctx, config, SuballocationPolicy::default())
+    }
+    pub(crate) fn new_with_policy(
+        ctx: Arc<Context>,
+        config: SuballocationConfig,
+        policy: SuballocationPolicy,
+    ) -> Result<Arc<Self>> {
+        config.check()?;
+        policy.check(config)?;
         Ok(Arc::new(Self {
             ctx,
-            config: config.check()?,
+            config,
             host_mapped: false,
+            policy,
             state: Mutex::new(State::default()),
         }))
     }
@@ -352,6 +476,7 @@ impl Suballocator {
             ctx,
             config,
             host_mapped: true,
+            policy: SuballocationPolicy::default(),
             state: Mutex::new(State::default()),
         }))
     }
@@ -392,8 +517,22 @@ impl Suballocator {
             },
             coherent_mapped_blocks: 0,
             noncoherent_mapped_blocks: 0,
+            policy: self.policy,
+            range_candidates_examined: state.reclaimed_probes,
+            adaptive_minimum_retries: state.adaptive_minimum_retries,
+            smallest_block_bytes: 0,
+            largest_block_bytes: 0,
         };
         for entry in &state.entries {
+            usage.range_candidates_examined = usage
+                .range_candidates_examined
+                .saturating_add(entry.ranges.probes());
+            usage.smallest_block_bytes = if usage.smallest_block_bytes == 0 {
+                entry.block.bytes
+            } else {
+                usage.smallest_block_bytes.min(entry.block.bytes)
+            };
+            usage.largest_block_bytes = usage.largest_block_bytes.max(entry.block.bytes);
             if entry.block.mapped.is_some() {
                 usage.mapped_blocks += 1;
                 usage.mapped_bytes += entry.block.bytes;
@@ -403,12 +542,12 @@ impl Suballocator {
                     usage.noncoherent_mapped_blocks += 1;
                 }
             }
-            usage.live_range_bytes += entry.ranges.live_bytes;
+            usage.live_range_bytes += entry.ranges.live_bytes();
             if entry.retired {
                 usage.retired_blocks += 1;
                 usage.retired_free_bytes += entry.ranges.free_bytes();
             } else {
-                usage.idle_blocks += u64::from(entry.ranges.live == 0);
+                usage.idle_blocks += u64::from(entry.ranges.live() == 0);
                 usage.available_range_bytes += entry.ranges.free_bytes();
                 usage.largest_free_range = usage.largest_free_range.max(entry.ranges.largest());
             }
@@ -483,7 +622,18 @@ impl Suballocator {
             let atom = self.ctx.non_coherent_atom_size;
             requirement = atom_isolated_requirement(requirement, atom)?;
         }
-        if requirement.size > self.config.block_bytes || self.config.block_bytes > heap.size {
+        let minimum_block = match self.policy.growth {
+            SuballocationGrowth::Fixed => self.config.block_bytes,
+            SuballocationGrowth::Adaptive { min_block_bytes } => requirement
+                .size
+                .max(min_block_bytes)
+                .checked_next_power_of_two()
+                .unwrap_or(u64::MAX),
+        };
+        if requirement.size > self.config.block_bytes
+            || minimum_block > self.config.block_bytes
+            || minimum_block > heap.size
+        {
             state.oversized_requests = state.oversized_requests.saturating_add(1);
             return Ok(None);
         }
@@ -520,13 +670,40 @@ impl Suballocator {
                 }
             }
         }
-        let first = self.allocate_block(
+        let preferred_block = match self.policy.growth {
+            SuballocationGrowth::Fixed => minimum_block,
+            SuballocationGrowth::Adaptive { .. } => {
+                let prior = state
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        !e.retired
+                            && e.block.memory_type == memory_type
+                            && e.block.category == category
+                    })
+                    .map(|e| e.block.bytes)
+                    .max()
+                    .unwrap_or(0);
+                // Preserve explicit upper and physical heap bounds. The
+                // subsequent ledger and vkAllocateMemory enforce actual
+                // limits. No alternate memory type or CPU fallback.
+                let heap_power = 1u64 << (63 - heap.size.leading_zeros());
+                prior
+                    .saturating_mul(2)
+                    .max(minimum_block)
+                    .min(self.config.block_bytes)
+                    .min(heap_power)
+            }
+        };
+        let first = self.allocate_preferred(
             &mut state,
             memory_type,
             heap_index,
             heap.size,
             category,
             requirement,
+            minimum_block,
+            preferred_block,
         );
         let (entry, range) = match first {
             Ok(entry) => entry,
@@ -538,13 +715,15 @@ impl Suballocator {
                 state.pressure_evicted_blocks = state
                     .pressure_evicted_blocks
                     .saturating_add(report.removed_blocks);
-                self.allocate_block(
+                self.allocate_preferred(
                     &mut state,
                     memory_type,
                     heap_index,
                     heap.size,
                     category,
                     requirement,
+                    minimum_block,
+                    preferred_block,
                 )?
             }
             Err(error) => return Err(error),
@@ -564,6 +743,45 @@ impl Suballocator {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_preferred(
+        &self,
+        state: &mut State,
+        memory_type: u32,
+        heap_index: u32,
+        heap_size: u64,
+        category: Category,
+        requirement: vk::MemoryRequirements,
+        minimum: u64,
+        preferred: u64,
+    ) -> Result<(BlockEntry, Range)> {
+        let first = self.allocate_block(
+            state,
+            memory_type,
+            heap_index,
+            heap_size,
+            category,
+            requirement,
+            preferred,
+        );
+        match first {
+            Err(error) if preferred > minimum && pressure_error(&error) => {
+                state.adaptive_minimum_retries = state.adaptive_minimum_retries.saturating_add(1);
+                self.allocate_block(
+                    state,
+                    memory_type,
+                    heap_index,
+                    heap_size,
+                    category,
+                    requirement,
+                    minimum,
+                )
+            }
+            other => other,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn allocate_block(
         &self,
         state: &mut State,
@@ -572,6 +790,7 @@ impl Suballocator {
         heap_size: u64,
         category: Category,
         requirement: vk::MemoryRequirements,
+        block_bytes: u64,
     ) -> Result<(BlockEntry, Range)> {
         let count = state.entries.len() as u64;
         if count >= self.config.max_blocks {
@@ -592,7 +811,7 @@ impl Suballocator {
             .entries
             .iter()
             .filter(|entry| entry.block.heap == heap_index)
-            .try_fold(self.config.block_bytes, |sum, entry| {
+            .try_fold(block_bytes, |sum, entry| {
                 sum.checked_add(entry.block.bytes).ok_or(Error::Overflow)
             })?;
         if heap_backing > heap_size {
@@ -612,15 +831,15 @@ impl Suballocator {
             .map_err(|_| Error::Internal("shared block metadata".into()))?;
         // All metadata is reserved before vkAllocateMemory, so a native
         // block is counted only after the actual driver allocation succeeds.
-        let mut ranges = RangeBook::new(self.config.block_bytes)?;
+        let mut ranges = BlockRanges::new(block_bytes, self.policy.fit)?;
         let range = ranges
             .reserve(requirement.size, requirement.alignment)?
             .ok_or_else(|| Error::Internal("new shared block must fit at zero".into()))?;
-        let mut reservation = self.ctx.ledger.reserve(category, self.config.block_bytes)?;
+        let mut reservation = self.ctx.ledger.reserve(category, block_bytes)?;
         let memory = unsafe {
             self.ctx.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
-                    .allocation_size(self.config.block_bytes)
+                    .allocation_size(block_bytes)
                     .memory_type_index(memory_type),
                 None,
             )
@@ -628,12 +847,9 @@ impl Suballocator {
         .map_err(|e| Error::vk("vkAllocateMemory(shared block)", e))?;
         let mapped = if self.host_mapped {
             match unsafe {
-                self.ctx.device.map_memory(
-                    memory,
-                    0,
-                    self.config.block_bytes,
-                    vk::MemoryMapFlags::empty(),
-                )
+                self.ctx
+                    .device
+                    .map_memory(memory, 0, block_bytes, vk::MemoryMapFlags::empty())
             } {
                 Ok(ptr) => match std::ptr::NonNull::new(ptr.cast::<u8>()) {
                     Some(ptr) => Some(MappedAddress(ptr)),
@@ -665,7 +881,7 @@ impl Suballocator {
                     memory_type,
                     heap: heap_index,
                     category,
-                    bytes: self.config.block_bytes,
+                    bytes: block_bytes,
                     reservation,
                     native_lock: Mutex::new(()),
                     mapped,
@@ -693,11 +909,18 @@ impl Suballocator {
         if self.ctx.check_health().is_err() {
             entry.retired = true;
         }
-        if entry.ranges.live == 0 {
+        if entry.ranges.live() == 0 {
             let retired = entry.retired;
-            let idle_count = state.entries.iter().filter(|e| e.ranges.live == 0).count() as u64;
+            let idle_count = state
+                .entries
+                .iter()
+                .filter(|e| e.ranges.live() == 0)
+                .count() as u64;
             if retired || idle_count > self.config.max_idle_blocks {
-                state.entries.swap_remove(idx);
+                let removed = state.entries.swap_remove(idx);
+                state.reclaimed_probes = state
+                    .reclaimed_probes
+                    .saturating_add(removed.ranges.probes());
             }
         }
     }

@@ -10,7 +10,7 @@ pub trait Element:
 {
 }
 macro_rules! elem{($($t:ty),*)=>{$(impl private::Sealed for $t{} impl Element for $t{})*};}
-elem!(i32, i64, u8, bool);
+elem!(i8, i16, i32, i64, u8, u16, u32, u64, bool);
 
 /// Read-only typed storage shared between validated nonnegative-stride views.
 #[derive(Debug, Clone)]

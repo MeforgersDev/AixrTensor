@@ -20,3 +20,8 @@ pub use optimizer::{
 pub use pipeline::{
     optimize_pipeline, Pass, PipelineOptions, PipelineReport, PipelineResult, Stage, Stop,
 };
+
+pub mod effect_ir;
+pub mod typed;
+pub mod typed_cache;
+pub mod typed_fusion;

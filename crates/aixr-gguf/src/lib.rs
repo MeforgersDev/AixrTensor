@@ -2,8 +2,11 @@
 //! order (fastest dimension first), not conventional row-major shape order.
 use aixr_precision::{Bf16, F16};
 use std::collections::BTreeMap;
+pub mod convert;
+pub mod encoder;
 mod kblocks;
 mod mapped;
+pub mod writer;
 pub use kblocks::KBlock;
 pub use mapped::MappedFiles;
 
@@ -143,8 +146,13 @@ pub struct Gguf<'a> {
     shard_indices: Vec<usize>,
     shard_count: usize,
     max_elements: usize,
+    borrowed_index: bool,
 }
 impl<'a> Gguf<'a> {
+    /// Whether this is a virtual borrowed tensor set, not an on-disk GGUF layout.
+    pub fn is_borrowed_index(&self) -> bool {
+        self.borrowed_index
+    }
     pub fn data_offset(&self) -> usize {
         self.data_offset
     }
@@ -453,6 +461,7 @@ pub fn parse<'a>(data: &'a [u8], limits: &Limits) -> Result<Gguf<'a>> {
         shard_indices,
         shard_count: 1,
         max_elements: limits.max_elements,
+        borrowed_index: false,
     })
 }
 
@@ -556,4 +565,85 @@ pub fn parse_shards<'a>(
     }
     first.shard_count = files.len();
     Ok(first)
+}
+
+/// Borrowed descriptor and slice index used by native model importers. This
+/// is a logical tensor set, not a parsed GGUF file; metadata consumers must
+/// explicitly account for the source architecture/layout convention.
+pub struct BorrowedTensor<'a> {
+    pub name: &'a str,
+    pub dimensions: Vec<usize>,
+    pub dtype: Type,
+    pub bytes: &'a [u8],
+}
+/// Validate every descriptor and byte count without copying source storage.
+/// The resulting index is intentionally not eligible for GGUF serialization
+/// or quantization until the importer applies any layout conversion.
+pub fn borrowed_tensor_index<'a>(
+    metadata: BTreeMap<&'a str, Value<'a>>,
+    tensors: Vec<BorrowedTensor<'a>>,
+    limits: &Limits,
+) -> Result<Gguf<'a>> {
+    if tensors.len() > limits.max_tensors || metadata.len() > limits.max_metadata {
+        return Err(Error::Limit("borrowed source metadata"));
+    }
+    let mut descriptors = Vec::new();
+    let mut payloads = Vec::new();
+    let mut index = BTreeMap::new();
+    descriptors
+        .try_reserve_exact(tensors.len())
+        .map_err(|_| Error::Limit("allocation"))?;
+    payloads
+        .try_reserve_exact(tensors.len())
+        .map_err(|_| Error::Limit("allocation"))?;
+    let mut offset = 0usize;
+    for t in tensors {
+        if t.name.is_empty()
+            || t.name.contains('\0')
+            || t.name.len() >= 64
+            || !(1..=4).contains(&t.dimensions.len())
+            || index.insert(t.name, descriptors.len()).is_some()
+        {
+            return Err(Error::Invalid("borrowed tensor descriptor"));
+        }
+        let elements = t.dimensions.iter().try_fold(1usize, |n, &d| {
+            if d == 0 {
+                return Err(Error::Invalid("borrowed tensor dimension"));
+            }
+            n.checked_mul(d).ok_or(Error::Overflow)
+        })?;
+        if elements > limits.max_elements {
+            return Err(Error::Limit("borrowed tensor elements"));
+        }
+        let (n, b) = t.dtype.block();
+        if !t.dimensions[0].is_multiple_of(n)
+            || (elements / n).checked_mul(b).ok_or(Error::Overflow)? != t.bytes.len()
+        {
+            return Err(Error::Invalid("borrowed tensor byte length"));
+        }
+        descriptors.push(Descriptor {
+            name: t.name,
+            dimensions: t.dimensions,
+            dtype: t.dtype,
+            offset,
+            elements,
+            bytes: t.bytes.len(),
+        });
+        offset = offset.checked_add(t.bytes.len()).ok_or(Error::Overflow)?;
+        payloads.push(t.bytes);
+    }
+    let shard_indices = vec![0; descriptors.len()];
+    Ok(Gguf {
+        version: 3,
+        metadata,
+        alignment: 1,
+        data_offset: 0,
+        descriptors,
+        payloads,
+        index,
+        shard_indices,
+        shard_count: 1,
+        max_elements: limits.max_elements,
+        borrowed_index: true,
+    })
 }

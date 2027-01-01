@@ -10,6 +10,7 @@ use aixr_pipeline_runtime::{
     parse, PipelineLimits, VulkanRegistration,
 };
 use serde::{Deserialize, Serialize};
+mod suballocation_abi;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -22,6 +23,7 @@ use std::{
     },
     time::Duration,
 };
+pub use suballocation_abi::*;
 
 pub const OK: i32 = 0;
 pub const INVALID: i32 = 1;

@@ -788,20 +788,32 @@ fn native_reductions_scalar_multi_axis_and_empty_lanes() {
     assert_eq!(values(&r, "S"), [0.; 2]);
     assert_eq!(values(&r, "L"), [f64::NEG_INFINITY; 2]);
     for op in ["ReduceMean", "ReduceMax", "ReduceMin"] {
-        assert!(import(
+        let nonempty = import(
             &model(vec![
                 tensor("A", 11, &[2, 0], 9, vec![]),
                 node(
                     op,
                     &["A"],
                     "R",
-                    vec![attrs("axes", &[1]), attr("keepdims", 0)]
+                    vec![attrs("axes", &[1]), attr("keepdims", 0)],
                 ),
-                val(12, "R", 11, &[2])
+                val(12, "R", 11, &[2]),
             ]),
-            &l
-        )
-        .is_err());
+            &l,
+        );
+        if op == "ReduceMean" {
+            assert!(nonempty.is_err());
+        } else {
+            let g = nonempty.unwrap();
+            let result = aixr_graph::execute(&g, &TensorSet::new(), &l).unwrap();
+            let expected = if op == "ReduceMax" {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            assert_eq!(values(&result, "R"), [expected; 2]);
+            assert_eq!(g.nodes[0].op, aixr_graph::schema::Operation::BroadcastTo);
+        }
         // Unreduced empty dimension gives no output elements; defined vacuity.
         let g = import(
             &model(vec![

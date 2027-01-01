@@ -6,6 +6,7 @@ use crate::{
     export_legacy_native_copy, export_versioned_native_copy, pointers, CopyMode, DLPackDType,
     ImportLimits, InteropTensor, LegacyOwner, NativeTensor, VersionedOwner,
 };
+use crate::{Complex32, Complex64, ComplexBFloat, ComplexHalf};
 use aixr_core::DType;
 use std::{
     cell::RefCell,
@@ -31,6 +32,12 @@ struct Handles {
     items: BTreeMap<DlHandle, InteropTensor>,
     logical_bytes: usize,
 }
+// Reserve namespace bits, separating DLPack handles from ordinary low
+// sequence tokens in current other Aixr registries. This is not a global
+// namespace guarantee for unrelated libraries. The monotonically
+// increasing generation is never reused, even after release.
+const HANDLE_NAMESPACE: u64 = 0xD1A0_0000_0000_0000;
+const HANDLE_GENERATION_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 fn registry() -> &'static Mutex<Handles> {
     static REG: OnceLock<Mutex<Handles>> = OnceLock::new();
@@ -45,9 +52,10 @@ fn insert(t: InteropTensor) -> Result<DlHandle> {
     }
     let seq = loop {
         let current = NEXT.load(Ordering::Relaxed);
-        let next = current
-            .checked_add(1)
-            .ok_or_else(|| err(K::Overflow, "interop handle sequence exhausted"))?;
+        if current > HANDLE_GENERATION_MASK {
+            return Err(err(K::Overflow, "interop handle generation exhausted"));
+        }
+        let next = current + 1;
         if NEXT
             .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
@@ -55,7 +63,9 @@ fn insert(t: InteropTensor) -> Result<DlHandle> {
             break current;
         }
     };
-    let id = DlHandle { token: seq };
+    let id = DlHandle {
+        token: HANDLE_NAMESPACE | seq,
+    };
     r.items.insert(id, t);
     r.logical_bytes += bytes;
     Ok(id)
@@ -517,6 +527,97 @@ read_native_int!(
     read_bool8
 );
 
+read_native_int!(aixr_dlpack_tensor_read_i8, I8, i8, Ok::<_, Error>, read_i8);
+read_native_int!(
+    aixr_dlpack_tensor_read_i16,
+    I16,
+    i16,
+    Ok::<_, Error>,
+    read_i16
+);
+read_native_int!(
+    aixr_dlpack_tensor_read_u16,
+    U16,
+    u16,
+    Ok::<_, Error>,
+    read_u16
+);
+read_native_int!(
+    aixr_dlpack_tensor_read_u32,
+    U32,
+    u32,
+    Ok::<_, Error>,
+    read_u32
+);
+read_native_int!(
+    aixr_dlpack_tensor_read_u64,
+    U64,
+    u64,
+    Ok::<_, Error>,
+    read_u64
+);
+read_native_int!(
+    aixr_dlpack_tensor_read_complex32,
+    Complex32,
+    ComplexHalf,
+    Ok::<_, Error>,
+    read_complex32
+);
+read_native_int!(
+    aixr_dlpack_tensor_read_bcomplex32,
+    BComplex32,
+    ComplexBFloat,
+    Ok::<_, Error>,
+    read_bcomplex32
+);
+read_native_int!(
+    aixr_dlpack_tensor_read_complex64,
+    Complex64,
+    Complex32,
+    Ok::<_, Error>,
+    read_complex64
+);
+read_native_int!(
+    aixr_dlpack_tensor_read_complex128,
+    Complex128,
+    Complex64,
+    Ok::<_, Error>,
+    read_complex128
+);
+macro_rules! read_compact_bits {
+    ($name:ident, $dtype:ident, $borrowed:ident) => {
+        /// Copy exact raw compact floating bits, including signed zero and NaN payload.
+        /// # Safety
+        /// out and n are valid writable disjoint ranges. NULL/0 queries n.
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            id: DlHandle,
+            out: *mut u16,
+            capacity: usize,
+            n: *mut usize,
+        ) -> Status {
+            boundary(|| {
+                let native = tensor(id)?;
+                if !read_admission(&native, DLPackDType::$dtype, out.is_null(), capacity, n)? {
+                    return Ok(());
+                }
+                pointers::check(out.cast_const(), native.numel())?;
+                match native {
+                    InteropTensor::Borrowed(v) => unsafe {
+                        pointers::copy_out(&v.$borrowed()?, out, capacity, n)
+                    },
+                    InteropTensor::Owned(NativeTensor::Compact(t)) => unsafe {
+                        pointers::copy_out(t.bits(), out, capacity, n)
+                    },
+                    _ => Err(err(K::UnsupportedDType, "compact storage dtype mismatch")),
+                }
+            })
+        }
+    };
+}
+read_compact_bits!(aixr_dlpack_tensor_read_f16_bits, F16, read_f16_bits);
+read_compact_bits!(aixr_dlpack_tensor_read_bf16_bits, BF16, read_bf16_bits);
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AbiLayout {
@@ -566,5 +667,190 @@ pub unsafe extern "C" fn aixr_dlpack_abi_layout(out: *mut AbiLayout) -> Status {
                 },
             )
         }
+    })
+}
+
+fn policy_from_abi(policy: i32) -> Result<aixr_integer::OverflowPolicy> {
+    use aixr_integer::OverflowPolicy::*;
+    match policy {
+        0 => Ok(Checked),
+        1 => Ok(Saturating),
+        2 => Ok(Wrapping),
+        _ => Err(err(K::InvalidData, "unknown overflow policy")),
+    }
+}
+fn arithmetic_from_abi(op: i32) -> Result<aixr_integer::Arithmetic> {
+    use aixr_integer::Arithmetic::*;
+    match op {
+        0 => Ok(Add),
+        1 => Ok(Sub),
+        2 => Ok(Mul),
+        3 => Ok(Div),
+        4 => Ok(Rem),
+        5 => Ok(Min),
+        6 => Ok(Max),
+        _ => Err(err(K::InvalidData, "unknown integer arithmetic operation")),
+    }
+}
+const MAX_MAC: usize = 67_108_864;
+
+/// Actual integer arithmetic on native typed copies or materialized views.
+/// Output slot is unchanged on error. Imported handles remain owned by caller.
+///
+/// # Safety
+/// out points to valid disjoint writable storage and must not overwrite
+/// an owned handle. Inputs are live numeric tokens, not pointers.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_dlpack_integer_binary(
+    a: DlHandle,
+    b: DlHandle,
+    op: i32,
+    policy: i32,
+    out: *mut DlHandle,
+) -> Status {
+    boundary(|| {
+        pointers::check(out.cast_const(), 1)?;
+        let op = arithmetic_from_abi(op)?;
+        let policy = policy_from_abi(policy)?;
+        let x = tensor(a)?.materialize()?;
+        let y = tensor(b)?.materialize()?;
+        let result = x.integer_binary(&y, op, policy, ImportLimits::default())?;
+        let id = insert(result.into())?;
+        unsafe { pointers::write(out, id) }
+    })
+}
+
+/// Native row-major ordered integer reduction; axis -1 means all axes.
+/// # Safety
+/// out points to valid disjoint writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_dlpack_integer_reduce(
+    a: DlHandle,
+    axis: i32,
+    op: i32,
+    policy: i32,
+    out: *mut DlHandle,
+) -> Status {
+    boundary(|| {
+        use aixr_integer::Reduction::*;
+        pointers::check(out.cast_const(), 1)?;
+        let axis = match axis {
+            -1 => None,
+            a if a >= 0 => Some(a as usize),
+            _ => return Err(err(K::InvalidShape, "axis must be -1 or nonnegative")),
+        };
+        let op = match op {
+            0 => Sum,
+            1 => Product,
+            2 => Min,
+            3 => Max,
+            _ => return Err(err(K::InvalidData, "unknown reduction")),
+        };
+        let policy = policy_from_abi(policy)?;
+        let x = tensor(a)?.materialize()?;
+        let id = insert(
+            x.integer_reduce(axis, op, policy, ImportLimits::default())?
+                .into(),
+        )?;
+        unsafe { pointers::write(out, id) }
+    })
+}
+
+/// Native integer matmul; bounded worst-case MAC count.
+/// # Safety
+/// out points to valid disjoint writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_dlpack_integer_matmul(
+    a: DlHandle,
+    b: DlHandle,
+    policy: i32,
+    out: *mut DlHandle,
+) -> Status {
+    boundary(|| {
+        pointers::check(out.cast_const(), 1)?;
+        let policy = policy_from_abi(policy)?;
+        let x = tensor(a)?.materialize()?;
+        let y = tensor(b)?.materialize()?;
+        let id = insert(
+            x.integer_matmul(&y, policy, ImportLimits::default(), MAX_MAC)?
+                .into(),
+        )?;
+        unsafe { pointers::write(out, id) }
+    })
+}
+
+/// Native compact F16/BF16 matrix multiply with F32 accumulation/output.
+/// # Safety
+/// out points to valid disjoint writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_dlpack_compact_matmul(
+    a: DlHandle,
+    b: DlHandle,
+    out: *mut DlHandle,
+) -> Status {
+    boundary(|| {
+        pointers::check(out.cast_const(), 1)?;
+        let x = tensor(a)?.materialize()?;
+        let y = tensor(b)?.materialize()?;
+        let id = insert(
+            x.compact_matmul(&y, ImportLimits::default(), MAX_MAC)?
+                .into(),
+        )?;
+        unsafe { pointers::write(out, id) }
+    })
+}
+
+/// Native complex arithmetic, equal-shape or scalar broadcast.
+/// # Safety
+/// out points to valid disjoint writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_dlpack_complex_binary(
+    a: DlHandle,
+    b: DlHandle,
+    op: i32,
+    out: *mut DlHandle,
+) -> Status {
+    boundary(|| {
+        use crate::ComplexOp::*;
+        pointers::check(out.cast_const(), 1)?;
+        let op = match op {
+            0 => Add,
+            1 => Sub,
+            2 => Mul,
+            _ => return Err(err(K::InvalidData, "unknown complex op")),
+        };
+        let x = tensor(a)?.materialize()?;
+        let y = tensor(b)?.materialize()?;
+        let id = insert(x.complex_binary(&y, op, ImportLimits::default())?.into())?;
+        unsafe { pointers::write(out, id) }
+    })
+}
+
+/// Import a live allocation exported or allocated by this producer. Determine
+/// actual accessible extent from its private registry rather than caller input.
+/// Reject unregistered descriptors without dereferencing them or consuming
+/// their source slot. For a known descriptor, subsequent failure consumes
+/// the acquired unique ownership and calls the original producer deleter.
+/// # Safety
+/// src/out are live disjoint slots. The source is the unique owned token or
+/// an unregistered token that the caller retains. Do not pass dangling copies.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_dlpack_import_self_allocated(
+    src: *mut *mut DLManagedTensorVersioned,
+    mode: i32,
+    out: *mut DlHandle,
+) -> Status {
+    boundary(|| {
+        pointers::check(out.cast_const(), 1)?;
+        let mode = CopyMode::try_from(mode)?;
+        let p = unsafe { pointers::read(src.cast_const()) }?;
+        let known = crate::export::known_extent(p)
+            .ok_or_else(|| err(K::Bounds, "no known producer allocation"))?;
+        let owner = unsafe { VersionedOwner::take(p) }?;
+        unsafe { pointers::write(src, std::ptr::null_mut()) }?;
+        let t =
+            unsafe { crate::borrowed::import_owner(owner, known, ImportLimits::default(), mode) }?;
+        let id = insert(t)?;
+        unsafe { pointers::write(out, id) }
     })
 }

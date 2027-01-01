@@ -43,6 +43,14 @@ static void *wait_thread(void *p){
     Waiter *w=p;atomic_store(&w->ready,1);
     w->status=aixr_pipeline_wait(w->r,w->s,w->j,5000,NULL,0,&w->needed);return NULL;
 }
+static char *suballocation_stats(uint64_t r){
+    size_t n=0;ok(aixr_pipeline_suballocation_stats(r,NULL,0,&n));
+    uint8_t guard=0xA5;size_t need=0;
+    assert(aixr_pipeline_suballocation_stats(r,&guard,1,&need)==AIXR_PIPELINE_BUFFER_TOO_SMALL);
+    assert(guard==0xA5&&need==n);
+    uint8_t *b=malloc(n+1);assert(b);
+    ok(aixr_pipeline_suballocation_stats(r,b,n,&n));b[n]=0;return (char*)b;
+}
 /* The existing C JSON registration/take API transports shared-block
  * policy and actual native per-stage trace without changing ABI v1. */
 static void shared_pipeline(Blob p,Blob x,const char *uuid){
@@ -64,8 +72,32 @@ static void shared_pipeline(Blob p,Blob x,const char *uuid){
         assert(strstr(shared,i?"\"delta\":{\"native_blocks_allocated\":0,":"\"delta\":{\"native_blocks_allocated\":2,"));
         free(result);ok(aixr_pipeline_result_release(r,s,h));
     }
+    char *stats=suballocation_stats(r);
+    assert(strstr(stats,"\"device_id\":\"accel\"")&&strstr(stats,uuid));
+    assert(strstr(stats,"\"suballocation\":{")&&strstr(stats,"\"backing_bytes\":8192"));
+    free(stats);
+    assert(sizeof(aixr_pipeline_suballocation_purge_t)==40);
+    aixr_pipeline_suballocation_purge_t removed={9,0,1,2,3,4};
+    assert(aixr_pipeline_purge_suballocation(r,(const uint8_t*)"accel",5,NULL)==AIXR_PIPELINE_INVALID);
+    assert(aixr_pipeline_purge_suballocation(r,(const uint8_t*)"missing",7,&removed)==AIXR_PIPELINE_INVALID);
+    assert(removed.enabled==9&&removed.removed_bytes==2&&removed.retired_bytes==4);
+    ok(aixr_pipeline_purge_suballocation(r,(const uint8_t*)"accel",5,&removed));
+    const uint64_t released=removed.removed_bytes,retired=removed.retired_bytes;
+    assert(removed.enabled==1&&removed.reserved==0);
+    assert(removed.removed_blocks+removed.retired_blocks==2&&released+retired==8192);
+    stats=suballocation_stats(r);
+    char want[128];int bytes=snprintf(want,sizeof want,"\"backing_bytes\":%llu",(unsigned long long)retired);
+    assert(bytes>0&&(size_t)bytes<sizeof want&&strstr(stats,want));free(stats);
+    ok(aixr_pipeline_purge_suballocation(r,(const uint8_t*)"accel",5,&removed));
+    assert(removed.enabled==1&&removed.removed_bytes==0&&removed.retired_bytes==0);
+    uint64_t j=submit(r,s,p,x),h=0;char *status=wait_status(r,s,j);
+    assert(strstr(status,"\"phase\":\"completed\""));free(status);
+    ok(aixr_pipeline_take(r,s,j,&h));char *result=read_result(r,s,h);
+    assert(strstr(result,"\"data\":[2.0,8.0,0.0,0.0]")&&strstr(result,"\"data\":[1.0,4.0,0.0,0.0]"));
+    assert(strstr(result,"\"fallback_used\":false"));free(result);
+    ok(aixr_pipeline_result_release(r,s,h));
     ok(aixr_pipeline_session_close(r,s));ok(aixr_pipeline_runtime_destroy(r));
-    puts("pipeline C shared native blocks: cold two, warm zero new allocations; exact graph values and typed registration PASS");
+    printf("pipeline C shared blocks: cold two/warm zero, direct stats/purge released=%llu retired=%llu, repeated purge zero; exact post-purge graph values PASS\n",(unsigned long long)released,(unsigned long long)retired);
 }
 int main(int argc,char **argv){
     assert(argc==3||argc==4);int gpu=argc==4;
@@ -122,6 +154,18 @@ int main(int argc,char **argv){
         assert(strstr((char*)poolstats,"\"staging_live_bytes\":0"));}
     else assert(strcmp((char*)poolstats,"[]")==0);
     free(poolstats);
+    char *shared_stats=suballocation_stats(r);
+    aixr_pipeline_suballocation_purge_t shared_removed={9,9,9,9,9,9};
+    if(gpu){
+        assert(strstr(shared_stats,"\"device_id\":\"accel\"")&&!strstr(shared_stats,"\"suballocation\":"));
+        ok(aixr_pipeline_purge_suballocation(r,(const uint8_t*)"accel",5,&shared_removed));
+        assert(shared_removed.enabled==0&&shared_removed.reserved==0&&shared_removed.removed_blocks==0&&shared_removed.removed_bytes==0&&shared_removed.retired_blocks==0&&shared_removed.retired_bytes==0);
+    }else{
+        assert(strcmp(shared_stats,"[]")==0);
+        assert(aixr_pipeline_purge_suballocation(r,(const uint8_t*)"accel",5,&shared_removed)==AIXR_PIPELINE_INVALID);
+        assert(shared_removed.enabled==9);
+    }
+    free(shared_stats);
     aixr_pipeline_device_pool_purge_t device_removed={0,0};
     if(gpu){
         ok(aixr_pipeline_purge_device_pool(r,(const uint8_t*)"accel",5,&device_removed));

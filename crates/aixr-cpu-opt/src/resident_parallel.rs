@@ -49,6 +49,93 @@ impl CpuTopology {
         ))
     }
 }
+/// Deterministic affinity planning over observed allowed CPU topology.
+/// None/unknown metadata is rejected when a policy needs it; selecting
+/// CPUs on a NUMA node does not claim physical memory-page placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopologyPolicy {
+    FirstAllowed,
+    DistinctPhysicalCores,
+    NumaLocal { node: u32, distinct_cores: bool },
+    SpreadNuma { distinct_cores: bool },
+}
+impl CpuTopology {
+    pub fn select_workers(&self, workers: usize, policy: TopologyPolicy) -> Result<Vec<usize>> {
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+        if !(1..=256).contains(&workers) || workers > self.allowed.len() {
+            return Err(bad("topology worker count"));
+        }
+        let mut locations = self.allowed.iter().collect::<Vec<_>>();
+        locations.sort_by_key(|c| c.logical_cpu);
+        if locations
+            .windows(2)
+            .any(|w| w[0].logical_cpu == w[1].logical_cpu)
+        {
+            return Err(bad("duplicate observed logical CPU"));
+        }
+        let distinct = match policy {
+            TopologyPolicy::DistinctPhysicalCores => true,
+            TopologyPolicy::NumaLocal { distinct_cores, .. }
+            | TopologyPolicy::SpreadNuma { distinct_cores } => distinct_cores,
+            TopologyPolicy::FirstAllowed => false,
+        };
+        if let TopologyPolicy::NumaLocal { node, .. } = policy {
+            locations.retain(|c| c.numa_node == Some(node));
+        }
+        if distinct {
+            let mut cores = BTreeSet::new();
+            let mut eligible = Vec::new();
+            for c in locations {
+                let package = c
+                    .package
+                    .ok_or_else(|| bad("physical CPU package metadata unavailable"))?;
+                let core = c
+                    .core
+                    .ok_or_else(|| bad("physical CPU core metadata unavailable"))?;
+                if cores.insert((package, core)) {
+                    eligible.push(c);
+                }
+            }
+            locations = eligible;
+        }
+        let ordered: Vec<usize> = if matches!(policy, TopologyPolicy::SpreadNuma { .. }) {
+            let mut groups = BTreeMap::<u32, VecDeque<usize>>::new();
+            for c in locations {
+                let node = c
+                    .numa_node
+                    .ok_or_else(|| bad("NUMA node metadata unavailable"))?;
+                groups.entry(node).or_default().push_back(c.logical_cpu);
+            }
+            let mut ordered = Vec::new();
+            loop {
+                let mut active = false;
+                for group in groups.values_mut() {
+                    if let Some(cpu) = group.pop_front() {
+                        ordered.push(cpu);
+                        active = true;
+                    }
+                }
+                if !active {
+                    break;
+                }
+            }
+            ordered
+        } else {
+            locations.iter().map(|c| c.logical_cpu).collect()
+        };
+        if ordered.len() < workers {
+            return Err(bad("topology policy lacks enough eligible CPUs"));
+        }
+        Ok(ordered.into_iter().take(workers).collect())
+    }
+    /// Refresh and verify CPU affinity when creating a runnable native plan.
+    pub fn discover_placement(workers: usize, policy: TopologyPolicy) -> Result<WorkerPlacement> {
+        Self::discover()?
+            .select_workers(workers, policy)
+            .map(WorkerPlacement::Pinned)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{bad, CpuLocation, Result};
@@ -165,7 +252,7 @@ pub struct ResidentParallelRun {
     pub retained_rhs_bytes: usize,
     pub dense_conversion_bytes: usize,
 }
-fn observe() -> Option<usize> {
+pub(crate) fn observe() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
         linux::current()
@@ -175,7 +262,32 @@ fn observe() -> Option<usize> {
         None
     }
 }
-fn pin(cpu: usize) -> Result<()> {
+/// Revalidate only the live affinity mask at dispatch admission. Full
+/// package/core/node discovery is separate and never inferred from CPU IDs.
+pub(crate) fn validate_allowed(ids: &[usize], workers: usize) -> Result<()> {
+    if ids.len() != workers {
+        return Err(bad("one CPU per requested worker"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mask = linux::mask()?;
+        let mut seen = std::collections::BTreeSet::new();
+        for &cpu in ids {
+            if cpu >= libc::CPU_SETSIZE as usize
+                || !seen.insert(cpu)
+                || !unsafe { libc::CPU_ISSET(cpu, &mask) }
+            {
+                return Err(bad("worker CPU disallowed or duplicated"));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(CpuError::UnsupportedKernel(
+        "worker pinning requires Linux".into(),
+    ))
+}
+pub(crate) fn pin(cpu: usize) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         linux::pin(cpu)

@@ -30,8 +30,13 @@ pub use backend::{
     AsyncStats, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp,
     ExecutionStats, GpuTypedTensor, GpuTypedView, PressureReclaimStats, RowReduction,
     TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLayout, TypedLogical,
-    TypedOverflow, TypedPackedStrategy, TypedReduction, TypedReductionLimits, TypedReuse,
-    TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor, UnaryOp, VulkanBackend,
+    TypedMatmulAccumulator, TypedMatmulAlgorithm, TypedOverflow, TypedPackedStrategy,
+    TypedReduction, TypedReductionAlgorithm, TypedReductionLimits, TypedReductionPreference,
+    TypedReuse, TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor, UnaryOp, VulkanBackend,
+};
+pub use backend::{
+    GpuSparseMatrix, GpuSparseSequence, SparseFormat, SparseMatrixSpec, SparsePayload,
+    SparseSequenceLimits, SparseSequencePreflight, SparseWorkLimits,
 };
 pub use backend::{
     SignedFenceDType, SignedFenceEvent, SignedFenceEventInfo, SignedFenceExecution,
@@ -54,5 +59,8 @@ pub use spatial::{
     preflight_conv2d, preflight_pool2d, Conv2dOptions, Pool2dOptions, PoolKind, SpatialWorkLimit,
 };
 pub use staging_pool::{StagingPoolConfig, StagingPoolPurge, StagingPoolUsage};
-pub use suballocation::{SuballocationConfig, SuballocationPurge, SuballocationUsage};
+pub use suballocation::{
+    SuballocationConfig, SuballocationFit, SuballocationGrowth, SuballocationPolicy,
+    SuballocationPurge, SuballocationUsage,
+};
 pub use transfer::{TransferAdapter, TransferBudget, TransferPath, TransferReport};

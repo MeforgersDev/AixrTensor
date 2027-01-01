@@ -56,25 +56,41 @@ fn mul(a: i128, b: i128) -> Result<i128> {
 pub enum DLPackDType {
     F32,
     F64,
+    I8,
+    I16,
     I32,
     I64,
     U8,
+    U16,
+    U32,
+    U64,
+    F16,
+    BF16,
+    Complex32,
+    BComplex32,
+    Complex64,
+    Complex128,
     Bool,
 }
 impl DLPackDType {
     pub const fn size_bytes(self) -> usize {
         match self {
-            Self::F32 | Self::I32 => 4,
-            Self::F64 | Self::I64 => 8,
-            Self::U8 | Self::Bool => 1,
+            Self::F32 | Self::I32 | Self::U32 | Self::Complex32 | Self::BComplex32 => 4,
+            Self::F64 | Self::I64 | Self::U64 | Self::Complex64 => 8,
+            Self::Complex128 => 16,
+            Self::F16 | Self::BF16 | Self::I16 | Self::U16 => 2,
+            Self::I8 | Self::U8 | Self::Bool => 1,
         }
     }
     pub const fn abi(self) -> DLDataType {
         DLDataType {
             code: match self {
-                Self::F32 | Self::F64 => K_DL_FLOAT,
-                Self::I32 | Self::I64 => K_DL_INT,
-                Self::U8 => K_DL_UINT,
+                Self::F16 | Self::F32 | Self::F64 => K_DL_FLOAT,
+                Self::I8 | Self::I16 | Self::I32 | Self::I64 => K_DL_INT,
+                Self::U8 | Self::U16 | Self::U32 | Self::U64 => K_DL_UINT,
+                Self::BF16 => K_DL_BFLOAT,
+                Self::Complex32 | Self::Complex64 | Self::Complex128 => K_DL_COMPLEX,
+                Self::BComplex32 => K_DL_BCOMPLEX,
                 Self::Bool => K_DL_BOOL,
             },
             bits: (self.size_bytes() * 8) as u8,
@@ -86,6 +102,17 @@ impl DLPackDType {
             return Err(err(K::UnsupportedDType, "DLPack requires one scalar lane"));
         }
         Ok(match (d.code, d.bits) {
+            (K_DL_FLOAT, 16) => Self::F16,
+            (K_DL_BFLOAT, 16) => Self::BF16,
+            (K_DL_COMPLEX, 32) => Self::Complex32,
+            (K_DL_BCOMPLEX, 32) => Self::BComplex32,
+            (K_DL_COMPLEX, 64) => Self::Complex64,
+            (K_DL_COMPLEX, 128) => Self::Complex128,
+            (K_DL_INT, 8) => Self::I8,
+            (K_DL_INT, 16) => Self::I16,
+            (K_DL_UINT, 16) => Self::U16,
+            (K_DL_UINT, 32) => Self::U32,
+            (K_DL_UINT, 64) => Self::U64,
             (K_DL_FLOAT, 32) => Self::F32,
             (K_DL_FLOAT, 64) => Self::F64,
             (K_DL_INT, 32) => Self::I32,
@@ -292,7 +319,7 @@ pub unsafe fn plan_descriptor(
         })
     }
 }
-/// Checked native six-dtype descriptor planning, including signed strides.
+/// Checked native scalar descriptor planning, including signed strides.
 /// # Safety
 /// Same obligations as plan_descriptor.
 pub unsafe fn plan_typed_descriptor(

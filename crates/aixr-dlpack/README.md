@@ -1,9 +1,11 @@
 # aixr-dlpack
 
-Native CPU DLPack import/export for F32, F64, I32, I64, U8 and BOOL8 AixrTensor values. This package
-implements **explicit independent copies only**. The current native core owns
-immutable typed Vec storage, so it cannot safely advertise zero-copy imported
-foreign allocations or mutable aliases of original native storage.
+Native CPU DLPack import/export for 17 scalar encodings: signed and unsigned
+8/16/32/64-bit integers, BOOL8, F16/BF16/F32/F64, complex F16 and BF16 pairs,
+complex64 and complex128. Independent copies are the default. Versioned
+read-only foreign storage can be retained explicitly under the producer
+lifetime/immutability contract. Immutable owned native tensors never export
+writable aliases of their backing storage.
 
 ## Usage
 
@@ -42,7 +44,7 @@ assert_eq!(value.to_vec()?, vec![i64::MIN, 9_007_199_254_740_993, i64::MAX]);
 
 Existing floating Rust functions remain float-only; typed descriptor planning
 and typed copy methods are explicit alternatives. C import/export handles
-can now own any of the six dtypes. Integer/BOOL C reader functions require
+can own any of the supported scalar dtypes. Integer/BOOL C reader functions require
 the exact dtype; no implicit float conversion or Boolean/U8 reinterpretation.
 
 C callers use `include/aixr_dlpack.h` with the official DLPack header. Its
@@ -66,12 +68,13 @@ use a writable out slot to overwrite another still-owned token.
   read. Version 1.0–1.4 is accepted for this restricted subset; future minor
   versions and unsupported flags are rejected conservatively.
 - Only CPU device type `kDLCPU`, device ID 0, native-endian scalar
-  `kDLFloat` 32/64 bits, `kDLInt` 32/64 bits, `kDLUInt` 8 bits, and
-  `kDLBool` 8 bits (canonical bytes 0/1) with one lane are supported.
-  Noncanonical Boolean bytes fail before constructing Rust Boolean values.
-  GPU, pinned/managed
-  devices, quantized/packed types, other devices, and synchronization streams
-  are not implemented or claimed.
+  `kDLFloat` 16/32/64 bits, `kDLBfloat` 16 bits, `kDLInt`/`kDLUInt`
+  8/16/32/64 bits, `kDLComplex` 32/64/128 bits, `kDLBcomplex` 32 bits
+  and `kDLBool` 8 bits (canonical bytes 0/1) with one lane are supported.
+  Compact floats and complex pairs retain exact raw payload bits. Arithmetic
+  applies the specified native accumulation/overflow policy; unsupported
+  quantized/subbyte/vector-lane/FP8 formats are rejected, as are all GPU,
+  pinned/managed and non-CPU devices.
 - DLPack uses signed element strides and a byte offset. A checked i128 span
   calculation validates minimum and maximum addresses and every logical element
   is copied in row-major order. Positive, zero (broadcast), and negative
@@ -90,11 +93,23 @@ use a writable out slot to overwrite another still-owned token.
   field. Null/alignment/address arithmetic and all reachable span bounds are
   checked; this does not prove an arbitrary non-null pointer is valid or safe
   to dereference. Producer deleters must be valid non-unwinding callbacks.
-- Exports own an independent **writable** buffer, allocated in 256-byte-aligned
+- For known allocation bounds without raw pointer trust, construct
+  `CpuBackedView` from an actual Rust slice (including a live read-only file
+  mapping). Its signed-stride offsets and exact scalar-byte ranges are checked
+  against the real slice length. A versioned copy/allocator-produced managed
+  object can also be imported through `aixr_dlpack_import_self_allocated`:
+  no caller extent is needed, unknown descriptors are rejected without
+  dereferencing them, and changed data/metadata pointers, dtype, device or
+  metadata rank beyond the actual allocation are rejected before data reads.
+  For owned registered objects, even the ordinary caller-extent route refuses
+  an extent larger than the known allocation. Under the unique-token contract,
+  a rejected owned descriptor still reclaims the original producer manager.
+- Copy exports own an independent **writable** buffer, allocated in 256-byte-aligned
   blocks, plus owned shape/stride metadata. The nonempty address alignment is
   checked. Versioned exports use version 1.4 and IS_COPIED, byte_offset zero,
-  compact explicit strides. Legacy DLPack has no copy flag but also receives a
-  copy. The original native tensor can be dropped or changed independently.
+  compact explicit strides. The separate fresh allocation API produces
+  zero-initialized writable storage with flags zero (not a copy). Legacy
+  DLPack has no copy flag but also receives a copy. The original native tensor can be dropped or changed independently.
   Dropping a Rust export RAII wrapper calls its deleter; `into_raw` hands off
   ownership so the consumer must call the standard deleter exactly once.
 - Release helpers clear the caller's managed slot before invoking its deleter;
@@ -104,12 +119,19 @@ use a writable out slot to overwrite another still-owned token.
 - Default Rust import/export limits: rank <= native core MAX_RANK, 16,777,216
   logical elements, 128 MiB logical bytes, 1 GiB touched span. C handle
   registry adds a 4096-live-handle and 512 MiB cumulative logical quota.
+  Additionally the versioned producer registry retains at most 4096
+  live managed allocations and 512 MiB charged aligned payload + metadata.
   These quotas are not actual process RSS, allocator overhead, or total
   temporary-memory guarantees. The foreign allocation may already exist
   independently of this library.
-- The crate has no Python capsule, stream synchronization, DLPack fast Python
-  C exchange protocol, GPU buffer, zero-copy, training pointer sharing, or
-  application-wide allocation validation claims. The C error boundary catches
+- The crate has no Python capsule, official DLPack fast **Python** C exchange
+  table, GPU buffer or stream synchronization, mutable owned-native aliases,
+  training pointer sharing, or application-wide allocation validation claims.
+  The native-only exchange discovery table is a separate ABI, not a
+  `DLPackExchangeAPI` object. It exposes the official
+  `DLPackManagedTensorAllocator` signature, versioned lifetime/copy/known
+  extent functions, explicit CPU identity and capability lookup. A CPU
+  current-work-stream query returns NULL. No Python runtime is required. The C error boundary catches
   Rust unwinds; abort-mode builds, process OOM abort and invalid foreign memory
   accesses cannot be recovered.
 
@@ -128,6 +150,23 @@ DLPACK_INCLUDE=/tmp/dlpack-reference/include crates/aixr-dlpack/tests/run_c_harn
 DLPACK_INCLUDE=/tmp/dlpack-reference/include crates/aixr-dlpack/tests/run_c_harness.sh release
 ```
 
+## Native typed computation and discovery
+
+`NativeTensor::integer_binary`, `integer_reduce` and `integer_matmul`
+perform actual typed Rust integer operations (same dtype, explicit checked,
+wrapping or saturating policy). U64 multiplication above i128::MAX preserves
+the exact low word for wrapping and correctly rejects/saturates otherwise.
+Matrix work and allocation are separately bounded. Compact F16/BF16 matmul
+uses native 16-bit storage and ordered F32 accumulation directly; complex
+arithmetic supports equal-shape/scalar operations, with compact-pair
+arithmetic decoding to F32 and rounding the result components explicitly.
+All these execution paths are also available through the native C ABI.
+
+`aixr_dlpack_native_exchange(1, 0, sizeof(table), required_caps)` returns
+an immutable process/library-lifetime function table or NULL on incompatible
+major/minimum minor, structure size or capability request. The native ABI
+does not claim official Python-specific function-table support.
+
 The C harness compiles against the actual upstream header, asserts sizeof,
 alignment and every relevant field offset against Rust's repr(C) report, and
 constructs real foreign-owned managed tensors with producer callbacks. It tests
@@ -137,3 +176,12 @@ Rust suite additionally tests native bits, zero strides, bounds, empty/scalar,
 and version-specific null-stride semantics. The typed Rust and C fixtures
 exercise exact I64 extrema and values beyond 2^53, I32 extrema, U8 broadcast,
 canonical BOOL8 bytes, invalid-byte cleanup and copy independence.
+
+
+On Windows (native MSVC Rust DLL and clang MSVC-target C caller), set
+`DLPACK_INCLUDE` to the exact same official include directory and run
+`./crates/aixr-dlpack/tests/run_c_harness.ps1 release`. Linux sanitizer
+verification uses `tests/run_sanitizers.sh`: Rust ASan tests and a separately
+instrumented C ASan/UBSan consumer. Set `AIXR_SANITIZER_DETECT_LEAKS=0`
+only if LeakSanitizer cannot run in the environment, and report that gate
+separately rather than claiming leak sanitization.

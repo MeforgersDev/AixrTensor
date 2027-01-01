@@ -40,7 +40,8 @@ pub enum BoolOp {
     Xor,
 }
 /// Native integral scalar, sealed through Element. The i128 intermediate
-/// represents every supported single binary operation exactly, including i64².
+/// represents operands and all binary operations except a U64 product above
+/// i128::MAX; that case uses exact low bits or saturation as appropriate.
 pub trait Int: Element + Ord {
     const MIN: i128;
     const MAX: i128;
@@ -53,7 +54,7 @@ macro_rules! int{($($t:ty),*)=>{$(impl Int for $t{
     fn widen(self)->i128{self as i128}
     fn truncate(x:i128)->Self{x as Self}
 })*};}
-int!(i32, i64, u8);
+int!(i8, i16, i32, i64, u8, u16, u32, u64);
 pub(crate) fn narrow<T: Int>(x: i128, policy: OverflowPolicy) -> Result<T> {
     Ok(match policy {
         OverflowPolicy::Checked => {
@@ -71,7 +72,19 @@ pub(crate) fn arithmetic<T: Int>(x: T, y: T, op: Arithmetic, policy: OverflowPol
     let r = match op {
         Arithmetic::Add => x + y,
         Arithmetic::Sub => x - y,
-        Arithmetic::Mul => x * y,
+        Arithmetic::Mul => match x.checked_mul(y) {
+            Some(product) => product,
+            // Only two U64 operands can overflow i128. Their product is
+            // positive and exceeds the destination maximum; wrapping i128
+            // retains the exact low 64 bits of the mathematical product.
+            None => {
+                return match policy {
+                    OverflowPolicy::Checked => Err(Error::Overflow),
+                    OverflowPolicy::Saturating => Ok(T::truncate(T::MAX)),
+                    OverflowPolicy::Wrapping => Ok(T::truncate(x.wrapping_mul(y))),
+                }
+            }
+        },
         Arithmetic::Div => {
             if y == 0 {
                 return Err(arg("integer division by zero"));

@@ -3,6 +3,7 @@ name = "aixr-compact-decoder"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+default-run = "aixr-compact-decoder"
 [dependencies]
 aixr-decoder = { path = "../aixr-decoder" }
 aixr-model-loader = { path = "../aixr-model-loader" }

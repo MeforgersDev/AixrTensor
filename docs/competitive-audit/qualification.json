@@ -446,102 +446,251 @@
       "relative_effort_points": 3,
       "qualification": "W17 bounded native acceptance",
       "evidence": "docs/W17_TRAINING_DISTRIBUTED.md"
+    },
+    {
+      "id": "ONX01",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_ONNX_REDUCTIONS.md"
+    },
+    {
+      "id": "ONX03",
+      "relative_effort_points": 3,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_ONNX_REDUCTIONS.md"
+    },
+    {
+      "id": "ONX04",
+      "relative_effort_points": 3,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_ONNX_REDUCTIONS.md"
+    },
+    {
+      "id": "GF11",
+      "relative_effort_points": 20,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_ONNX_REDUCTIONS.md"
+    },
+    {
+      "id": "M10",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_CONVERSION_SAMPLING.md"
+    },
+    {
+      "id": "M17",
+      "relative_effort_points": 3,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_CONVERSION_SAMPLING.md"
+    },
+    {
+      "id": "M08",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_SAFETENSORS.md"
+    },
+    {
+      "id": "C01",
+      "relative_effort_points": 3,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_COMPILED_HOST.md"
+    },
+    {
+      "id": "C04",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_COMPILED_HOST.md"
+    },
+    {
+      "id": "C12",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_COMPILED_HOST.md"
+    },
+    {
+      "id": "G02",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_COMPILED_HOST.md"
+    },
+    {
+      "id": "G09",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_COMPILED_HOST.md"
+    },
+    {
+      "id": "DL01",
+      "relative_effort_points": 3,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_INTERCHANGE.md"
+    },
+    {
+      "id": "DL03",
+      "relative_effort_points": 3,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_INTERCHANGE.md"
+    },
+    {
+      "id": "DL05",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_INTERCHANGE.md"
+    },
+    {
+      "id": "GF01",
+      "relative_effort_points": 3,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_TYPED_COMPILER.md"
+    },
+    {
+      "id": "GF02",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_TYPED_COMPILER.md"
+    },
+    {
+      "id": "GF04",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_TYPED_COMPILER.md"
+    },
+    {
+      "id": "GF05",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_TYPED_COMPILER.md"
+    },
+    {
+      "id": "GF07",
+      "relative_effort_points": 20,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_TYPED_COMPILER.md"
+    },
+    {
+      "id": "GF08",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_TYPED_COMPILER.md"
+    },
+    {
+      "id": "GF10",
+      "relative_effort_points": 20,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_EFFECT_REGIONS.md"
+    },
+    {
+      "id": "TG07",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_NATIVE_INTEGER_SPARSE_ALLOCATOR.md"
+    },
+    {
+      "id": "TG08",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_NATIVE_INTEGER_SPARSE_ALLOCATOR.md"
+    },
+    {
+      "id": "G17",
+      "relative_effort_points": 20,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_NATIVE_INTEGER_SPARSE_ALLOCATOR.md"
+    },
+    {
+      "id": "D07",
+      "relative_effort_points": 3,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_NATIVE_INTEGER_SPARSE_ALLOCATOR.md"
+    },
+    {
+      "id": "D08",
+      "relative_effort_points": 3,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_NATIVE_INTEGER_SPARSE_ALLOCATOR.md"
+    },
+    {
+      "id": "D13",
+      "relative_effort_points": 8,
+      "qualification": "W18 bounded native acceptance",
+      "evidence": "docs/W18_NATIVE_INTEGER_SPARSE_ALLOCATOR.md"
     }
   ],
-  "qualified_points": 630,
-  "qualified_rows": 69,
-  "remaining_after_qualified_points": 724,
-  "remaining_after_qualified_rows": 62,
-  "to_half_points": 47,
+  "qualified_points": 857,
+  "qualified_rows": 97,
+  "remaining_after_qualified_points": 497,
+  "remaining_after_qualified_rows": 34,
+  "to_half_points": 0,
   "related_remaining_gates": [
     {
       "ids": [
-        "G02",
-        "G09",
-        "C07",
-        "C12"
-      ],
-      "evidence": "docs/W17_CPU_MIXED_RUNTIME.md",
-      "status": "mixed CPU, weight cache and measured workers verified; general device/driver cache, full topology, ISA and unified scratch gates remain"
-    },
-    {
-      "ids": [
-        "G05",
-        "GF09",
-        "GF10",
-        "GF14"
-      ],
-      "evidence": "docs/W17_NATIVE_FENCE_RUNTIME.md",
-      "status": "actual signed event DAG plus windowed F32 liveness, general effect/provider partition, integrated typed liveness and physical device-loss still open"
-    },
-    {
-      "ids": [
         "G01",
-        "TG07",
-        "TG08",
+        "G05",
         "TG12",
+        "GF09",
+        "GF13",
+        "GF14",
         "TG14"
       ],
-      "evidence": "docs/W17_TYPED_STORAGE_LAYOUT.md",
-      "status": "actual packed native GPU widths, layout, casting and scatter; shared CPU/GPU descriptor, wider accumulators, parallel reductions and physical qualification still open"
+      "evidence": "docs/W18_EFFECT_REGIONS.md",
+      "status": "Bounded CPU effect regions and fusion/plan caches plus native GPU typed paths verified; unified descriptor, provider partition/codegen/lifetime and cross-branch PRE, physical qualification remain open."
     },
     {
       "ids": [
-        "GF01",
-        "GF02",
-        "GF04",
-        "GF05",
-        "GF07",
-        "GF08",
-        "GF11",
-        "GF13",
-        "G17",
-        "ONX01",
-        "ONX03",
-        "ONX04"
-      ],
-      "evidence": "docs/W17_GRAPH_ONNX_SPARSE.md",
-      "status": "typed dynamic/control and native sparse proof, general compiler effects, op schemas and actual native GPU sparse remain"
-    },
-    {
-      "ids": [
+        "G11",
         "G12",
+        "G27",
+        "D17",
         "T12"
       ],
       "evidence": "docs/W17_TRAINING_DISTRIBUTED.md",
-      "status": "actual independent CPU TCP loopback ranks and compact CPU training; physical multi-device allreduce/GPU backward remain"
+      "status": "Actual CPU process rank collectives and software Vulkan execution; physical topology/multi-provider/multi-GPU and native device backward remain open."
     },
     {
       "ids": [
+        "C07"
+      ],
+      "evidence": "docs/W18_COMPILED_HOST.md",
+      "status": "Portable scalar and AVX2 actual, broader ISA portfolio and architecture hardware qualification open."
+    },
+    {
+      "ids": [
+        "D03",
+        "D10",
+        "D12",
+        "D14",
+        "D15",
+        "D16"
+      ],
+      "evidence": "docs/W18_NATIVE_INTEGER_SPARSE_ALLOCATOR.md",
+      "status": "Native adaptive/indexed pools and budget tests, oversized allocation and coherent mapping; driver-specific dedicated selection, alternate heaps, noncoherent mapped ranges, images, external handles and live relocation remain."
+    },
+    {
+      "ids": [
+        "M01",
         "M04",
         "M05",
         "M06",
         "M07",
-        "M08",
         "M09",
-        "M10",
         "M11",
         "M13",
-        "M17",
         "M18",
         "M19"
       ],
-      "evidence": "docs/W17_MODELS.md",
-      "status": "Qwen3/Gemma1 and K-block, shards/mmap and paged cache actual; additional architecture/configs, IQ/TQ, real device model, LoRA remain"
+      "evidence": "docs/W18_SAFETENSORS.md",
+      "status": "Mapped SafeTensors Llama, native GGUF mixed quant converter, sampler and bounded model families, K formats and paged cache verified; broader model metadata/geometry/architectures, IQ/TQ, tokenizer/paged KV breadth, native device model and adapter training remain."
     },
     {
       "ids": [
-        "DL01",
-        "DL03",
-        "DL04",
-        "DL05",
-        "DL07",
-        "DL08",
         "G22",
-        "G28"
+        "G28",
+        "DL04",
+        "DL07",
+        "DL08"
       ],
-      "evidence": "docs/W16_DLPACK_BORROWED.md",
-      "status": "remaining exact widths, GPU stream/device interop, Windows C and parser sanitizer qualification open"
+      "evidence": "docs/W18_INTERCHANGE.md",
+      "status": "17 native scalar types, verified owned provenance, Linux ASan and C consumer, native exchange discovery; actual Windows native C and LSan, all ABI registries, physical GPU handle/stream exchange and complete official discovery remain open."
     }
   ],
   "integrated_W16_qualification": {
@@ -573,5 +722,38 @@
     "physical_gpu": "NOT_RUN",
     "workspace_native_raw_lines": 171992,
     "workspace_approx_nonblank_noncomment_lines": 163870
+  },
+  "integrated_W18_qualification": {
+    "default_regular": 1008,
+    "all_feature_regular": 1051,
+    "software_vulkan": 200,
+    "software_vulkan_breakdown": {
+      "backend": 131,
+      "graph": 28,
+      "typed_graph": 15,
+      "runtime": 16,
+      "pipeline": 10
+    },
+    "shader_modules": 26,
+    "full_release": "pass",
+    "strict_default_and_all_feature_clippy": "pass",
+    "windows_gnu_cross_target_strict_clippy": "pass",
+    "actual_windows_hosted_C": "PENDING_HOSTED_CI",
+    "native_C_and_external_reference": "pass",
+    "integrated_distinct_gates_passed": 44,
+    "native_Rust_ASan_tests": 62,
+    "native_C_ASan_UBSan": "pass",
+    "LeakSanitizer": "NOT_RUN_PTRACE_RESTRICTED",
+    "actual_ORT_new_same_file_exact_runs": 602,
+    "actual_ORT_explicit_empty_edge_divergences": 98,
+    "actual_ORT_QDQ_exact_values": 10524,
+    "actual_GGML_encoder_decoded_bits": 94208,
+    "actual_DLPack_C_scalar_comparisons": 525089,
+    "physical_gpu": "NOT_RUN",
+    "workspace_native_raw_lines": 193032,
+    "workspace_approx_nonblank_noncomment_lines": 183915,
+    "workspace_native_non_test_file_lines": 124883,
+    "workspace_native_test_file_lines": 68149,
+    "additional_C_header_lines": 4731
   }
 }

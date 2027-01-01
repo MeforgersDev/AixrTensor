@@ -1,10 +1,17 @@
 //! Data-only resumable generation. Checkpoints store history, not KV
 //! bytes; restore replays native model tokens with deterministic verification.
 mod batch;
+mod grammar;
+pub use grammar::{ByteGrammar, ConstrainedSession, GrammarLimits, Transition};
 mod scheduler;
 pub use scheduler::{Scheduler, SequenceId, Tick, Usage};
 mod sampler;
+mod speculative;
 pub use sampler::{AdvancedSampling, Sampler, Sampling};
+pub use speculative::{
+    Distribution, Outcome, Proposal, RejectionSampler, SpeculativeLimits, SpeculativeSession,
+    Verification,
+};
 mod state;
 use aixr_compact_decoder::{Model, Session as Decoder};
 use aixr_tokenizer::{EncodeSpecial, Piece, TokenId, Tokenizer};
@@ -411,6 +418,9 @@ impl Session<'_, '_> {
             &self.prompt,
             &self.generated,
         )?;
+        self.commit_selected(id, next_sampler)
+    }
+    fn commit_selected(&mut self, id: TokenId, next_sampler: Sampler) -> Result<Option<TokenId>> {
         if self.engine.is_stop(id) {
             self.generated
                 .try_reserve(1)

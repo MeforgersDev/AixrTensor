@@ -309,3 +309,20 @@ and general reference performance equivalence are not inferred.
   Vulkan, native fences and physical allocation ledgers, typed packed
   devices and explicit CPU disk spill/recompute. Distinguish software
   native proof from physical GPU/driver/transport throughput.
+
+## W18: compiler, quantization, interchange and indexing
+
+See [W18 integrated qualification](MILESTONE_18.md) for exact individual
+reference fixtures, native results and limits. Actual pinned ORT includes
+shared constant packs, hierarchy kernel outputs, dynamic reductions and
+scatter (with independently verified reference empty-path divergences),
+region control-flow and 10,524 exact QDQ scalars. Actual pinned GGML
+decodes 94,208 independent native encoded block values bit exactly;
+llama.cpp compares native converted and logically decoded models, exported
+SafeTensors model weights and sampler candidate probabilities. Different
+packed activation precision is reported separately, including the initial
+BF16 strict comparison failure. Official DLPack header C consumers,
+native ASan and C ASan/UBSan execute actual wide and compact representations,
+ownership/extent checks and bounded malformed corpus; LSan and Windows
+native C execution are separate gates. Native Vulkan integer and sparse
+kernels execute on an actual software adapter, not physical GPU hardware.

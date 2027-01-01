@@ -6,8 +6,8 @@ mod pages;
 mod prefix;
 pub use execution::{BatchLimits, BatchOutput, BatchStats, Session};
 pub use load::{
-    load, load_allow_text_metadata, load_gemma, load_llama, load_qwen2, load_qwen3, load_shards,
-    Limits, Model, StandardFamily, WeightReport,
+    load, load_allow_text_metadata, load_gemma, load_llama, load_llama_safetensors, load_qwen2,
+    load_qwen3, load_shards, Limits, Model, StandardFamily, WeightReport,
 };
 pub use pages::PageReport;
 pub use prefix::{Prefill, PrefixLimits, PrefixSource, PrefixStats, PrefixStore};

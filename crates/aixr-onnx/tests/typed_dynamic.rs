@@ -802,3 +802,1113 @@ fn control_if_loop_native_and_ort() {
     );
     eprintln!("actual native nested If/Loop control: {values} exact independently checked values, reference ORT {}",if ort.is_some(){"PASS"}else{"NOT_RUN"});
 }
+
+fn numeric_bytes(dtype: tg::DType, values: &[i64]) -> Vec<u8> {
+    let mut bytes = vec![];
+    for &v in values {
+        match dtype {
+            tg::DType::F32 => bytes.extend((v as f32).to_le_bytes()),
+            tg::DType::F64 => bytes.extend((v as f64).to_le_bytes()),
+            tg::DType::I32 => bytes.extend((v as i32).to_le_bytes()),
+            tg::DType::I64 => bytes.extend(v.to_le_bytes()),
+            tg::DType::U8 => bytes.push(v as u8),
+            tg::DType::Bool => bytes.push(u8::from(v != 0)),
+        }
+    }
+    bytes
+}
+fn onnx_type(dt: tg::DType) -> i64 {
+    match dt {
+        tg::DType::F32 => 1,
+        tg::DType::F64 => 11,
+        tg::DType::I32 => 6,
+        tg::DType::I64 => 7,
+        tg::DType::U8 => 2,
+        tg::DType::Bool => 9,
+    }
+}
+fn tensor_nums(dt: tg::DType, shape: Vec<usize>, v: &[i64]) -> tg::BinaryLiteral {
+    assert_eq!(shape.iter().product::<usize>(), v.len());
+    tg::BinaryLiteral {
+        dtype: dt,
+        shape,
+        bytes: numeric_bytes(dt, v),
+    }
+}
+fn source_nums(dt: tg::DType, shape: &[usize]) -> (tg::BinaryLiteral, Vec<i64>) {
+    let values = (0..shape.iter().product::<usize>())
+        .map(|i| {
+            let v = ((i * 13 + 7) % 31) as i64;
+            match dt {
+                tg::DType::U8 => v,
+                tg::DType::I64 => 9_007_199_254_740_993 + v - 15,
+                _ => v - 15,
+            }
+        })
+        .collect::<Vec<_>>();
+    (tensor_nums(dt, shape.to_vec(), &values), values)
+}
+/// Independent reduction oracle: enumerate every flat input coordinate,
+/// accumulate into retained-axis lanes using only scalar integers. Floating
+/// fixtures contain small exactly representable integers; the I64 fixture
+/// deliberately exceeds exact f64 integer precision.
+fn reduction_oracle(
+    dt: tg::DType,
+    shape: &[usize],
+    data: &[i64],
+    axes: &[usize],
+    keepdim: bool,
+    op: &str,
+) -> tg::BinaryLiteral {
+    let mut output = vec![];
+    for (axis, &dim) in shape.iter().enumerate() {
+        if axes.contains(&axis) {
+            if keepdim {
+                output.push(1);
+            }
+        } else {
+            output.push(dim);
+        }
+    }
+    let count = output.iter().product::<usize>();
+    let mut lanes = vec![None::<i64>; count];
+    for (flat, &value) in data.iter().enumerate() {
+        let mut rest = flat;
+        let mut coord = vec![0; shape.len()];
+        for (axis, &dim) in shape.iter().enumerate().rev() {
+            coord[axis] = rest % dim;
+            rest /= dim;
+        }
+        let index = shape.iter().enumerate().fold(0, |n, (i, &d)| {
+            if axes.contains(&i) {
+                n
+            } else {
+                n * d + coord[i]
+            }
+        });
+        lanes[index] = Some(match (lanes[index], op) {
+            (None, _) => value,
+            (Some(x), "ReduceMax") => x.max(value),
+            (Some(x), "ReduceMin") => x.min(value),
+            (Some(x), "ReduceSum") => x.wrapping_add(value),
+            _ => unreachable!(),
+        });
+    }
+    let mut bytes = vec![];
+    for value in lanes {
+        if let Some(v) = value {
+            bytes.extend(numeric_bytes(dt, &[v]));
+        } else if op == "ReduceSum" {
+            bytes.extend(numeric_bytes(dt, &[0]));
+        } else {
+            let is_min = op == "ReduceMin";
+            match dt {
+                tg::DType::F32 => bytes.extend(
+                    (if is_min {
+                        f32::INFINITY
+                    } else {
+                        f32::NEG_INFINITY
+                    })
+                    .to_le_bytes(),
+                ),
+                tg::DType::F64 => bytes.extend(
+                    (if is_min {
+                        f64::INFINITY
+                    } else {
+                        f64::NEG_INFINITY
+                    })
+                    .to_le_bytes(),
+                ),
+                tg::DType::I32 => {
+                    bytes.extend((if is_min { i32::MAX } else { i32::MIN }).to_le_bytes())
+                }
+                tg::DType::I64 => {
+                    bytes.extend((if is_min { i64::MAX } else { i64::MIN }).to_le_bytes())
+                }
+                tg::DType::U8 => bytes.push(if is_min { 255 } else { 0 }),
+                _ => unreachable!(),
+            }
+        }
+    }
+    tg::BinaryLiteral {
+        dtype: dt,
+        shape: output,
+        bytes,
+    }
+}
+fn reference_case(driver: &str, model: &[u8], input: &tg::BinaryTensorSet) -> tg::BinaryTensorSet {
+    let temp = Temp::new();
+    let onnx = temp.0.join("model.onnx");
+    let i = temp.0.join("input.axtb");
+    let o = temp.0.join("output.axtb");
+    let l = tg::Limits::default();
+    std::fs::write(&onnx, model).unwrap();
+    std::fs::write(&i, tg::encode_binary(input, &l).unwrap()).unwrap();
+    let r = Command::new(driver)
+        .arg(onnx)
+        .arg(i)
+        .arg(&o)
+        .output()
+        .unwrap();
+    assert!(
+        r.status.success(),
+        "ORT: {}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    tg::decode_binary(&std::fs::read(o).unwrap(), &l).unwrap()
+}
+fn axis_tensor(axes: &[i64]) -> tg::BinaryLiteral {
+    tensor_nums(tg::DType::I64, vec![axes.len()], axes)
+}
+fn dynamic_sum_fixture(
+    dt: tg::DType,
+    rank: usize,
+    keepdim: bool,
+    noop: bool,
+    out_rank: usize,
+) -> Enc {
+    model(vec![
+        value(11, "X", onnx_type(dt), &vec![D::Any; rank]),
+        value(11, "AX", 7, &[D::Any]),
+        node(
+            "ReduceSum",
+            &["X", "AX"],
+            "Y",
+            vec![
+                attr("keepdims", i64::from(keepdim)),
+                attr("noop_with_empty_axes", i64::from(noop)),
+            ],
+        ),
+        // The same metadata vector also has a true data consumer. It must
+        // not become an overridable or synthesized constant in the graph.
+        node("Identity", &["AX"], "ECHO", vec![]),
+        value(12, "Y", onnx_type(dt), &vec![D::Any; out_rank]),
+        value(12, "ECHO", 7, &[D::Any]),
+    ])
+}
+#[test]
+fn dynamic_reduce_sum_axes_value_cache_native_and_ort() {
+    let l = tg::Limits::default();
+    let ort = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    let mut scalars = 0;
+    let mut matched = 0;
+    let mut documented_differences = 0;
+    for dt in [
+        tg::DType::F32,
+        tg::DType::F64,
+        tg::DType::I32,
+        tg::DType::I64,
+    ] {
+        for noop in [false, true] {
+            let bytes = dynamic_sum_fixture(dt, 3, true, noop, 3);
+            let m = import_typed(&bytes, &l).unwrap();
+            let mut s = TypedOnnxSession::new(
+                m,
+                Default::default(),
+                PlanLimits {
+                    max_plans: 4,
+                    max_retained_logical_bytes: 1_000_000,
+                },
+            )
+            .unwrap();
+            for shape in [[2, 3, 4], [2, 0, 4], [0, 0, 3], [1, 1, 1], [3, 2, 1]] {
+                let (x, data) = source_nums(dt, &shape);
+                for axes in [
+                    vec![0],
+                    vec![1],
+                    vec![-1],
+                    vec![0, 2],
+                    vec![],
+                    vec![0, 1, 2],
+                    vec![-3, -1],
+                    vec![1],
+                    vec![0],
+                ] {
+                    let canonical = if axes.is_empty() && !noop {
+                        vec![0, 1, 2]
+                    } else {
+                        axes.iter()
+                            .map(|&v| if v < 0 { v + 3 } else { v } as usize)
+                            .collect()
+                    };
+                    let input = [("X".into(), x.clone()), ("AX".into(), axis_tensor(&axes))]
+                        .into_iter()
+                        .collect::<tg::BinaryTensorSet>();
+                    let native = s.run_binary(&input).unwrap();
+                    let expected =
+                        reduction_oracle(dt, &shape, &data, &canonical, true, "ReduceSum");
+                    assert_eq!(
+                        native["Y"], expected,
+                        "{dt:?} {shape:?} {axes:?} noop={noop}"
+                    );
+                    assert_eq!(native["ECHO"], input["AX"]);
+                    scalars += expected.bytes.len() / dt.bytes() + axes.len();
+                    if let Some(driver) = &ort {
+                        // ORT 1.22's early empty-set branch uses raw unnormalized
+                        // axes and ignores noop_with_empty_axes. Compare exactly
+                        // when applicable; explicitly verify that known divergence
+                        // rather than silently teaching native code the wrong spec.
+                        let reference = reference_case(driver, &bytes, &input);
+                        if shape.contains(&0)
+                            && (axes.iter().any(|&v| v < 0) || (axes.is_empty() && noop))
+                        {
+                            let raw_axes = if axes.is_empty() {
+                                vec![0, 1, 2]
+                            } else {
+                                axes.iter()
+                                    .filter(|&&v| v >= 0)
+                                    .map(|&v| v as usize)
+                                    .collect()
+                            };
+                            assert_eq!(
+                                reference["Y"],
+                                reduction_oracle(dt, &shape, &data, &raw_axes, true, "ReduceSum")
+                            );
+                            documented_differences += usize::from(reference["Y"] != expected);
+                            if reference == native {
+                                matched += 1;
+                            }
+                        } else {
+                            assert_eq!(reference, native);
+                            matched += 1;
+                        }
+                    }
+                }
+                // With identical shapes and vector length, different axis
+                // values must create different executable plans rather than
+                // erroneously reusing a prior shape-key hit. Repeated values
+                // must hit the cache and retain exact output semantics.
+                let i0 = [("X".into(), x.clone()), ("AX".into(), axis_tensor(&[0]))]
+                    .into_iter()
+                    .collect();
+                let i1 = [("X".into(), x.clone()), ("AX".into(), axis_tensor(&[1]))]
+                    .into_iter()
+                    .collect();
+                s.run_binary(&i0).unwrap();
+                s.run_binary(&i1).unwrap();
+                let before = s.stats();
+                s.run_binary(&i0).unwrap();
+                s.run_binary(&i1).unwrap();
+                assert_eq!(s.stats().hits - before.hits, 2);
+                for invalid in [
+                    vec![-4],
+                    vec![3],
+                    vec![0, -3],
+                    vec![i64::MIN],
+                    vec![i64::MAX],
+                    vec![0; l.max_rank + 1],
+                ] {
+                    let bad = [
+                        ("X".into(), x.clone()),
+                        ("AX".into(), axis_tensor(&invalid)),
+                    ]
+                    .into_iter()
+                    .collect();
+                    let before = s.stats();
+                    assert!(s.run_binary(&bad).is_err());
+                    assert_eq!(s.stats().resident_plans, before.resident_plans);
+                    assert_eq!(
+                        s.stats().retained_logical_bytes,
+                        before.retained_logical_bytes
+                    );
+                }
+                let mut malformed = i0;
+                malformed.get_mut("AX").unwrap().bytes.pop();
+                assert!(s.run_binary(&malformed).is_err());
+                assert!(s.stats().resident_plans <= 4);
+            }
+            assert!(s.stats().evictions > 0);
+        }
+        let bytes = dynamic_sum_fixture(dt, 2, false, false, 1);
+        let mut s = TypedOnnxSession::new(
+            import_typed(&bytes, &l).unwrap(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let (x, data) = source_nums(dt, &[3, 2]);
+        for axes in [vec![0], vec![1], vec![-1]] {
+            let input = [("X".into(), x.clone()), ("AX".into(), axis_tensor(&axes))]
+                .into_iter()
+                .collect();
+            let native = s.run_binary(&input).unwrap();
+            let canonical = if axes == [0] { 0 } else { 1 };
+            assert_eq!(
+                native["Y"],
+                reduction_oracle(dt, &[3, 2], &data, &[canonical], false, "ReduceSum")
+            );
+            if let Some(driver) = &ort {
+                assert_eq!(reference_case(driver, &bytes, &input), native);
+                matched += 1;
+            }
+            scalars += native["Y"].bytes.len() / dt.bytes() + 1;
+        }
+        // Unconstrained output rank is intentionally unsupported in this
+        // ONNX profile; an invalid all-axis request cannot complete a plan
+        // whose declared rank is one.
+        let bad = [("X".into(), x), ("AX".into(), axis_tensor(&[]))]
+            .into_iter()
+            .collect();
+        assert!(s.run_binary(&bad).is_err());
+    }
+    // Scalar ReduceSum with absent axes, and scalar runtime axes vector.
+    let model = dynamic_sum_fixture(tg::DType::F32, 0, false, false, 0);
+    let mut s = TypedOnnxSession::new(
+        import_typed(&model, &l).unwrap(),
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let i = [
+        ("X".into(), tensor_nums(tg::DType::F32, vec![], &[-9])),
+        ("AX".into(), axis_tensor(&[])),
+    ]
+    .into_iter()
+    .collect::<tg::BinaryTensorSet>();
+    assert_eq!(s.run_binary(&i).unwrap()["Y"], i["X"]);
+    if let Some(driver) = &ort {
+        assert_eq!(
+            reference_case(driver, &model, &i),
+            s.run_binary(&i).unwrap()
+        );
+        matched += 1;
+    }
+    // Explicit no-op preserves raw IEEE payloads and signed-zero bits on
+    // the binary entry point, and graph export rejects unguarded value keys.
+    let model = dynamic_sum_fixture(tg::DType::F32, 1, true, true, 1);
+    let m = import_typed(&model, &l).unwrap();
+    assert!(m
+        .specialize(&tg::TensorSet::new(), &Default::default())
+        .is_err());
+    let mut s = TypedOnnxSession::new(m, Default::default(), Default::default()).unwrap();
+    let raw = [0x80000000u32, 0x7fc12345, 0xff800000, 0x7f800000, 1]
+        .iter()
+        .flat_map(|b| b.to_le_bytes())
+        .collect();
+    let i = [
+        (
+            "X".into(),
+            tg::BinaryLiteral {
+                dtype: tg::DType::F32,
+                shape: vec![5],
+                bytes: raw,
+            },
+        ),
+        ("AX".into(), axis_tensor(&[])),
+    ]
+    .into_iter()
+    .collect::<tg::BinaryTensorSet>();
+    assert_eq!(s.run_binary(&i).unwrap()["Y"], i["X"]);
+    if let Some(driver) = &ort {
+        assert_eq!(
+            reference_case(driver, &model, &i),
+            s.run_binary(&i).unwrap()
+        );
+        matched += 1;
+    }
+    eprintln!("ONX01 dynamic sum PASS: {scalars} explicit independent numerical outputs; ORT matched {matched} same-file runs, documented empty-path discrepancies {documented_differences}");
+}
+
+#[test]
+fn dynamic_extrema_identity_and_strict_contract_native_and_ort() {
+    let l = tg::Limits::default();
+    let ort = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    let mut count = 0;
+    let mut matched = 0;
+    let mut divergences = 0;
+    for dt in [
+        tg::DType::F32,
+        tg::DType::F64,
+        tg::DType::I32,
+        tg::DType::I64,
+        tg::DType::U8,
+    ] {
+        for keepdim in [false, true] {
+            for axes in [vec![0], vec![1], vec![-1], vec![0, 2], vec![], vec![-3, -1]] {
+                let canonical: Vec<_> = if axes.is_empty() {
+                    vec![0, 1, 2]
+                } else {
+                    axes.iter()
+                        .map(|v| if *v < 0 { v + 3 } else { *v } as usize)
+                        .collect()
+                };
+                let out_rank = if keepdim { 3 } else { 3 - canonical.len() };
+                let bytes = model(vec![
+                    value(11, "X", onnx_type(dt), &[D::Any, D::Any, D::Any]),
+                    node(
+                        "ReduceMax",
+                        &["X"],
+                        "MAX",
+                        vec![attrs("axes", &axes), attr("keepdims", i64::from(keepdim))],
+                    ),
+                    node(
+                        "ReduceMin",
+                        &["X"],
+                        "MIN",
+                        vec![attrs("axes", &axes), attr("keepdims", i64::from(keepdim))],
+                    ),
+                    value(12, "MAX", onnx_type(dt), &vec![D::Any; out_rank]),
+                    value(12, "MIN", onnx_type(dt), &vec![D::Any; out_rank]),
+                ]);
+                let mut session = TypedOnnxSession::new(
+                    import_typed(&bytes, &l).unwrap(),
+                    Default::default(),
+                    Default::default(),
+                )
+                .unwrap();
+                for shape in [[2, 3, 4], [2, 0, 4], [0, 0, 3], [1, 1, 1]] {
+                    let (x, data) = source_nums(dt, &shape);
+                    let input = [("X".into(), x)].into_iter().collect();
+                    let native = session.run_binary(&input).unwrap();
+                    assert_eq!(
+                        native["MAX"],
+                        reduction_oracle(dt, &shape, &data, &canonical, keepdim, "ReduceMax")
+                    );
+                    assert_eq!(
+                        native["MIN"],
+                        reduction_oracle(dt, &shape, &data, &canonical, keepdim, "ReduceMin")
+                    );
+                    count += 2 * native["MAX"].bytes.len() / dt.bytes();
+                    if let Some(driver) = &ort {
+                        let reference = reference_case(driver, &bytes, &input);
+                        if native != reference && shape.contains(&0) {
+                            // The pinned ORT source uses unnormalized axes in its
+                            // empty-corner path; integral extrema also erroneously
+                            // use numeric_limits<T>::infinity()==0. Native follows
+                            // ONNX's exact integer extrema and negative-axis spec.
+                            let raw_axes: Vec<_> = if axes.is_empty() {
+                                vec![0, 1, 2]
+                            } else {
+                                axes.iter()
+                                    .filter(|&&v| v >= 0)
+                                    .map(|&v| v as usize)
+                                    .collect()
+                            };
+                            for (id, op) in [("MIN", "ReduceMin"), ("MAX", "ReduceMax")] {
+                                let mut wanted =
+                                    reduction_oracle(dt, &shape, &data, &raw_axes, keepdim, op);
+                                if !dt.is_float() {
+                                    wanted.bytes.fill(0);
+                                }
+                                assert_eq!(
+                                    reference[id], wanted,
+                                    "{dt:?} {shape:?} {axes:?} {keepdim}"
+                                );
+                            }
+                            divergences += 1;
+                        } else {
+                            assert_eq!(native, reference);
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for op in ["ReduceMax", "ReduceMin"] {
+            let bytes = model(vec![
+                value(11, "X", onnx_type(dt), &[]),
+                node(op, &["X"], "Y", vec![]),
+                value(12, "Y", onnx_type(dt), &[]),
+            ]);
+            let mut s = TypedOnnxSession::new(
+                import_typed(&bytes, &l).unwrap(),
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+            let (x, _) = source_nums(dt, &[]);
+            let inputs = [("X".into(), x.clone())].into_iter().collect();
+            let native = s.run_binary(&inputs).unwrap();
+            assert_eq!(native["Y"], x);
+            if let Some(driver) = &ort {
+                assert_eq!(reference_case(driver, &bytes, &inputs), native);
+                matched += 1;
+            }
+        }
+    }
+    for bad_axes in [vec![0, -2], vec![2], vec![-3], vec![i64::MAX]] {
+        let bytes = model(vec![
+            value(11, "A", 11, &[D::N(1), D::N(2)]),
+            node("ReduceMin", &["A"], "O", vec![attrs("axes", &bad_axes)]),
+            value(12, "O", 11, &[D::Any, D::Any]),
+        ]);
+        let mut s = TypedOnnxSession::new(
+            import_typed(&bytes, &l).unwrap(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let i = [("A".into(), tensor_nums(tg::DType::F64, vec![1, 2], &[1, 2]))]
+            .into_iter()
+            .collect();
+        assert!(s.run_binary(&i).is_err());
+    }
+    eprintln!("ONX03/04 extrema PASS: {count} independent scalar outputs; ORT matched {matched} same-file runs, documented empty-path discrepancies {divergences}");
+}
+
+fn scatter_reverse_fixture(dt: tg::DType) -> Enc {
+    let ty = onnx_type(dt);
+    model(vec![
+        value(11, "X", ty, &[D::N(3), D::N(4)]),
+        value(11, "EI", 6, &[D::N(2), D::N(2)]),
+        value(11, "EU", ty, &[D::N(2), D::N(2)]),
+        value(11, "NI", 7, &[D::N(2), D::N(1)]),
+        value(11, "NU", ty, &[D::N(2), D::N(4)]),
+        value(11, "STARTS", 7, &[D::N(2)]),
+        value(11, "ENDS", 7, &[D::N(2)]),
+        value(11, "STEPS", 7, &[D::N(2)]),
+        c64("sliceaxes", &[0, -1]),
+        node(
+            "ScatterElements",
+            &["X", "EI", "EU"],
+            "ELEMENTS",
+            vec![attr("axis", -1)],
+        ),
+        node("ScatterND", &["ELEMENTS", "NI", "NU"], "ND", vec![]),
+        node(
+            "Slice",
+            &["ND", "STARTS", "ENDS", "sliceaxes", "STEPS"],
+            "REVERSED",
+            vec![],
+        ),
+        value(12, "ELEMENTS", ty, &[D::N(3), D::N(4)]),
+        value(12, "ND", ty, &[D::N(3), D::N(4)]),
+        value(12, "REVERSED", ty, &[D::Any, D::Any]),
+    ])
+}
+#[test]
+fn native_scatter_and_reverse_slice_dynamic_metadata() {
+    let limits = tg::Limits::default();
+    let ort = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    let mut count = 0;
+    let mut matches = 0;
+    for dtype in [
+        tg::DType::F32,
+        tg::DType::F64,
+        tg::DType::I32,
+        tg::DType::I64,
+        tg::DType::U8,
+        tg::DType::Bool,
+    ] {
+        let bytes = scatter_reverse_fixture(dtype);
+        let mut s = TypedOnnxSession::new(
+            import_typed(&bytes, &limits).unwrap(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let source = if dtype == tg::DType::Bool {
+            (0..12)
+                .map(|i| i % 3 == 0)
+                .map(i64::from)
+                .collect::<Vec<_>>()
+        } else {
+            (1..13).collect::<Vec<_>>()
+        };
+        let eu = if dtype == tg::DType::Bool {
+            vec![1, 1, 1, 0]
+        } else {
+            vec![31, 32, 33, 34]
+        };
+        let nu = if dtype == tg::DType::Bool {
+            vec![1, 0, 1, 0, 0, 1, 0, 1]
+        } else {
+            (51..59).collect::<Vec<_>>()
+        };
+        let mut input = tg::BinaryTensorSet::new();
+        input.insert("X".into(), tensor_nums(dtype, vec![3, 4], &source));
+        input.insert(
+            "EI".into(),
+            tensor_nums(tg::DType::I32, vec![2, 2], &[-1, 0, 1, -2]),
+        );
+        input.insert("EU".into(), tensor_nums(dtype, vec![2, 2], &eu));
+        input.insert(
+            "NI".into(),
+            tensor_nums(tg::DType::I64, vec![2, 1], &[-1, 0]),
+        );
+        input.insert("NU".into(), tensor_nums(dtype, vec![2, 4], &nu));
+        let mut elt = source.clone();
+        for (dst, &val) in [3, 0, 5, 6].into_iter().zip(&eu) {
+            elt[dst] = val;
+        }
+        let mut nd = elt.clone();
+        nd[8..].copy_from_slice(&nu[..4]);
+        nd[..4].copy_from_slice(&nu[4..]);
+        // Each case declares independent expected coordinate sequences, not
+        // calls to production clipping or shape inference. Includes INT64
+        // sentinel and extreme negative step without overflow.
+        let cases: Vec<_> = vec![
+            (
+                [-1, -1],
+                [i64::MIN, i64::MIN],
+                [-1, -1],
+                vec![2, 1, 0],
+                vec![3, 2, 1, 0],
+            ),
+            ([2, 0], [-4, 4], [-2, 2], vec![2, 0], vec![0, 2]),
+            ([0, 2], [3, i64::MIN], [2, -2], vec![0, 2], vec![2, 0]),
+            ([100, 100], [i64::MIN, -2], [i64::MIN, -1], vec![2], vec![3]),
+            ([0, 0], [3, 3], [1, -1], vec![0, 1, 2], vec![]),
+            ([1, 3], [1, i64::MIN], [1, -3], vec![], vec![3, 0]),
+        ];
+        for (starts, ends, steps, rows, cols) in cases {
+            input.insert("STARTS".into(), axis_tensor(&starts));
+            input.insert("ENDS".into(), axis_tensor(&ends));
+            input.insert("STEPS".into(), axis_tensor(&steps));
+            let native = s.run_binary(&input).unwrap();
+            assert_eq!(native["ELEMENTS"], tensor_nums(dtype, vec![3, 4], &elt));
+            assert_eq!(native["ND"], tensor_nums(dtype, vec![3, 4], &nd));
+            let expected = rows
+                .iter()
+                .flat_map(|&r| cols.iter().map(|&c| nd[r * 4 + c]).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                native["REVERSED"],
+                tensor_nums(dtype, vec![rows.len(), cols.len()], &expected),
+                "{dtype:?} {starts:?} {ends:?} {steps:?}"
+            );
+            count += 24 + expected.len();
+            if let Some(driver) = &ort {
+                assert_eq!(
+                    reference_case(driver, &bytes, &input),
+                    native,
+                    "{dtype:?} {starts:?} {ends:?} {steps:?}"
+                );
+                matches += 1;
+            }
+        }
+        let valid = input.clone();
+        for (name, replacement) in [
+            (
+                "EI",
+                tensor_nums(tg::DType::I32, vec![2, 2], &[4, 0, 1, -2]),
+            ),
+            (
+                "EI",
+                tensor_nums(tg::DType::I32, vec![2, 2], &[-5, 0, 1, -2]),
+            ),
+            ("NI", tensor_nums(tg::DType::I64, vec![2, 1], &[-4, 0])),
+            ("NI", tensor_nums(tg::DType::I64, vec![2, 1], &[3, 0])),
+            ("STEPS", axis_tensor(&[0, 1])),
+        ] {
+            let mut invalid = valid.clone();
+            invalid.insert(name.into(), replacement);
+            assert!(
+                s.run_binary(&invalid).is_err(),
+                "{dtype:?} malformed {name}"
+            );
+        }
+        assert_eq!(s.run_binary(&valid).unwrap(), s.run_binary(&valid).unwrap());
+    }
+    eprintln!("ScatterElements/ScatterND and reverse Slice PASS: {count} scalar outputs, actual ORT same-file matched {matches} runs");
+}
+#[test]
+fn dynamic_metadata_json_session_guard_and_budget() {
+    let l = tg::Limits::default();
+    let bytes = model(vec![
+        value(11, "A", 7, &[D::N(2), D::N(3)]),
+        value(11, "D", 7, &[D::N(2)]),
+        node("Reshape", &["A", "D"], "R", vec![]),
+        value(12, "R", 7, &[D::Any, D::Any]),
+    ]);
+    let graph = import_typed(&bytes, &l).unwrap();
+    let input = |dims: Vec<i64>| {
+        [
+            (
+                "A".into(),
+                tg::Literal {
+                    shape: vec![2, 3],
+                    data: tg::Data::I64(vec![1, 2, 3, 4, 5, 6]),
+                },
+            ),
+            (
+                "D".into(),
+                tg::Literal {
+                    shape: vec![2],
+                    data: tg::Data::I64(dims),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect::<tg::TensorSet>()
+    };
+    assert!(graph
+        .specialize(&input(vec![3, 2]), &Default::default())
+        .is_err());
+    let mut s = TypedOnnxSession::new(
+        graph,
+        Default::default(),
+        PlanLimits {
+            max_plans: 2,
+            max_retained_logical_bytes: 512,
+        },
+    )
+    .unwrap();
+    for (dims, expected) in [
+        (vec![3, 2], vec![3, 2]),
+        (vec![1, 6], vec![1, 6]),
+        (vec![3, 2], vec![3, 2]),
+        (vec![-1, 3], vec![2, 3]),
+    ] {
+        let r = s.run(&input(dims)).unwrap();
+        assert_eq!(r.outputs["R"].shape, expected);
+        assert!(matches!(&r.outputs["R"].data,tg::Data::I64(v) if v==&[1,2,3,4,5,6]));
+    }
+    assert_eq!(s.stats().hits, 1);
+    assert_eq!(s.stats().misses, 3);
+    let before = s.stats();
+    for dims in [vec![5, 2], vec![-1, -1], vec![1, 1, 6], vec![i64::MAX, 2]] {
+        assert!(s.run(&input(dims)).is_err());
+        assert_eq!(s.stats().resident_plans, before.resident_plans);
+        assert_eq!(
+            s.stats().retained_logical_bytes,
+            before.retained_logical_bytes
+        );
+    }
+    let m = import_typed(&bytes, &l).unwrap();
+    let mut tight = TypedOnnxSession::new(
+        m,
+        Default::default(),
+        PlanLimits {
+            max_plans: 2,
+            max_retained_logical_bytes: 1,
+        },
+    )
+    .unwrap();
+    assert!(tight.run(&input(vec![2, 3])).is_err());
+    assert_eq!(tight.stats().resident_plans, 0);
+    assert_eq!(tight.stats().retained_logical_bytes, 0);
+}
+
+fn optimized_control_fixture(taken: bool, wrong_shape: bool) -> Enc {
+    let d = [D::N(2)];
+    let then = vec![
+        node("Less", &["V", "nine"], "pred_a", vec![]),
+        node("Less", &["V", "nine"], "pred_b", vec![]),
+        node("And", &["pred_a", "pred_b"], "pred_both", vec![]),
+        node(
+            "If",
+            &["pred_both"],
+            "branch_result",
+            vec![
+                graph_attr(
+                    "then_branch",
+                    vec![
+                        node("Add", &["X", "delta"], "positive_branch", vec![]),
+                        value(12, "positive_branch", 7, &d),
+                    ],
+                ),
+                graph_attr(
+                    "else_branch",
+                    vec![
+                        node("Sub", &["X", "delta"], "negative_branch", vec![]),
+                        value(12, "negative_branch", 7, &d),
+                    ],
+                ),
+            ],
+        ),
+        value(12, "branch_result", 7, &d),
+    ];
+    let invalid_branch = vec![
+        c64(
+            "invalid_gather",
+            if wrong_shape {
+                &[99][..]
+            } else {
+                &[99, 99][..]
+            },
+        ),
+        node(
+            "Gather",
+            &["X", "invalid_gather"],
+            "invalid_result",
+            vec![attr("axis", 0)],
+        ),
+        value(
+            12,
+            "invalid_result",
+            7,
+            &[D::N(if wrong_shape { 1 } else { 2 })],
+        ),
+    ];
+    let body = vec![
+        value(11, "it", 7, &[]),
+        value(11, "condition_in", 9, &[]),
+        value(11, "carried", 7, &d),
+        node(
+            "If",
+            &["fold_gt"],
+            "next",
+            vec![
+                graph_attr(
+                    "then_branch",
+                    vec![
+                        node("Add", &["carried", "delta"], "loop_add", vec![]),
+                        value(12, "loop_add", 7, &d),
+                    ],
+                ),
+                graph_attr(
+                    "else_branch",
+                    vec![
+                        c64("invalid_loop_coord", &[99, 99]),
+                        node(
+                            "Gather",
+                            &["carried", "invalid_loop_coord"],
+                            "loop_invalid",
+                            vec![attr("axis", 0)],
+                        ),
+                        value(12, "loop_invalid", 7, &d),
+                    ],
+                ),
+            ],
+        ),
+        node("Identity", &["condition_in"], "condition_out", vec![]),
+        value(12, "condition_out", 9, &[]),
+        value(12, "next", 7, &d),
+    ];
+    let zero_body = vec![
+        value(11, "zero_it", 7, &[]),
+        value(11, "zero_cond", 9, &[]),
+        value(11, "zero_carried", 7, &d),
+        c64("zero_bad_idx", &[99, 99]),
+        node(
+            "Gather",
+            &["zero_carried", "zero_bad_idx"],
+            "zero_bad_output",
+            vec![attr("axis", 0)],
+        ),
+        node("Identity", &["zero_cond"], "zero_next_cond", vec![]),
+        value(12, "zero_next_cond", 9, &[]),
+        value(12, "zero_bad_output", 7, &d),
+    ];
+    let bool_then = vec![
+        initializer("const_true", 9, &[], vec![1]),
+        value(12, "const_true", 9, &[]),
+    ];
+    let bool_else = vec![
+        initializer("const_false", 9, &[], vec![0]),
+        value(12, "const_false", 9, &[]),
+    ];
+    model(vec![
+        value(11, "X", 7, &d),
+        value(11, "V", 7, &[]),
+        value(11, "TRIP", 7, &[]),
+        value(11, "ACTIVE", 9, &[]),
+        initializer("nine", 7, &[], b64(&[9])),
+        initializer("two", 7, &[], b64(&[if taken { 2 } else { 10 }])),
+        initializer("zero_trip", 7, &[], b64(&[0])),
+        c64("delta", &[3, 7]),
+        node("Greater", &["nine", "two"], "fold_gt", vec![]),
+        node("Not", &["fold_gt"], "fold_not", vec![]),
+        node(
+            "If",
+            &["fold_gt"],
+            "from_phi",
+            vec![
+                graph_attr("then_branch", bool_then),
+                graph_attr("else_branch", bool_else),
+            ],
+        ),
+        node("Not", &["from_phi"], "after_phi", vec![]),
+        node(
+            "If",
+            &["fold_gt"],
+            "initial",
+            vec![
+                graph_attr("then_branch", then),
+                graph_attr("else_branch", invalid_branch),
+            ],
+        ),
+        node(
+            "Loop",
+            &["TRIP", "ACTIVE", "initial"],
+            "after_loop",
+            vec![graph_attr("body", body)],
+        ),
+        node(
+            "Loop",
+            &["zero_trip", "ACTIVE", "after_loop"],
+            "result",
+            vec![graph_attr("body", zero_body)],
+        ),
+        value(12, "result", 7, &d),
+        value(12, "fold_not", 9, &[]),
+        value(12, "after_phi", 9, &[]),
+    ])
+}
+#[test]
+fn region_predicate_sccp_cse_and_zero_trip_control_parity() {
+    let limits = tg::Limits::default();
+    let bytes = optimized_control_fixture(true, false);
+    let region = aixr_onnx::RegionLimits {
+        max_loop_iterations: 8,
+        ..Default::default()
+    };
+    let control = aixr_onnx::import_control(&bytes, &limits, region).unwrap();
+    let ort = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    let mut scalars = 0;
+    let mut matched = 0;
+    let mut stages_before = 0;
+    let mut stages_after = 0;
+    for v in [-2, 8, 9, 10, i64::MAX] {
+        for trip in [0, 1, 4, 8] {
+            for active in [false, true] {
+                let src = [9_007_199_254_740_993, -13];
+                let input = [
+                    ("X".into(), tensor_nums(tg::DType::I64, vec![2], &src)),
+                    ("V".into(), tensor_nums(tg::DType::I64, vec![], &[v])),
+                    ("TRIP".into(), tensor_nums(tg::DType::I64, vec![], &[trip])),
+                    (
+                        "ACTIVE".into(),
+                        tensor_nums(tg::DType::Bool, vec![], &[i64::from(active)]),
+                    ),
+                ]
+                .into_iter()
+                .collect::<tg::BinaryTensorSet>();
+                let a = control.run_binary_unoptimized(&input).unwrap();
+                let b = control.run_binary(&input).unwrap();
+                assert_eq!(a.outputs, b.outputs);
+                let k = if active { trip } else { 0 } + if v < 9 { 1 } else { -1 };
+                assert_eq!(
+                    ints(&b.outputs["result"]),
+                    vec![src[0] + 3 * k, src[1] + 7 * k]
+                );
+                assert_eq!(b.outputs["fold_not"].bytes, [0]);
+                assert_eq!(b.outputs["after_phi"].bytes, [0]);
+                assert_eq!(a.trace.loop_iterations, b.trace.loop_iterations);
+                assert_eq!(a.trace.then_branches, b.trace.then_branches);
+                assert_eq!(a.trace.else_branches, b.trace.else_branches);
+                assert_eq!(b.trace.native_stages + 4, a.trace.native_stages);
+                assert_eq!(b.optimization.scalar_predicates_folded, 3);
+                assert_eq!(b.optimization.known_if_regions_pruned, 3);
+                assert_eq!(b.optimization.duplicate_scalar_predicates_eliminated, 1);
+                assert_eq!(b.optimization.zero_iteration_loops_eliminated, 1);
+                assert_eq!(a.optimization, Default::default());
+                scalars += 4;
+                stages_before += a.trace.native_stages;
+                stages_after += b.trace.native_stages;
+                if let Some(driver) = &ort {
+                    assert_eq!(reference_case(driver, &bytes, &input), b.outputs);
+                    matched += 1;
+                }
+            }
+        }
+    }
+    let input = |trip: i64, active: bool| {
+        [
+            ("X".into(), tensor_nums(tg::DType::I64, vec![2], &[1, 2])),
+            ("V".into(), tensor_nums(tg::DType::I64, vec![], &[0])),
+            ("TRIP".into(), tensor_nums(tg::DType::I64, vec![], &[trip])),
+            (
+                "ACTIVE".into(),
+                tensor_nums(tg::DType::Bool, vec![], &[i64::from(active)]),
+            ),
+        ]
+        .into_iter()
+        .collect::<tg::BinaryTensorSet>()
+    };
+    for t in [-1, 9, i64::MAX] {
+        let i = input(t, false);
+        assert!(control.run_binary(&i).is_err());
+        assert!(control.run_binary_unoptimized(&i).is_err());
+    }
+    // Selected invalid branch remains checked and reports error. Untaken
+    // mismatched branch is rejected even when condition folds to true.
+    for bad in [
+        optimized_control_fixture(false, false),
+        optimized_control_fixture(true, true),
+    ] {
+        let bad = aixr_onnx::import_control(&bad, &limits, region).unwrap();
+        let i = input(1, true);
+        assert!(bad.run_binary(&i).is_err());
+        assert!(bad.run_binary_unoptimized(&i).is_err());
+    }
+    let limited = aixr_onnx::import_control(
+        &bytes,
+        &limits,
+        aixr_onnx::RegionLimits {
+            max_native_stages: 1,
+            ..region
+        },
+    )
+    .unwrap();
+    assert!(limited.run_binary(&input(0, false)).is_err());
+    assert!(limited.run_binary_unoptimized(&input(0, false)).is_err());
+    eprintln!("Region SCCP pure scalar predicate folding and SSA CSE: {scalars} exact outputs, native runtime stages {stages_before}->{stages_after}, actual ORT matched {matched} runs");
+}
+
+#[test]
+fn regional_pruning_preserves_checked_effect_and_eager_select_difference() {
+    let limits = tg::Limits::default();
+    let input = [("X".into(), tensor_nums(tg::DType::I64, vec![2], &[10, -4]))]
+        .into_iter()
+        .collect::<tg::BinaryTensorSet>();
+    for choose_fault in [false, true] {
+        let m = model(vec![
+            value(11, "X", 7, &[D::N(2)]),
+            initializer("choose", 9, &[], vec![u8::from(choose_fault)]),
+            node(
+                "If",
+                &["choose"],
+                "selected",
+                vec![
+                    graph_attr(
+                        "then_branch",
+                        vec![
+                            c64("bad_index", &[99, 99]),
+                            // Deliberately hidden failure: result is not the branch
+                            // output. The stage must execute if its region is selected.
+                            node(
+                                "Gather",
+                                &["X", "bad_index"],
+                                "hidden_bad",
+                                vec![attr("axis", 0)],
+                            ),
+                            initializer("yes", 9, &[], vec![1]),
+                            value(12, "yes", 9, &[]),
+                        ],
+                    ),
+                    graph_attr(
+                        "else_branch",
+                        vec![initializer("no", 9, &[], vec![0]), value(12, "no", 9, &[])],
+                    ),
+                ],
+            ),
+            // This output can fold under a known phi predicate, but that
+            // cannot become permission to omit a selected branch's check.
+            node("Not", &["selected"], "result", vec![]),
+            value(12, "result", 9, &[]),
+        ]);
+        let control = aixr_onnx::import_control(&m, &limits, Default::default()).unwrap();
+        if choose_fault {
+            assert!(control.run_binary(&input).is_err());
+            assert!(control.run_binary_unoptimized(&input).is_err());
+        } else {
+            let a = control.run_binary(&input).unwrap();
+            let b = control.run_binary_unoptimized(&input).unwrap();
+            assert_eq!(a.outputs, b.outputs);
+            assert_eq!(a.outputs["result"].bytes, [1]);
+            assert_eq!(a.trace.native_stages, 0);
+            assert_eq!(a.optimization.scalar_predicates_folded, 1);
+            assert_eq!(a.optimization.known_if_regions_pruned, 1);
+        }
+
+        // Unlike lexical If, native typed Where (Select) has data inputs;
+        // both producers execute eagerly even when the mask is all false.
+        let eager = model(vec![
+            value(11, "X", 7, &[D::N(2)]),
+            initializer("choose", 9, &[], vec![u8::from(choose_fault)]),
+            c64("bad_index", &[99, 99]),
+            node("Gather", &["X", "bad_index"], "bad", vec![attr("axis", 0)]),
+            node("Where", &["choose", "bad", "X"], "selected", vec![]),
+            value(12, "selected", 7, &[D::N(2)]),
+        ]);
+        let mut eager = TypedOnnxSession::new(
+            import_typed(&eager, &limits).unwrap(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(eager.run_binary(&input).is_err());
+    }
+}

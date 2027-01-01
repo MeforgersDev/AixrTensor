@@ -87,6 +87,8 @@ version = "0.1.0"
 dependencies = [
  "aixr-core",
  "aixr-integer",
+ "aixr-precision",
+ "memmap2",
 ]
 
 [[package]]
@@ -223,6 +225,9 @@ version = "0.1.0"
 dependencies = [
  "aixr-decoder",
  "aixr-gguf",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -249,6 +254,8 @@ version = "0.1.0"
 dependencies = [
  "aixr-core",
  "aixr-graph",
+ "aixr-runtime",
+ "aixr-typed-graph",
  "serde",
  "serde_json",
 ]

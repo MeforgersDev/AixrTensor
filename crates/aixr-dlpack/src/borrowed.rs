@@ -7,8 +7,13 @@ use crate::{
     layout::{plan_typed_descriptor, DLPackDType, ImportLimits, TypedViewPlan},
     NativeTensor, VersionedExport, VersionedOwner,
 };
+use crate::{Complex32, Complex64, ComplexBFloat, ComplexHalf, ComplexTensor};
 use aixr_core::Tensor;
-use aixr_integer::{BoolTensor, I32Tensor, I64Tensor, U8Tensor};
+use aixr_integer::{
+    BoolTensor, I16Tensor, I32Tensor, I64Tensor, I8Tensor, U16Tensor, U32Tensor, U64Tensor,
+    U8Tensor,
+};
+use aixr_precision::{CompactTensor, FloatFormat};
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
 /// Negotiation applies to this interchange operation. RequireNoCopy also
@@ -105,6 +110,39 @@ impl BorrowedTensor {
     pub fn get_f64(&self, index: usize) -> Result<f64> {
         self.get(index, DLPackDType::F64)
     }
+    pub fn get_i8(&self, index: usize) -> Result<i8> {
+        self.get(index, DLPackDType::I8)
+    }
+    pub fn get_i16(&self, index: usize) -> Result<i16> {
+        self.get(index, DLPackDType::I16)
+    }
+    pub fn get_u16(&self, index: usize) -> Result<u16> {
+        self.get(index, DLPackDType::U16)
+    }
+    pub fn get_u32(&self, index: usize) -> Result<u32> {
+        self.get(index, DLPackDType::U32)
+    }
+    pub fn get_u64(&self, index: usize) -> Result<u64> {
+        self.get(index, DLPackDType::U64)
+    }
+    pub fn get_complex32(&self, index: usize) -> Result<ComplexHalf> {
+        self.get(index, DLPackDType::Complex32)
+    }
+    pub fn get_bcomplex32(&self, index: usize) -> Result<ComplexBFloat> {
+        self.get(index, DLPackDType::BComplex32)
+    }
+    pub fn get_complex64(&self, index: usize) -> Result<Complex32> {
+        self.get(index, DLPackDType::Complex64)
+    }
+    pub fn get_complex128(&self, index: usize) -> Result<Complex64> {
+        self.get(index, DLPackDType::Complex128)
+    }
+    pub fn get_f16_bits(&self, index: usize) -> Result<u16> {
+        self.get(index, DLPackDType::F16)
+    }
+    pub fn get_bf16_bits(&self, index: usize) -> Result<u16> {
+        self.get(index, DLPackDType::BF16)
+    }
     pub fn get_i32(&self, index: usize) -> Result<i32> {
         self.get(index, DLPackDType::I32)
     }
@@ -136,6 +174,39 @@ impl BorrowedTensor {
     pub fn read_f64(&self) -> Result<Vec<f64>> {
         self.read_values(DLPackDType::F64)
     }
+    pub fn read_i8(&self) -> Result<Vec<i8>> {
+        self.read_values(DLPackDType::I8)
+    }
+    pub fn read_i16(&self) -> Result<Vec<i16>> {
+        self.read_values(DLPackDType::I16)
+    }
+    pub fn read_u16(&self) -> Result<Vec<u16>> {
+        self.read_values(DLPackDType::U16)
+    }
+    pub fn read_u32(&self) -> Result<Vec<u32>> {
+        self.read_values(DLPackDType::U32)
+    }
+    pub fn read_u64(&self) -> Result<Vec<u64>> {
+        self.read_values(DLPackDType::U64)
+    }
+    pub fn read_complex32(&self) -> Result<Vec<ComplexHalf>> {
+        self.read_values(DLPackDType::Complex32)
+    }
+    pub fn read_bcomplex32(&self) -> Result<Vec<ComplexBFloat>> {
+        self.read_values(DLPackDType::BComplex32)
+    }
+    pub fn read_complex64(&self) -> Result<Vec<Complex32>> {
+        self.read_values(DLPackDType::Complex64)
+    }
+    pub fn read_complex128(&self) -> Result<Vec<Complex64>> {
+        self.read_values(DLPackDType::Complex128)
+    }
+    pub fn read_f16_bits(&self) -> Result<Vec<u16>> {
+        self.read_values(DLPackDType::F16)
+    }
+    pub fn read_bf16_bits(&self) -> Result<Vec<u16>> {
+        self.read_values(DLPackDType::BF16)
+    }
     pub fn read_i32(&self) -> Result<Vec<i32>> {
         self.read_values(DLPackDType::I32)
     }
@@ -153,6 +224,31 @@ impl BorrowedTensor {
         Ok(match self.dtype() {
             DLPackDType::F32 => Tensor::from_f32(self.read_f32()?, self.shape())?.into(),
             DLPackDType::F64 => Tensor::from_f64(self.read_f64()?, self.shape())?.into(),
+            DLPackDType::I8 => I8Tensor::from_vec(self.read_i8()?, self.shape())?.into(),
+            DLPackDType::I16 => I16Tensor::from_vec(self.read_i16()?, self.shape())?.into(),
+            DLPackDType::U16 => U16Tensor::from_vec(self.read_u16()?, self.shape())?.into(),
+            DLPackDType::U32 => U32Tensor::from_vec(self.read_u32()?, self.shape())?.into(),
+            DLPackDType::U64 => U64Tensor::from_vec(self.read_u64()?, self.shape())?.into(),
+            DLPackDType::Complex32 => {
+                ComplexTensor::from_vec(self.read_complex32()?, self.shape())?.into()
+            }
+            DLPackDType::BComplex32 => {
+                ComplexTensor::from_vec(self.read_bcomplex32()?, self.shape())?.into()
+            }
+            DLPackDType::Complex64 => {
+                ComplexTensor::from_vec(self.read_complex64()?, self.shape())?.into()
+            }
+            DLPackDType::Complex128 => {
+                ComplexTensor::from_vec(self.read_complex128()?, self.shape())?.into()
+            }
+            DLPackDType::F16 => {
+                CompactTensor::from_bits(FloatFormat::F16, self.shape(), self.read_f16_bits()?)?
+                    .into()
+            }
+            DLPackDType::BF16 => {
+                CompactTensor::from_bits(FloatFormat::Bf16, self.shape(), self.read_bf16_bits()?)?
+                    .into()
+            }
             DLPackDType::I32 => I32Tensor::from_vec(self.read_i32()?, self.shape())?.into(),
             DLPackDType::I64 => I64Tensor::from_vec(self.read_i64()?, self.shape())?.into(),
             DLPackDType::U8 => U8Tensor::from_vec(self.read_u8()?, self.shape())?.into(),
@@ -241,6 +337,7 @@ pub unsafe fn import_owner(
         return Ok(unsafe { owner.copy_native_tensor(backing_bytes, limits) }?.into());
     }
     let (desc, convention) = unsafe { owner.checked_descriptor() }?;
+    let backing_bytes = owner.bound_backing_bytes(backing_bytes)?;
     let flags = unsafe { owner.checked_flags() }?;
     if mode == CopyMode::RequireNoCopy && flags & FLAG_IS_COPIED != 0 {
         return Err(err(K::CopyRequired, "producer already made a copy"));

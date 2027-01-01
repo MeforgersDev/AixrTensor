@@ -10,6 +10,7 @@ mod affine;
 mod caps;
 mod error;
 mod gemm;
+mod host_primitive;
 mod layout;
 mod mixed_graph;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -18,6 +19,7 @@ mod packing;
 mod resident;
 mod resident_blocked;
 mod resident_compressed;
+mod resident_hierarchical;
 mod resident_parallel;
 mod resident_tune;
 mod resident_views;
@@ -33,9 +35,13 @@ pub use error::{CpuError, Result};
 pub use gemm::{
     matmul, matmul_with_report, Activation, Epilogue, GemmConfig, GemmOutcome, GemmReport,
 };
+pub use host_primitive::{
+    NativeAlgorithm, NativeHostConfig, NativePrimitiveReport, PrimitiveCache, PrimitiveCacheStats,
+    PrimitiveLease, PrimitiveShape, WorkerScratchSet,
+};
 pub use mixed_graph::{
-    GraphStorage, GraphValue, GraphWeight, LinearPostOp, MixedEvidence, MixedGraph, MixedLimits,
-    MixedOp, MixedOutput, MixedRun, MixedSession, MixedSessionStats,
+    CompiledGraphExecution, GraphStorage, GraphValue, GraphWeight, LinearPostOp, MixedEvidence,
+    MixedGraph, MixedLimits, MixedOp, MixedOutput, MixedRun, MixedSession, MixedSessionStats,
 };
 pub use packing::{
     matmul_packed, matmul_packed_with_report, PackedOutcome, PackingConfig, PackingReport,
@@ -45,9 +51,10 @@ pub use resident_blocked::ResidentAlgorithm;
 pub use resident_compressed::{
     CompressedFormat, CompressedLeft, CompressedTileStats, ResidentCompressedRhs,
 };
+pub use resident_hierarchical::{HierarchicalConfig, HierarchicalEvidence, HierarchicalScratch};
 pub use resident_parallel::{
-    CpuLocation, CpuTopology, ResidentParallelConfig, ResidentParallelRun, WorkerEvidence,
-    WorkerPlacement,
+    CpuLocation, CpuTopology, ResidentParallelConfig, ResidentParallelRun, TopologyPolicy,
+    WorkerEvidence, WorkerPlacement,
 };
 pub use resident_tune::{
     CandidateTiming, ResidentTuneConfig, ResidentTuneDecision, ResidentTuneKey, ResidentTuneReport,

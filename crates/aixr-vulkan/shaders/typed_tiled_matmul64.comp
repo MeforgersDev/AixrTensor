@@ -1,0 +1,87 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "typed_word_arithmetic.glsl"
+#include "typed_small_storage.glsl"
+#include "typed_i64_arithmetic.glsl"
+
+// The same native tile applies to a 64-bit operand or an explicitly widened
+// <=32-bit integer operand. Products of two <=32-bit inputs fit the target
+// (signed x signed -> I64, unsigned x unsigned -> U64) exactly. Arithmetic
+// is never reassociated along K. Scalar path below follows identical order.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer X {uint words[];} x;
+layout(set=0,binding=1,std430) readonly buffer Y {uint words[];} y;
+layout(set=0,binding=2,std430) buffer Z {uint words[];} z;
+layout(set=0,binding=3,std430) buffer Status {uint flags;} status;
+layout(set=0,binding=4,std430) readonly buffer Params {uint words[];} params;
+
+shared uint64_t tile_a[8][8];
+shared uint64_t tile_b[8][8];
+
+uint64_t expand_small(uint word,uint i,uint dtype) {
+    uint bits=lane_read(word,i,dtype);
+    return scalar_signed(dtype)?uint64_t(int64_t(signed_small(bits,dtype))):uint64_t(bits);
+}
+uint64_t a_value(uint i,uint dtype) {
+    if(dtype==3u||dtype==4u) return uint64_t(x.words[i*2u])|(uint64_t(x.words[i*2u+1u])<<32);
+    return expand_small(x.words[i/scalar_lanes(dtype)],i,dtype);
+}
+uint64_t b_value(uint i,uint dtype) {
+    if(dtype==3u||dtype==4u) return uint64_t(y.words[i*2u])|(uint64_t(y.words[i*2u+1u])<<32);
+    return expand_small(y.words[i/scalar_lanes(dtype)],i,dtype);
+}
+void matrix_offsets(uint batch,uint rank,out uint ai,out uint bi){
+    ai=0u; bi=0u;
+    for(uint axis=0u;axis<rank;axis++) {
+        uint base=9u+3u*axis,dim=params.words[base],coordinate=batch%dim;
+        batch/=dim;
+        ai+=coordinate*params.words[base+1u];
+        bi+=coordinate*params.words[base+2u];
+    }
+}
+void write_result(uint i,uint64_t acc,uint failure) {
+    z.words[i*2u]=uint(acc);
+    z.words[i*2u+1u]=uint(acc>>32);
+    if(failure!=0u) atomicOr(status.flags,failure);
+}
+uint64_t append_product(uint64_t acc,uint64_t a,uint64_t b,uint dtype,uint policy,inout uint failure) {
+    if(policy==2u) return acc+a*b;
+    uint64_t p=integer_math64(2u,a,b,policy,dtype,failure);
+    return integer_math64(0u,acc,p,policy,dtype,failure);
+}
+void main(){
+    uint mode=params.words[1],policy=params.words[2],dtype=params.words[3],rank=params.words[4];
+    uint m=params.words[5],n=params.words[6],k=params.words[7],target=params.words[8];
+    uint ai,bi,failure=0u;
+    uint64_t sum=ZERO64;
+    if(mode==20u){
+        // Workgroup has 64 invocations. Flatten the local 8x8 shape into
+        // ascending scalar lanes for small shapes and devices with limited
+        // multidimensional grid size. No shared-memory barriers in this path.
+        uint i=gl_WorkGroupID.x*64u+gl_LocalInvocationIndex;
+        if(i>=params.words[0]) return;
+        uint col=i%n,row=(i/n)%m,batch=i/n/m;
+        matrix_offsets(batch,rank,ai,bi);
+        for(uint p=0u;p<k;p++) sum=append_product(sum,a_value(ai+row*k+p,dtype),b_value(bi+p*n+col,dtype),target,policy,failure);
+        write_result(i,sum,failure);
+        return;
+    }
+    uint lx=gl_LocalInvocationID.x,ly=gl_LocalInvocationID.y;
+    uint col=gl_WorkGroupID.x*8u+lx,row=gl_WorkGroupID.y*8u+ly,batch=gl_WorkGroupID.z;
+    matrix_offsets(batch,rank,ai,bi);
+    for(uint base=0u;base<k;base+=8u){
+        uint ka=base+lx,kb=base+ly;
+        tile_a[ly][lx]=row<m&&ka<k?a_value(ai+row*k+ka,dtype):ZERO64;
+        tile_b[ly][lx]=col<n&&kb<k?b_value(bi+kb*n+col,dtype):ZERO64;
+        barrier();
+        if(row<m&&col<n){
+            // The tail must not append synthetic zero terms: the K-domain
+            // is exactly original K even under checked arithmetic.
+            for(uint t=0u;t<min(8u,k-base);t++) sum=append_product(sum,tile_a[ly][t],tile_b[t][lx],target,policy,failure);
+        }
+        barrier();
+        if(k-base<=8u) break; // all invocations have the same K and base
+    }
+    if(row<m&&col<n) write_result((batch*m+row)*n+col,sum,failure);
+}

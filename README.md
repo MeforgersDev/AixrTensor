@@ -227,6 +227,20 @@ explicit CPU disk/recompute tiers. See [W17 milestone](docs/MILESTONE_17.md)
 and [frozen acceptance record](docs/competitive-audit/qualification.json)
 for native proof and remaining capability-specific gates.
 
+## W18 native conformance
+
+W18 extends native typed graph compilation, guarded optimization and
+owned storage effects, shared CPU primitives and hierarchical kernels,
+Vulkan integer/sparse execution and adaptive memory pools, dynamic ONNX,
+calibrated GGUF conversion, mapped SafeTensors model loading, constrained
+sampling and DLPack scalar/ownership interoperability. The integrated
+native gates and 97/131 baseline-open acceptance entries are documented in
+[W18 milestone](docs/MILESTONE_18.md) and the
+[frozen acceptance record](docs/competitive-audit/qualification.json).
+The bounded weighted engineering milestone exceeds half of the W15 open
+index (857/1,354); physical accelerator and full production qualification
+remain independent.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

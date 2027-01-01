@@ -1,12 +1,45 @@
-//! Independent native same-width integer matrix/vector contraction. The
+//! Independent native integer matrix/vector contraction. The
 //! checked/saturating/wrapping policy applies to each product and each
-//! ascending-K accumulation; no float, widened dot, or reassociation.
+//! ascending-K accumulation. Explicit widened output uses native I64/U64
+//! target arithmetic, with every <=32-bit input product exact before addition.
 use super::*;
 
 struct MatmulPlan {
     word: WordPlan,
     total_terms: u64,
 }
+
+/// Physical output/accumulator width is never an implicit promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedMatmulAccumulator {
+    SameWidth,
+    WidenTo64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedMatmulAlgorithm {
+    EmptyOutput,
+    ScalarLane,
+    Tile8x8,
+}
+
+fn accumulator_dtype(input: TypedDType, mode: TypedMatmulAccumulator) -> Result<TypedDType> {
+    if !input.is_integer() {
+        return Err(Error::Unsupported(
+            "typed matmul requires integer dtype".into(),
+        ));
+    }
+    match mode {
+        TypedMatmulAccumulator::SameWidth => Ok(input),
+        TypedMatmulAccumulator::WidenTo64 => match input {
+            TypedDType::I8 | TypedDType::I16 | TypedDType::I32 => Ok(TypedDType::I64),
+            TypedDType::U8 | TypedDType::U16 | TypedDType::U32 => Ok(TypedDType::U64),
+            _ => Err(Error::Unsupported(
+                "widened matmul requires <=32-bit integer input".into(),
+            )),
+        },
+    }
+}
+
 impl MatmulPlan {
     fn new(
         a: &[usize],
@@ -125,10 +158,16 @@ impl MatmulPlan {
         a: &[usize],
         b: &[usize],
         dtype: TypedDType,
-    ) -> Result<()> {
+        output: TypedDType,
+        force_scalar: bool,
+    ) -> Result<TypedMatmulAlgorithm> {
         gpu.validate_typed_shape_dtype(a, dtype)?;
         gpu.validate_typed_shape_dtype(b, dtype)?;
-        gpu.validate_typed_shape_dtype(&self.word.shape, dtype)?;
+        gpu.validate_typed_shape_dtype(&self.word.shape, output)?;
+        if output.is_wide() {
+            self.word.kernel = Kernel::TypedTiledMatmul64;
+            self.word.params.insert(8, output as u32);
+        }
         if self.word.elements != 0 {
             memory::f32_buffer_bytes(self.word.params.len(), gpu.info().max_storage_buffer_range)?;
             let m = self.word.params[5];
@@ -136,22 +175,48 @@ impl MatmulPlan {
             let k = self.word.params[7];
             let batches = self.word.elements as u32 / m / n;
             let tiled = [groups_for(n, 8), groups_for(m, 8), batches];
-            if !dtype.is_wide()
+            if !force_scalar
                 && m >= 8
                 && n >= 8
                 && k >= 8
-                && gpu.info().max_compute_shared_memory_size >= 512
+                && gpu.info().max_compute_shared_memory_size
+                    >= if output.is_wide() { 1024 } else { 512 }
+                && gpu.info().max_compute_work_group_size[0] >= 8
+                && gpu.info().max_compute_work_group_size[1] >= 8
+                && gpu.info().max_compute_work_group_invocations >= 64
                 && check_dispatch(tiled, gpu.info().max_compute_work_group_count).is_ok()
             {
                 self.word.params[1] = 24;
                 self.word.groups = tiled;
             }
             check_dispatch(self.word.groups, gpu.info().max_compute_work_group_count)?;
+            self.word.kernel.check_descriptor_limits(&gpu.ctx)?;
+            return Ok(if self.word.params[1] == 24 {
+                TypedMatmulAlgorithm::Tile8x8
+            } else {
+                TypedMatmulAlgorithm::ScalarLane
+            });
         }
-        Ok(())
+        Ok(TypedMatmulAlgorithm::EmptyOutput)
     }
 }
 impl VulkanBackend {
+    // Share the selected same-width algorithm and parameter encoding with
+    // the signed native-fence executor, rather than reconstructing shaders
+    // with a divergent capability or tile rule.
+    pub(in crate::backend) fn typed_fence_matmul_plan(
+        &self,
+        a: &[usize],
+        b: &[usize],
+        dtype: TypedDType,
+        policy: TypedOverflow,
+    ) -> Result<(WordPlan, bool)> {
+        let mut plan = MatmulPlan::new(a, b, dtype, policy, TypedReductionLimits::default())?;
+        plan.device_check(self, a, b, dtype, dtype, false)?;
+        let validate = policy == TypedOverflow::Checked && plan.total_terms != 0;
+        Ok((plan.word, validate))
+    }
+
     /// Preflight actual shader representation and bounded logical term visits
     /// without allocating any native buffers.
     pub fn validate_typed_matmul(
@@ -162,12 +227,12 @@ impl VulkanBackend {
         limits: TypedReductionLimits,
     ) -> Result<(Vec<usize>, u64)> {
         let mut plan = MatmulPlan::new(a, b, dtype, TypedOverflow::Checked, limits)?;
-        plan.device_check(self, a, b, dtype)?;
+        plan.device_check(self, a, b, dtype, dtype, false)?;
         Ok((plan.word.shape, plan.total_terms))
     }
     /// Native integer vector/matrix and N-D batch-broadcast matmul. Each
     /// invocation owns exactly one output, while K-order is strictly serial.
-    /// A capability-gated shared 8x8 tile is selected for nontrivial I32/U8 matrices;
+    /// A capability-gated shared 8x8 tile is selected for nontrivial integer matrices;
     /// smaller shapes use a scalar lane kernel. No matrix-core speed claim.
     pub fn typed_matmul(
         &self,
@@ -176,15 +241,61 @@ impl VulkanBackend {
         policy: TypedOverflow,
         limits: TypedReductionLimits,
     ) -> Result<GpuTypedTensor> {
-        self.binary_types(a, b)?;
-        let mut plan = MatmulPlan::new(a.shape(), b.shape(), a.dtype, policy, limits)?;
-        plan.device_check(self, a.shape(), b.shape(), a.dtype)?;
-        self.dispatch_typed(
+        self.typed_matmul_with_accumulator(
             a,
             b,
-            a.dtype,
-            plan.word,
-            policy == TypedOverflow::Checked && plan.total_terms != 0,
+            policy,
+            limits,
+            TypedMatmulAccumulator::SameWidth,
+            false,
         )
+        .map(|(value, _)| value)
+    }
+
+    /// Preflight explicit widened result metadata without allocating native
+    /// buffers. The input dtype must be an integer, and widening is only
+    /// available where an exact 64-bit product exists.
+    pub fn validate_typed_matmul_accumulator(
+        &self,
+        a: &[usize],
+        b: &[usize],
+        dtype: TypedDType,
+        limits: TypedReductionLimits,
+        accumulator: TypedMatmulAccumulator,
+    ) -> Result<(Vec<usize>, TypedDType, u64)> {
+        let output = accumulator_dtype(dtype, accumulator)?;
+        let mut plan = MatmulPlan::new(a, b, dtype, TypedOverflow::Checked, limits)?;
+        plan.device_check(self, a, b, dtype, output, false)?;
+        Ok((plan.word.shape, output, plan.total_terms))
+    }
+
+    /// Explicit same-width or widened (I64/U64) result and accumulation.
+    /// Each product and addition is evaluated in the requested target
+    /// integer domain, with exactly the original K order for every output.
+    /// force_scalar is for same-input diagnostics and comparison.
+    pub fn typed_matmul_with_accumulator(
+        &self,
+        a: &GpuTypedTensor,
+        b: &GpuTypedTensor,
+        policy: TypedOverflow,
+        limits: TypedReductionLimits,
+        accumulator: TypedMatmulAccumulator,
+        force_scalar: bool,
+    ) -> Result<(GpuTypedTensor, TypedMatmulAlgorithm)> {
+        self.binary_types(a, b)?;
+        let output = accumulator_dtype(a.dtype, accumulator)?;
+        let mut plan = MatmulPlan::new(a.shape(), b.shape(), a.dtype, policy, limits)?;
+        let algorithm =
+            plan.device_check(self, a.shape(), b.shape(), a.dtype, output, force_scalar)?;
+        Ok((
+            self.dispatch_typed(
+                a,
+                b,
+                output,
+                plan.word,
+                policy == TypedOverflow::Checked && plan.total_terms != 0,
+            )?,
+            algorithm,
+        ))
     }
 }

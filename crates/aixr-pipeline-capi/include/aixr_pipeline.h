@@ -55,6 +55,18 @@ typedef aixr_pipeline_staging_purge_t aixr_pipeline_device_pool_purge_t;
 int32_t aixr_pipeline_device_pool_stats(aixr_pipeline_runtime_t runtime,uint8_t *out,size_t capacity,size_t *needed);
 /* Clears idle device allocations; resident tensor buffers remain live. */
 int32_t aixr_pipeline_purge_device_pool(aixr_pipeline_runtime_t runtime,const uint8_t *device,size_t device_len,aixr_pipeline_device_pool_purge_t *out);
+typedef struct {
+ uint32_t enabled; uint32_t reserved;
+ uint64_t removed_blocks; uint64_t removed_bytes;
+ uint64_t retired_blocks; uint64_t retired_bytes;
+} aixr_pipeline_suballocation_purge_t;
+/* Native shared-block/range stats JSON, per context. Whole-buffer contexts
+ * omit the suballocation field. Same two-pass copy contract as stats. */
+int32_t aixr_pipeline_suballocation_stats(aixr_pipeline_runtime_t runtime,uint8_t *out,size_t capacity,size_t *needed);
+/* Single explicit mutation. enabled=0 for a whole-buffer device.
+ * Retired blocks remain resident while a live slice owns them; only removed
+ * bytes were actually released. reserved is zero. */
+int32_t aixr_pipeline_purge_suballocation(aixr_pipeline_runtime_t runtime,const uint8_t *device,size_t device_len,aixr_pipeline_suballocation_purge_t *out);
 int32_t aixr_pipeline_pause(aixr_pipeline_runtime_t runtime);
 int32_t aixr_pipeline_resume(aixr_pipeline_runtime_t runtime);
 int32_t aixr_pipeline_last_error(uint8_t *out,size_t capacity,size_t *needed);

@@ -116,7 +116,20 @@ pub(crate) fn node_work(op: &Op, args: &[&ValueInfo], out: &ValueInfo) -> Result
             charge(&mut w, passes, out.elements)?;
         }
         Select => charge(&mut w, 4, out.elements)?,
+        QuantizeLinearU8 { .. } | DequantizeLinearU8 { .. } => {
+            charge(&mut w, 8, out.elements)?;
+            charge(&mut w, 2, args[1].elements)?;
+        }
         FloatPowI { .. } => charge(&mut w, 24, out.elements)?,
+        FloatUnaryChain { steps } => {
+            for step in steps {
+                let passes = match step {
+                    crate::FloatUnaryStep::PowI { .. } => 24,
+                    _ => 1,
+                };
+                charge(&mut w, passes, out.elements)?;
+            }
+        }
         FloatUnary { .. } | FloatAssertFinite | IntegerUnary { .. } | Not | Cast { .. } => {
             charge(&mut w, 1, out.elements)?;
         }

@@ -31,5 +31,5 @@ mod graph;
 pub use aixr_runtime::typed_graph as graph_tensor;
 pub use graph::{
     DerivativeGraphExecution, DerivativeGraphPlan, DerivativeGraphSession, DerivativeMode,
-    FormulaGraphExecution, FormulaGraphPlan, FormulaGraphSession,
+    FormulaGraphAttempt, FormulaGraphExecution, FormulaGraphPlan, FormulaGraphSession,
 };

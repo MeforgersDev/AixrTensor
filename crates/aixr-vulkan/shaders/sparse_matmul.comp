@@ -1,0 +1,38 @@
+#version 450
+// Native sparse A[M,K] x dense B[K,N]. CSR is BSR with 1x1 blocks.
+// Metadata carries a canonical sorted, duplicate-free block row structure.
+// No dense matrix or dequantized weight array is ever allocated.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Index { uint words[]; } meta;
+layout(set=0,binding=1,std430) readonly buffer Payload { uint words[]; } payload;
+layout(set=0,binding=2,std430) readonly buffer Scale { float values[]; } scales;
+layout(set=0,binding=3,std430) readonly buffer RHS { float values[]; } rhs;
+layout(set=0,binding=4,std430) writeonly buffer Output { float values[]; } result;
+layout(set=0,binding=5,std430) readonly buffer Params { uint words[]; } params;
+float weight(uint element,uint block,uint format) {
+    if(format==0u) return uintBitsToFloat(payload.words[element]);
+    uint raw=(payload.words[element/4u]>>(8u*(element%4u)))&255u;
+    int code=int(raw)-(raw>=128u?256:0);
+    precise float decoded=float(code)*scales.values[block];
+    return decoded;
+}
+void main(){
+    uint lane=gl_GlobalInvocationID.x;
+    if(lane>=params.words[0]) return;
+    uint n=params.words[1],br=params.words[2],bc=params.words[3];
+    uint column_offset=params.words[4],format=params.words[5];
+    uint row=lane/n,col=lane%n;
+    uint block_row=row/br,inner_row=row%br;
+    precise float acc=0.0;
+    for(uint block=meta.words[block_row];block<meta.words[block_row+1u];block++) {
+        uint base=meta.words[column_offset+block]*bc;
+        uint value_base=block*br*bc+inner_row*bc;
+        // Ascending original contraction indices; within a block the
+        // logical value order is row-major and the columns strictly ascend.
+        for(uint inner=0u;inner<bc;++inner){
+            precise float term=weight(value_base+inner,block,format)*rhs.values[(base+inner)*n+col];
+            acc+=term;
+        }
+    }
+    result.values[lane]=acc;
+}

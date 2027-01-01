@@ -10,7 +10,11 @@ use crate::{
 };
 use aixr_core::DType;
 use aixr_precision::FloatFormat;
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 
 fn bad(s: &str) -> CpuError {
     CpuError::InvalidConfig(s.into())
@@ -436,6 +440,16 @@ pub struct MixedEvidence {
     pub elapsed_ns: u128,
     pub cache: WeightCacheStats,
     pub session: MixedSessionStats,
+    /// Actual compiled CPU route only; legacy serial path leaves these zero.
+    pub compiled_linear_hits: usize,
+    pub compiled_linear_misses: usize,
+    pub compiled_workers: usize,
+    pub compiled_verified_pinned_workers: usize,
+    pub compiled_outer_k_panels: usize,
+    pub compiled_inner_k_panels: usize,
+    pub compiled_n_panels: usize,
+    pub compiled_decoded_left_scalars: usize,
+    pub worker_scratch_capacity_bytes: usize,
 }
 #[derive(Debug)]
 pub struct MixedOutput {
@@ -545,7 +559,40 @@ impl MixedSession {
         rows: usize,
         feeds: &[&[u8]],
         handles: &[WeightHandle],
+        cancel: impl FnMut() -> bool,
+    ) -> Result<MixedRun> {
+        self.run_inner(cache, rows, feeds, handles, cancel, None)
+    }
+
+    /// Real shared compiled linear route, with per-job caller-accounted
+    /// worker scratch. Each mutable activation remains session-local.
+    pub fn run_compiled(
+        &mut self,
+        cache: &WeightCache,
+        rows: usize,
+        feeds: &[&[u8]],
+        handles: &[WeightHandle],
+        plan: CompiledGraphExecution<'_>,
+    ) -> Result<MixedRun> {
+        let cancel = plan.cancel;
+        self.run_inner(
+            cache,
+            rows,
+            feeds,
+            handles,
+            || cancel.load(Ordering::Acquire),
+            Some(plan),
+        )
+    }
+
+    fn run_inner(
+        &mut self,
+        cache: &WeightCache,
+        rows: usize,
+        feeds: &[&[u8]],
+        handles: &[WeightHandle],
         mut cancel: impl FnMut() -> bool,
+        compiled: Option<CompiledGraphExecution<'_>>,
     ) -> Result<MixedRun> {
         let v = &self.validated;
         if rows > self.limits.max_rows
@@ -577,11 +624,21 @@ impl MixedSession {
         if output_bytes > self.limits.output_capacity_bytes {
             return Err(bad("mixed output byte cap"));
         }
+        // A repeated constant handle is acquired once per run, even when
+        // referenced through separate graph weight slots. Cloning a lease
+        // shares the actual immutable pack and never re-packs or copies it.
+        let mut unique = std::collections::HashMap::<WeightHandle, WeightLease>::new();
         let weights = handles
             .iter()
             .zip(&v.graph.weights)
             .map(|(&h, w)| {
-                let lease = cache.acquire(h)?;
+                let lease = if let Some(lease) = unique.get(&h) {
+                    lease.clone()
+                } else {
+                    let lease = cache.acquire(h)?;
+                    unique.insert(h, lease.clone());
+                    lease
+                };
                 if lease.shape() != [w.k, w.n] || lease.format() != w.format {
                     return Err(bad("mixed exact weight descriptor mismatch"));
                 }
@@ -600,6 +657,7 @@ impl MixedSession {
             feeds,
             &weights,
             &mut cancel,
+            compiled,
         );
         self.return_plan(plan);
         let (outputs, mut e) = result?;
@@ -644,7 +702,7 @@ fn add_evidence(e: &mut MixedEvidence, s: WeightTileEvidence) -> Result<()> {
     e.dense_conversion_bytes = add(e.dense_conversion_bytes, s.dense_conversion_bytes)?;
     Ok(())
 }
-fn epilogue(
+pub(crate) fn epilogue(
     dtype: DType,
     n: usize,
     flat_start: usize,
@@ -682,6 +740,11 @@ fn epilogue(
     }
     Ok(())
 }
+pub struct CompiledGraphExecution<'a> {
+    pub cache: &'a crate::PrimitiveCache,
+    pub scratch: &'a mut crate::WorkerScratchSet,
+    pub cancel: &'a AtomicBool,
+}
 fn execute(
     v: &Validated,
     l: MixedLimits,
@@ -689,6 +752,7 @@ fn execute(
     feeds: &[&[u8]],
     weights: &[WeightLease],
     cancel: &mut impl FnMut() -> bool,
+    mut compiled: Option<CompiledGraphExecution<'_>>,
 ) -> Result<(Vec<MixedOutput>, MixedEvidence)> {
     let mut e = MixedEvidence {
         arena_slots: p.slots.len(),
@@ -739,6 +803,48 @@ fn execute(
                 let a = read(*input)?;
                 let size = meta.storage.element_bytes();
                 let dt = lease.output_dtype();
+                if let Some(native) = compiled.as_mut() {
+                    let report = native.cache.execute(
+                        crate::PrimitiveShape {
+                            rows,
+                            k: v.metas[*input].width,
+                            n: meta.width,
+                            lhs_storage: v.metas[*input].storage,
+                            weight_format: lease.format(),
+                            kernel: lease.kernel(),
+                            tile_elements: l.tile_elements,
+                        },
+                        post_ops,
+                        lease,
+                        v.metas[*input].storage.left(a),
+                        out,
+                        native.scratch,
+                        native.cancel,
+                    )?;
+                    e.compiled_linear_hits =
+                        add(e.compiled_linear_hits, usize::from(report.cache_hit))?;
+                    e.compiled_linear_misses =
+                        add(e.compiled_linear_misses, usize::from(!report.cache_hit))?;
+                    e.compiled_workers = add(e.compiled_workers, report.workers)?;
+                    e.compiled_verified_pinned_workers = add(
+                        e.compiled_verified_pinned_workers,
+                        report.verified_pinned_workers,
+                    )?;
+                    e.compiled_outer_k_panels =
+                        add(e.compiled_outer_k_panels, report.outer_k_panels)?;
+                    e.compiled_inner_k_panels =
+                        add(e.compiled_inner_k_panels, report.inner_k_panels)?;
+                    e.compiled_n_panels = add(e.compiled_n_panels, report.n_panels)?;
+                    e.compiled_decoded_left_scalars =
+                        add(e.compiled_decoded_left_scalars, report.decoded_left_scalars)?;
+                    e.worker_scratch_capacity_bytes = e
+                        .worker_scratch_capacity_bytes
+                        .max(report.worker_scratch_payload_bytes);
+                    e.linear_tiles = add(e.linear_tiles, report.tiles)?;
+                    e.fused_post_ops = add(e.fused_post_ops, report.fused_post_ops)?;
+                    add_evidence(&mut e, report.tile)?;
+                    continue;
+                }
                 for start in (0..count).step_by(l.tile_elements) {
                     let end = start.saturating_add(l.tile_elements).min(count);
                     let tile = &mut out[start * size..end * size];

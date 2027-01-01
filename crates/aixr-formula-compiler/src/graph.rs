@@ -95,6 +95,14 @@ pub struct FormulaGraphExecution {
     pub job_sequence: Option<u64>,
 }
 
+/// A native execution attempt; failed checked operations return no partial
+/// output values. Progress is emitted by the same dispatcher as execute().
+#[derive(Debug)]
+pub struct FormulaGraphAttempt {
+    pub result: Result<FormulaGraphExecution>,
+    pub progress: tg::ExecutionProgress,
+}
+
 struct Builder {
     graph: tg::Graph,
     limits: tg::Limits,
@@ -652,6 +660,27 @@ impl FormulaGraphPlan {
         let feeds = self.feeds(inputs)?;
         let report = tg::execute_validated(&self.validated, &feeds).map_err(graph_error)?;
         self.finish(report, None, None)
+    }
+    /// Observe the actual native checked dispatcher, retaining operation-level
+    /// progress even when a domain guard stops the graph without outputs.
+    pub fn execute_observed(&self, inputs: Vec<tg::Literal>) -> FormulaGraphAttempt {
+        let feeds = match self.feeds(inputs) {
+            Ok(feeds) => feeds,
+            Err(error) => {
+                return FormulaGraphAttempt {
+                    result: Err(error),
+                    progress: tg::ExecutionProgress::default(),
+                }
+            }
+        };
+        let attempt = tg::execute_observed(&self.validated, &feeds);
+        FormulaGraphAttempt {
+            result: attempt
+                .result
+                .map_err(graph_error)
+                .and_then(|report| self.finish(report, None, None)),
+            progress: attempt.progress,
+        }
     }
     /// Open a persistent native Runtime session. Actual common dispatcher
     /// performs graph execution; its limits additionally account owned feeds

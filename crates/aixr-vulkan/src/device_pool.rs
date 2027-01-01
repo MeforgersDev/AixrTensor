@@ -242,6 +242,19 @@ impl DevicePool {
             Some(allocator),
         ))
     }
+    pub(crate) fn new_suballocated_with_policy(
+        ctx: Arc<Context>,
+        config: crate::SuballocationConfig,
+        policy: crate::SuballocationPolicy,
+    ) -> Result<Arc<Self>> {
+        let allocator =
+            crate::suballocation::Suballocator::new_with_policy(ctx.clone(), config, policy)?;
+        Ok(Self::with_allocator(
+            ctx,
+            DevicePoolConfig::DISABLED,
+            Some(allocator),
+        ))
+    }
     fn with_allocator(
         ctx: Arc<Context>,
         config: DevicePoolConfig,

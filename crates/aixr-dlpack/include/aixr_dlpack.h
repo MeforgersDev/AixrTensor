@@ -9,7 +9,8 @@
 extern "C" {
 #endif
 
-/* CPU F32/F64/I32/I64/U8/BOOL8, explicit independent copies by default.
+/* CPU F16/BF16/F32/F64, I8/I16/I32/I64, U8/U16/U32/U64,
+ * complex32 (half/BF16 pairs), complex64/complex128, BOOL8; explicit independent copies by default.
  * BOOL8 supports canonical byte representations 0 and 1; other bytes fail.
  * The producer descriptor/data/shape/stride pointers and callback must be
  * genuinely valid and live; no portable ABI can validate arbitrary addresses
@@ -72,8 +73,72 @@ aixr_dlpack_status_t aixr_dlpack_tensor_read_f64(aixr_dlpack_tensor_t tensor,dou
 aixr_dlpack_status_t aixr_dlpack_tensor_read_i32(aixr_dlpack_tensor_t tensor,int32_t *out,size_t capacity,size_t *required);
 aixr_dlpack_status_t aixr_dlpack_tensor_read_i64(aixr_dlpack_tensor_t tensor,int64_t *out,size_t capacity,size_t *required);
 aixr_dlpack_status_t aixr_dlpack_tensor_read_u8(aixr_dlpack_tensor_t tensor,uint8_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_i8(aixr_dlpack_tensor_t tensor,int8_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_i16(aixr_dlpack_tensor_t tensor,int16_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_u16(aixr_dlpack_tensor_t tensor,uint16_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_u32(aixr_dlpack_tensor_t tensor,uint32_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_u64(aixr_dlpack_tensor_t tensor,uint64_t *out,size_t capacity,size_t *required);
+/* Compact float readers copy exact native-endian 16-bit payloads. */
+aixr_dlpack_status_t aixr_dlpack_tensor_read_f16_bits(aixr_dlpack_tensor_t tensor,uint16_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_bf16_bits(aixr_dlpack_tensor_t tensor,uint16_t *out,size_t capacity,size_t *required);
+typedef struct { uint16_t re_bits,im_bits; } aixr_dlpack_complex32_t;
+aixr_dlpack_status_t aixr_dlpack_tensor_read_complex32(aixr_dlpack_tensor_t tensor,aixr_dlpack_complex32_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_bcomplex32(aixr_dlpack_tensor_t tensor,aixr_dlpack_complex32_t *out,size_t capacity,size_t *required);
+typedef struct { float re,im; } aixr_dlpack_complex64_t;
+typedef struct { double re,im; } aixr_dlpack_complex128_t;
+aixr_dlpack_status_t aixr_dlpack_tensor_read_complex64(aixr_dlpack_tensor_t tensor,aixr_dlpack_complex64_t *out,size_t capacity,size_t *required);
+aixr_dlpack_status_t aixr_dlpack_tensor_read_complex128(aixr_dlpack_tensor_t tensor,aixr_dlpack_complex128_t *out,size_t capacity,size_t *required);
 /* Separate BOOL8 reader; exact canonical 0/1 bytes, not U8 dtype coercion. */
 aixr_dlpack_status_t aixr_dlpack_tensor_read_bool(aixr_dlpack_tensor_t tensor,uint8_t *out,size_t capacity,size_t *required);
+/* Native exact-width computation. Inputs retain ownership, successful output
+ * is a new numeric handle. Error leaves output unchanged. */
+enum {AIXR_DL_CHECKED=0,AIXR_DL_SATURATING=1,AIXR_DL_WRAPPING=2};
+enum {AIXR_DL_ADD=0,AIXR_DL_SUB=1,AIXR_DL_MUL=2,AIXR_DL_DIV=3,AIXR_DL_REM=4,AIXR_DL_MIN=5,AIXR_DL_MAX=6};
+enum {AIXR_DL_SUM_REDUCE=0,AIXR_DL_PRODUCT_REDUCE=1,AIXR_DL_MIN_REDUCE=2,AIXR_DL_MAX_REDUCE=3};
+aixr_dlpack_status_t aixr_dlpack_integer_binary(aixr_dlpack_tensor_t a,aixr_dlpack_tensor_t b,int32_t op,int32_t policy,aixr_dlpack_tensor_t *out);
+aixr_dlpack_status_t aixr_dlpack_integer_reduce(aixr_dlpack_tensor_t a,int32_t axis,int32_t op,int32_t policy,aixr_dlpack_tensor_t *out);
+aixr_dlpack_status_t aixr_dlpack_integer_matmul(aixr_dlpack_tensor_t a,aixr_dlpack_tensor_t b,int32_t policy,aixr_dlpack_tensor_t *out);
+aixr_dlpack_status_t aixr_dlpack_compact_matmul(aixr_dlpack_tensor_t a,aixr_dlpack_tensor_t b,aixr_dlpack_tensor_t *out);
+aixr_dlpack_status_t aixr_dlpack_complex_binary(aixr_dlpack_tensor_t a,aixr_dlpack_tensor_t b,int32_t op,aixr_dlpack_tensor_t *out);
+/* Native-only exchange table. Not upstream Python DLPackExchangeAPI:
+ * the PyObject callbacks and Python capsule discovery are unsupported.
+ * Allocator callback follows official DLPackManagedTensorAllocator ABI.
+ * Consumers call discovery with exact major/minimum minor, minimum table
+ * size and required capability bits, then inspect immutable returned table. */
+#define AIXR_DL_CAP_CPU_ALLOCATOR (UINT64_C(1)<<0)
+#define AIXR_DL_CAP_VERSIONED_COPY (UINT64_C(1)<<1)
+#define AIXR_DL_CAP_FOREIGN_READ_ONLY (UINT64_C(1)<<2)
+#define AIXR_DL_CAP_NATIVE_INTEGER (UINT64_C(1)<<3)
+#define AIXR_DL_CAP_NATIVE_COMPACT_FLOAT (UINT64_C(1)<<4)
+#define AIXR_DL_CAP_NATIVE_COMPLEX (UINT64_C(1)<<5)
+#define AIXR_DL_CAP_C_LAYOUT (UINT64_C(1)<<6)
+#define AIXR_DL_CAP_LEGACY_COPY (UINT64_C(1)<<7)
+#define AIXR_DL_CAP_GPU (UINT64_C(1)<<8)
+#define AIXR_DL_CAP_PYTHON_EXCHANGE (UINT64_C(1)<<9)
+#define AIXR_DL_CAP_KNOWN_EXTENT (UINT64_C(1)<<10)
+typedef struct {
+    DLPackVersion version;
+    size_t struct_size;
+    DLPackVersion managed_version;
+    uint64_t capabilities;
+    DLPackManagedTensorAllocator allocate;
+    int (*current_work_stream)(int32_t,int32_t,void **);
+    aixr_dlpack_status_t (*import_versioned)(DLManagedTensorVersioned **,size_t,int32_t,aixr_dlpack_tensor_t *);
+    aixr_dlpack_status_t (*export_versioned)(aixr_dlpack_tensor_t,int32_t,DLManagedTensorVersioned **);
+    aixr_dlpack_status_t (*release_managed)(DLManagedTensorVersioned **);
+    aixr_dlpack_status_t (*release_tensor)(aixr_dlpack_tensor_t);
+    uint8_t (*dtype_supported)(DLDevice,DLDataType);
+    aixr_dlpack_status_t (*import_self_allocated)(DLManagedTensorVersioned **,int32_t,aixr_dlpack_tensor_t *);
+    aixr_dlpack_status_t (*abi_layout)(aixr_dlpack_layout_t *);
+} aixr_dlpack_native_exchange_t;
+const aixr_dlpack_native_exchange_t *aixr_dlpack_native_exchange(uint32_t major,uint32_t min_minor,size_t min_size,uint64_t required_caps);
+/* Known producer only; no caller extent. Unknown source remains owned by
+ * caller and is not dereferenced. Known-but-malformed source consumed and
+ * original producer callback reclaimed. Unique-token rule still required. */
+aixr_dlpack_status_t aixr_dlpack_import_self_allocated(DLManagedTensorVersioned **source,int32_t mode,aixr_dlpack_tensor_t *out);
+int aixr_dlpack_allocate_managed(DLTensor *prototype,DLManagedTensorVersioned **out,void *error_ctx,void (*set_error)(void *,const char *,const char *));
+int aixr_dlpack_cpu_current_work_stream(int32_t device_type,int32_t device_id,void **out);
+uint8_t aixr_dlpack_dtype_supported(DLDevice device,DLDataType dtype);
 #ifdef __cplusplus
 }
 #endif

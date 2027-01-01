@@ -8,11 +8,16 @@ use crate::{
 };
 use ash::vk;
 mod async_native;
+mod sparse_gpu;
 mod typed_async_native;
 mod typed_gpu;
 pub use async_native::{
     AsyncEvent, AsyncEventInfo, AsyncEventKind, AsyncEventStatus, AsyncExecution, AsyncLimits,
     AsyncStats,
+};
+pub use sparse_gpu::{
+    GpuSparseMatrix, GpuSparseSequence, SparseFormat, SparseMatrixSpec, SparsePayload,
+    SparseSequenceLimits, SparseSequencePreflight, SparseWorkLimits,
 };
 use std::{
     collections::HashMap,
@@ -28,8 +33,10 @@ pub use typed_async_native::{
 };
 pub use typed_gpu::{
     GpuTypedTensor, GpuTypedView, TypedArithmetic, TypedCompare, TypedDType, TypedHostData,
-    TypedLayout, TypedLogical, TypedOverflow, TypedPackedStrategy, TypedReduction,
-    TypedReductionLimits, TypedReuse, TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor,
+    TypedLayout, TypedLogical, TypedMatmulAccumulator, TypedMatmulAlgorithm, TypedOverflow,
+    TypedPackedStrategy, TypedReduction, TypedReductionAlgorithm, TypedReductionLimits,
+    TypedReductionPreference, TypedReuse, TypedScatter, TypedUnary, TypedValues,
+    TypedViewDescriptor,
 };
 
 #[repr(u32)]
@@ -270,6 +277,31 @@ impl VulkanBackend {
         Ok(Self {
             staging_pool: crate::staging_pool::StagingPool::new(ctx.clone(), staging_config),
             device_pool: crate::device_pool::DevicePool::new_suballocated(ctx.clone(), config)?,
+            ctx,
+            pipelines: Arc::new(Mutex::new(HashMap::new())),
+            stats: Arc::new(Stats::default()),
+            cross_pool_pressure: false,
+        })
+    }
+    /// Opt-in segregated best-fit and independently adaptive compatible
+    /// memory-type/category groups. The fixed original path remains the
+    /// default. Actual allocations stay bounded by the same context ledger.
+    pub fn open_with_suballocation_policy(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+        staging_config: crate::StagingPoolConfig,
+        config: crate::SuballocationConfig,
+        allocator_policy: crate::SuballocationPolicy,
+    ) -> Result<Self> {
+        let ctx = Context::new(selector, policy, budget)?;
+        Ok(Self {
+            staging_pool: crate::staging_pool::StagingPool::new(ctx.clone(), staging_config),
+            device_pool: crate::device_pool::DevicePool::new_suballocated_with_policy(
+                ctx.clone(),
+                config,
+                allocator_policy,
+            )?,
             ctx,
             pipelines: Arc::new(Mutex::new(HashMap::new())),
             stats: Arc::new(Stats::default()),

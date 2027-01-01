@@ -160,6 +160,14 @@ names!(FloatUnary {
     Sigmoid,
     Softplus
 });
+/// One instruction of an ordered native unary chain. Operations match
+/// the ordinary typed graph kernels, including the exponent attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FloatUnaryStep {
+    Unary { op: FloatUnary },
+    PowI { exponent: i32 },
+}
 names!(IntegerUnary { Neg, Abs });
 names!(IntegerReduce {
     Sum,
@@ -217,7 +225,20 @@ pub enum Op {
     FloatPowI {
         exponent: i32,
     },
+    FloatUnaryChain {
+        steps: Vec<FloatUnaryStep>,
+    },
     FloatAssertFinite,
+    /// Explicit affine U8 quantization. Scale dtype equals floating input
+    /// dtype; zero-point is U8. Scalar parameters when axis is None,
+    /// rank-one per-axis parameters otherwise. Round-to-nearest ties-even.
+    QuantizeLinearU8 {
+        axis: Option<usize>,
+    },
+    /// Exact integer subtraction before multiplying by scale at its dtype.
+    DequantizeLinearU8 {
+        axis: Option<usize>,
+    },
     Select,
     FloatReduce {
         op: FloatReduce,

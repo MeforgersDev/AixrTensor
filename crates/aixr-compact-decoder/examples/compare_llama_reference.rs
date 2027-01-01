@@ -78,7 +78,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let qwen3 = first == "--qwen3";
     let gemma = first == "--gemma";
     let packed_k = first == "--k-packed";
-    let path = if qwen2 || qwen3 || gemma || packed_k {
+    let packed_activation = first == "--packed-activation";
+    let bf16_activation = first == "--bf16-activation";
+    let path = if qwen2 || qwen3 || gemma || packed_k || packed_activation || bf16_activation {
         args.next().ok_or("model path")?
     } else {
         first
@@ -156,9 +158,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // unlike Aixr's strict F32 activation path. Use a separate declared
     // mixed tolerance (0.5%/0.005 absolute) for same-file packed tests;
     // decoded F32 reference comparisons remain strict.
-    let external_tolerance = if packed_k { 5e-3 } else { 3e-6 };
+    let external_tolerance = if packed_k || packed_activation || bf16_activation {
+        5e-3
+    } else {
+        3e-6
+    };
     if packed_k {
         println!("Actual same-file packed GGML Q8_K activation dot vs native F32 activation dot, mixed tolerance={external_tolerance}");
+    } else if packed_activation {
+        println!("Actual same-file packed GGML Q8_0/Q8_K activation dot vs native F32 activation dot, mixed tolerance={external_tolerance}");
+    } else if bf16_activation {
+        println!("Actual same-file GGML BF16 activation dot vs native F32 activation dot, mixed tolerance={external_tolerance}");
     }
     close(
         "llama.cpp full vs llama.cpp incremental",

@@ -5,7 +5,8 @@ mod typed;
 mod typed_proto;
 mod wire;
 pub use typed::{
-    import_control, load_control, RegionLimits, RegionReport, RegionTrace, TypedControlModel,
+    import_control, load_control, RegionLimits, RegionOptimizationTrace, RegionReport, RegionTrace,
+    TypedControlModel,
 };
 pub use typed::{
     import_typed, load_typed, PlanLimits, PlanStats, ShapeBounds, TypedOnnxModel, TypedOnnxSession,

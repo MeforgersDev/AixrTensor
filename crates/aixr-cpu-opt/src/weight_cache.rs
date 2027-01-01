@@ -763,3 +763,40 @@ impl WeightLease {
         })
     }
 }
+
+impl WeightLease {
+    // Explicit borrowed input, output, scratch and cancellation arguments document ownership.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn multiply_compiled_hierarchical(
+        &self,
+        m: usize,
+        left: WeightLeft<'_>,
+        range: Range<usize>,
+        out: &mut [u8],
+        config: crate::HierarchicalConfig,
+        scratch: &mut crate::HierarchicalScratch,
+        cancel: impl FnMut() -> bool,
+    ) -> Result<(WeightTileEvidence, Option<crate::HierarchicalEvidence>)> {
+        let dense = match (&*self.pack, left) {
+            (Pack::Dense(p), WeightLeft::F32(bytes)) if p.dtype() == DType::F32 => Some((p, bytes)),
+            (Pack::Dense(p), WeightLeft::F64(bytes)) if p.dtype() == DType::F64 => Some((p, bytes)),
+            _ => None,
+        };
+        if let Some((p, bytes)) = dense {
+            let e = p.multiply_hierarchical(m, bytes, range, out, config, scratch, cancel)?;
+            Ok((
+                WeightTileEvidence {
+                    simd_groups: e.tile.simd_groups,
+                    scalar_outputs: e.tile.scalar_elements,
+                    ..Default::default()
+                },
+                Some(e),
+            ))
+        } else {
+            // Compact RHS has its own exact native decoder and strict GEMM;
+            // never pretend it ran through the dense hierarchical kernel.
+            self.multiply_tile(m, left, range, out, cancel)
+                .map(|e| (e, None))
+        }
+    }
+}
