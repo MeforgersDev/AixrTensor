@@ -4,6 +4,14 @@ use aixr_gguf::{
 };
 use std::collections::BTreeMap;
 pub fn vision_weights(output_width: usize) -> Vec<u8> {
+    vision_weights_with_geometry(output_width, 4, 2, 6)
+}
+pub fn vision_weights_with_geometry(
+    output_width: usize,
+    width: usize,
+    heads: usize,
+    ff: usize,
+) -> Vec<u8> {
     let mut data = BTreeMap::<String, (Vec<usize>, Vec<f32>)>::new();
     let mut add = |key: &str, shape: &[usize]| {
         let seed = data.len() + 1;
@@ -17,24 +25,24 @@ pub fn vision_weights(output_width: usize) -> Vec<u8> {
             ),
         );
     };
-    add("v.patch_embd.weight", &[2, 2, 3, 4]);
-    add("v.patch_embd.bias", &[4]);
-    add("v.position_embd.weight", &[4, 4]);
+    add("v.patch_embd.weight", &[2, 2, 3, width]);
+    add("v.patch_embd.bias", &[width]);
+    add("v.position_embd.weight", &[width, 4]);
     for norm in ["ln1", "ln2"] {
-        add(&format!("v.blk.0.{norm}.weight"), &[4]);
-        add(&format!("v.blk.0.{norm}.bias"), &[4]);
+        add(&format!("v.blk.0.{norm}.weight"), &[width]);
+        add(&format!("v.blk.0.{norm}.bias"), &[width]);
     }
     for p in ["attn_q", "attn_k", "attn_v", "attn_out"] {
-        add(&format!("v.blk.0.{p}.weight"), &[4, 4]);
-        add(&format!("v.blk.0.{p}.bias"), &[4]);
+        add(&format!("v.blk.0.{p}.weight"), &[width, width]);
+        add(&format!("v.blk.0.{p}.bias"), &[width]);
     }
-    add("v.blk.0.ffn_up.weight", &[4, 6]);
-    add("v.blk.0.ffn_up.bias", &[6]);
-    add("v.blk.0.ffn_down.weight", &[6, 4]);
-    add("v.blk.0.ffn_down.bias", &[4]);
-    add("v.post_ln.weight", &[4]);
-    add("v.post_ln.bias", &[4]);
-    add("mm.model.fc.weight", &[16, output_width]);
+    add("v.blk.0.ffn_up.weight", &[width, ff]);
+    add("v.blk.0.ffn_up.bias", &[ff]);
+    add("v.blk.0.ffn_down.weight", &[ff, width]);
+    add("v.blk.0.ffn_down.bias", &[width]);
+    add("v.post_ln.weight", &[width]);
+    add("v.post_ln.bias", &[width]);
+    add("mm.model.fc.weight", &[4 * width, output_width]);
     let mut metadata = BTreeMap::from([
         ("general.architecture", Value::String("clip")),
         ("general.type", Value::String("clip-vision")),
@@ -60,9 +68,9 @@ pub fn vision_weights(output_width: usize) -> Vec<u8> {
     for (k, v) in [
         ("image_size", 4),
         ("patch_size", 2),
-        ("embedding_length", 4),
-        ("attention.head_count", 2),
-        ("feed_forward_length", 6),
+        ("embedding_length", width as u32),
+        ("attention.head_count", heads as u32),
+        ("feed_forward_length", ff as u32),
         ("block_count", 1),
         ("projector.scale_factor", 2),
         ("projection_dim", output_width as u32),

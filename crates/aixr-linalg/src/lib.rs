@@ -5,13 +5,18 @@ mod lu;
 mod pivoted_qr;
 mod qr;
 mod svd;
+mod symmetric_eigen;
 mod triangular;
 pub use aixr_core::{DType, Error, Result, Tensor};
 pub use chol::Cholesky;
 pub use lu::{LogDet, Lu};
 pub use pivoted_qr::PivotedQr;
 pub use qr::Qr;
-pub use svd::{least_squares_min_norm, Svd, SvdOptions};
+pub use svd::{least_squares_min_norm, pseudo_inverse, Svd, SvdOptions};
+pub use symmetric_eigen::{
+    batched_symmetric_eigen, BatchedEigenOptions, BatchedSymmetricEigen, SymmetricEigen,
+    SymmetricEigenOptions,
+};
 pub use triangular::{triangular_solve, Triangle};
 
 /// A pivot is numerically unacceptable when |pivot| <= abs + rel*scale.

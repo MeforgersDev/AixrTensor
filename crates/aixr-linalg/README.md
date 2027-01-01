@@ -30,7 +30,32 @@ Logical tensor views are respected. Factor buffers are private.
   accepted diagonal pivots is **not** a rank-revealing numerical rank estimate.
   Rectangular least squares for M>=N uses Qᵀ applied to RHS and triangular
   solve; it does not form normal equations and rejects missing/tolerance-failed
-  diagonal pivots. No rank-deficient minimum norm or underdetermined solver.
+  diagonal pivots. For rank-deficient or underdetermined cases use the SVD solver below.
+
+- **Pivoted QR** (`PivotedQr::factor`): column-pivoted, rank-revealing thin
+  QR with explicit permutation and numerical rank threshold.
+- **SVD** (`Svd::factor`): thin one-sided Jacobi decomposition of general
+  rectangular real matrices, including rank-deficient and underdetermined
+  systems. Singular values are descending; range-safe scaled projections
+  support a minimum-norm least-squares solution. `pseudo_inverse` materializes
+  the tolerance-truncated Moore-Penrose inverse, without an identity matrix
+  or normal equations. Its separate work limit bounds reconstruction.
+- **Symmetric eigen** (`SymmetricEigen::factor`): bounded cyclic Jacobi
+  similarity rotations on a scaled real symmetric matrix. Eigenvalues are
+  ascending and corresponding orthonormal eigenvectors are columns. The
+  lower triangle is authoritative within the supplied symmetry tolerance.
+  Explicit order, sweep and estimated arithmetic-work limits reject excessive
+  work. Convergence uses a maximum scaled off-diagonal-entry tolerance and
+  is normwise, not a guarantee of relative accuracy for tiny eigenvalues.
+  Degenerate eigenspaces have no unique basis.
+  Batched matrices preserve leading dimensions and have explicit matrix-count,
+  element and aggregate work limits; no partial results are returned.
+- **Spectral operations**: reconstruct a symmetric matrix from supplied
+  spectral weights; compute its principal positive-semidefinite square root,
+  or its strictly positive-definite inverse square root for whitening. PSD
+  square roots clip only negative eigenvalues within the supplied tolerance;
+  inverse roots reject eigenvalues at or below tolerance. Each operation has
+  an explicit work limit.
 
 Tolerance is `absolute + relative * max(abs(input))`, finite, nonnegative;
 default relative is 32×f64 epsilon, absolute zero. Exact mode rejects computed
@@ -67,5 +92,12 @@ normwise backward error = ||Ax-b||inf / (||A||inf ||x||inf + ||b||inf).
 | QR least squares | 6.623489636e-17 | 1.976265993e-7 |
 
 Small residuals do not imply tiny forward error on ill-conditioned systems.
-No speed claims: algorithms are scalar dense CPU, no SIMD, BLAS, Python,
-eigendecomposition, SVD, sparse factors, batched solvers or GPU.
+The spectral tests also independently check A Q = Q diag(lambda), Q^T Q = I,
+reconstruction, known indefinite/repeated spectra, extreme global scales,
+square roots, whitening, and the four Moore-Penrose identities (including
+rank-deficient, rectangular and empty matrices). Use `cargo test --locked
+-p aixr-linalg --test spectral` to run these fixtures.
+
+The routines are scalar dense CPU implementations: no external BLAS or Python,
+no general nonsymmetric eigensolver, sparse factorizations, batched solvers or
+GPU factorization claim.

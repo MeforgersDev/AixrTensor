@@ -100,6 +100,26 @@ pub struct Geometry {
     pub merge: usize,
     pub output_width: usize,
 }
+/// Numerical policy for centered, affine vision layer normalization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VisionNormalization {
+    #[default]
+    WideF64,
+    /// Round the sum and centered differences to F32, reduce rounded squares
+    /// in fixed groups of eight, accumulate group sums in F64, then apply
+    /// F32 scaling and affine arithmetic.
+    RoundedF32Group8,
+}
+
+/// Explicit bidirectional attention arithmetic; the fixed profile uses
+/// 32-lane dot reductions and fixed exponential evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VisionAttention {
+    #[default]
+    Native,
+    FixedFma32,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VisionStats {
     pub patches: usize,
@@ -130,6 +150,8 @@ pub struct VisionModel<'a> {
     weight_elements: usize,
     q8_activation_policy: Option<Q8ActivationPolicy>,
     binary16_intermediates: bool,
+    normalization: VisionNormalization,
+    attention: VisionAttention,
 }
 fn metadata_triplet(g: &Gguf<'_>, name: &str) -> Result<[f32; 3]> {
     let Some(Value::Array { kind: 6, items }) = g.metadata.get(name) else {
@@ -299,6 +321,8 @@ impl<'a> VisionModel<'a> {
             weight_elements: budget.count,
             q8_activation_policy: None,
             binary16_intermediates: false,
+            normalization: VisionNormalization::default(),
+            attention: VisionAttention::default(),
         })
     }
     /// Explicit packed activation policy for Q8_0 projections. Floating
@@ -314,6 +338,17 @@ impl<'a> VisionModel<'a> {
     /// keys/values and GELU. F32 accumulation is retained throughout.
     pub fn with_binary16_intermediates(mut self) -> Self {
         self.binary16_intermediates = true;
+        self
+    }
+    /// Select the normalization rounding contract explicitly.
+    pub fn with_normalization(mut self, policy: VisionNormalization) -> Self {
+        self.normalization = policy;
+        self
+    }
+    /// Select bidirectional attention arithmetic. Fixed-FMA mode rejects
+    /// unsupported head geometry before any image projection is performed.
+    pub fn with_attention(mut self, policy: VisionAttention) -> Self {
+        self.attention = policy;
         self
     }
     pub fn geometry(&self) -> Geometry {
@@ -416,7 +451,21 @@ impl<'a> VisionModel<'a> {
                 )?,
             )?,
         )?;
-        let attention = mul(mul(mul(mul(n, n)?, g.width)?, 2)?, g.layers)?;
+        let attention_positions = match self.attention {
+            VisionAttention::Native => n,
+            VisionAttention::FixedFma32 => {
+                if !(g.width / g.heads).is_multiple_of(32) {
+                    return Err(Error::Metadata("fixed vision attention head geometry"));
+                }
+                mul(n.div_ceil(32), 32)?
+            }
+        };
+        // Fixed attention explicitly pads the value reduction; all padded
+        // multiply-add terms are included in admission.
+        let attention = mul(
+            mul(mul(n, add(n, attention_positions)?)?, g.width)?,
+            g.layers,
+        )?;
         if add(linear, attention)? > self.limits.max_work {
             return Err(Error::Limit("vision aggregate work"));
         }
@@ -471,7 +520,13 @@ impl<'a> VisionModel<'a> {
             if cancelled() {
                 return Err(Error::Cancelled);
             }
-            let norm = layer_norm(&features, &b.first, self.epsilon)?;
+            let norm = vision_layer_norm(
+                &features,
+                &b.first.w,
+                &b.first.b,
+                self.epsilon,
+                self.normalization,
+            )?;
             let q = self.affine(&b.q, &norm, n, &mut stats)?;
             let mut k = self.affine(&b.k, &norm, n, &mut stats)?;
             let mut v = self.affine(&b.v, &norm, n, &mut stats)?;
@@ -479,13 +534,24 @@ impl<'a> VisionModel<'a> {
                 round_intermediate(&mut k)?;
                 round_intermediate(&mut v)?;
             }
-            let attn = self_attention(&q, &k, &v, n, g.width, g.heads)?;
+            let attn = match self.attention {
+                VisionAttention::Native => self_attention(&q, &k, &v, n, g.width, g.heads)?,
+                VisionAttention::FixedFma32 => {
+                    fixed_attention(&q, &k, &v, n, g.width, g.heads, &mut cancelled)?
+                }
+            };
             stats.attention_scores = add(stats.attention_scores, mul(mul(n, n)?, g.heads)?)?;
             let proj = self.affine(&b.o, &attn, n, &mut stats)?;
             for (x, y) in features.iter_mut().zip(proj) {
                 *x += y
             }
-            let norm = layer_norm(&features, &b.second, self.epsilon)?;
+            let norm = vision_layer_norm(
+                &features,
+                &b.second.w,
+                &b.second.b,
+                self.epsilon,
+                self.normalization,
+            )?;
             let mut h = self.affine(&b.up, &norm, n, &mut stats)?;
             h.iter_mut().for_each(|x| {
                 *x = if self.binary16_intermediates {
@@ -500,7 +566,13 @@ impl<'a> VisionModel<'a> {
             }
             finite(&features)?;
         }
-        features = layer_norm(&features, &self.post, self.epsilon)?;
+        features = vision_layer_norm(
+            &features,
+            &self.post.w,
+            &self.post.b,
+            self.epsilon,
+            self.normalization,
+        )?;
         let merged = merge_patches(&features, rows, cols, g.width, g.merge)?;
         let out = self.product(&self.projector, &merged, projected, &mut stats)?;
         let mut embeddings = Vec::new();
@@ -539,22 +611,71 @@ fn gelu_binary16(input: f32) -> f32 {
     }
     aixr_precision::F16::from_f32(gelu(aixr_precision::F16::from_f32(input).to_f32())).to_f32()
 }
-fn layer_norm(x: &[f32], p: &Norm, eps: f32) -> Result<Vec<f32>> {
-    let width = p.w.len();
-    if width == 0 || !x.len().is_multiple_of(width) || p.b.len() != width {
-        return Err(Error::Metadata("vision norm geometry"));
+/// Native row-wise layer normalization with an explicit arithmetic policy.
+/// The rounded policy fixes reduction order independently of host ISA.
+/// Unlike the default wide policy, intermediate rounding is deliberate.
+/// Source comparison: pinned GGML contiguous F32 norm and eight-lane
+/// centered variance; see the runtime reference notes.
+pub fn vision_layer_norm(
+    x: &[f32],
+    weights: &[f32],
+    bias: &[f32],
+    eps: f32,
+    policy: VisionNormalization,
+) -> Result<Vec<f32>> {
+    let width = weights.len();
+    if width == 0
+        || !x.len().is_multiple_of(width)
+        || bias.len() != width
+        || !eps.is_finite()
+        || eps <= 0.
+    {
+        return Err(Error::Metadata("vision norm geometry or epsilon"));
     }
+    finite(x)?;
+    finite(weights)?;
+    finite(bias)?;
     let mut out = zeros(x.len())?;
     for (r, y) in x.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
-        let mean = r.iter().map(|x| f64::from(*x)).sum::<f64>() / width as f64;
-        let variance = r
-            .iter()
-            .map(|x| (f64::from(*x) - mean).powi(2))
-            .sum::<f64>()
-            / width as f64;
-        let inv = (variance + f64::from(eps)).sqrt().recip();
-        for (((y, x), w), b) in y.iter_mut().zip(r).zip(&p.w).zip(&p.b) {
-            *y = ((f64::from(*x) - mean) * inv) as f32 * w + b;
+        match policy {
+            VisionNormalization::WideF64 => {
+                let mean = r.iter().map(|x| f64::from(*x)).sum::<f64>() / width as f64;
+                let variance = r
+                    .iter()
+                    .map(|x| (f64::from(*x) - mean).powi(2))
+                    .sum::<f64>()
+                    / width as f64;
+                let inv = (variance + f64::from(eps)).sqrt().recip();
+                for (((y, x), w), b) in y.iter_mut().zip(r).zip(weights).zip(bias) {
+                    *y = ((f64::from(*x) - mean) * inv) as f32 * w + b;
+                }
+            }
+            VisionNormalization::RoundedF32Group8 => {
+                let mean = (r.iter().map(|&x| f64::from(x)).sum::<f64>() as f32) / width as f32;
+                for (y, &x) in y.iter_mut().zip(r) {
+                    *y = x - mean;
+                }
+                let mut total = 0.0f64;
+                let (groups, tail) = y.as_chunks::<8>();
+                for g in groups {
+                    let p = g.map(|v| v * v);
+                    let a = (p[0] + p[4]) + (p[2] + p[6]);
+                    let b = (p[1] + p[5]) + (p[3] + p[7]);
+                    total += f64::from(a + b);
+                }
+                for &v in tail {
+                    total += f64::from(v * v);
+                }
+                let variance = (total / width as f64) as f32;
+                let denom = variance + eps;
+                if !denom.is_finite() || denom <= 0. {
+                    return Err(Error::Nonfinite);
+                }
+                let scale = 1.0 / denom.sqrt();
+                for ((y, w), b) in y.iter_mut().zip(weights).zip(bias) {
+                    *y = (*y * scale) * w + b;
+                }
+            }
         }
     }
     finite(&out)?;
@@ -602,6 +723,70 @@ fn self_attention(
     finite(&out)?;
     Ok(out)
 }
+/// Fixed-order bidirectional attention. No causal mask is introduced: only
+/// padding lanes are excluded. Value columns are gathered once per head,
+/// and each row can be cancelled before starting its score calculation.
+fn fixed_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    n: usize,
+    width: usize,
+    heads: usize,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Vec<f32>> {
+    use crate::fma_profile::{fixed_fma32_dot, fixed_fma32_softmax};
+    let cells = mul(n, width)?;
+    if n == 0
+        || heads == 0
+        || width == 0
+        || !width.is_multiple_of(heads)
+        || !(width / heads).is_multiple_of(32)
+        || q.len() != cells
+        || k.len() != cells
+        || v.len() != cells
+    {
+        return Err(Error::Metadata("fixed vision attention geometry"));
+    }
+    finite(q)?;
+    finite(k)?;
+    finite(v)?;
+    let head_width = width / heads;
+    let padded = mul(n.div_ceil(32), 32)?;
+    let scale = 1.0 / (head_width as f32).sqrt();
+    let mut out = zeros(cells)?;
+    let mut scores = zeros(padded)?;
+    let mut values = zeros(mul(head_width, padded)?)?;
+    for head in 0..heads {
+        for d in 0..head_width {
+            for row in 0..n {
+                values[d * padded + row] = v[row * width + head * head_width + d];
+            }
+        }
+        for row in 0..n {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let begin = row * width + head * head_width;
+            let query = &q[begin..begin + head_width];
+            scores.fill(f32::NEG_INFINITY);
+            for (key_row, score) in scores[..n].iter_mut().enumerate() {
+                let start = key_row * width + head * head_width;
+                *score = fixed_fma32_dot(query, &k[start..start + head_width])? * scale;
+            }
+            let probability = fixed_fma32_softmax(&scores)?;
+            for (dst, value) in out[begin..begin + head_width]
+                .iter_mut()
+                .zip(values.chunks_exact(padded))
+            {
+                *dst = fixed_fma32_dot(value, &probability)?;
+            }
+        }
+    }
+    finite(&out)?;
+    Ok(out)
+}
+
 /// Idefics3 spatial merge, explicit zero-pad edge patches. Inner layout:
 /// [dy, dx, feature], output grid row-major. Checked integer geometry.
 pub fn merge_patches(
@@ -655,5 +840,112 @@ mod precision_tests {
             let expected = aixr_precision::F16::from_f32(expected as f32).to_f32();
             assert!((gelu_binary16(value) - expected).abs() < 0.004);
         }
+    }
+}
+
+#[cfg(test)]
+mod arithmetic_tests {
+    use super::*;
+
+    #[test]
+    fn rounded_norm_and_wide_norm_follow_affine_contract() {
+        for width in [1, 3, 8, 9, 32, 65, 768] {
+            let x: Vec<_> = (0..width * 3)
+                .map(|i| ((i * 97 % 503) as f32 - 251.) / 53.)
+                .collect();
+            let w: Vec<_> = (0..width).map(|i| 0.5 + (i % 17) as f32 / 19.).collect();
+            let b: Vec<_> = (0..width).map(|i| (i % 11) as f32 / 17. - 0.2).collect();
+            for policy in [
+                VisionNormalization::WideF64,
+                VisionNormalization::RoundedF32Group8,
+            ] {
+                let out = vision_layer_norm(&x, &w, &b, 1e-5, policy).unwrap();
+                for (row, y) in x.chunks_exact(width).zip(out.chunks_exact(width)) {
+                    let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / width as f64;
+                    let variance = row
+                        .iter()
+                        .map(|&v| (f64::from(v) - mean).powi(2))
+                        .sum::<f64>()
+                        / width as f64;
+                    for i in 0..width {
+                        let expected = (f64::from(row[i]) - mean)
+                            / (variance + f64::from(1e-5_f32)).sqrt()
+                            * f64::from(w[i])
+                            + f64::from(b[i]);
+                        assert!((f64::from(y[i]) - expected).abs() < 2e-6);
+                    }
+                }
+            }
+        }
+        assert!(vision_layer_norm(
+            &[1.],
+            &[1.],
+            &[0.],
+            0.,
+            VisionNormalization::RoundedF32Group8
+        )
+        .is_err());
+        assert!(vision_layer_norm(
+            &[f32::NAN],
+            &[1.],
+            &[0.],
+            1e-5,
+            VisionNormalization::RoundedF32Group8
+        )
+        .is_err());
+        assert!(vision_layer_norm(
+            &[f32::MAX, -f32::MAX],
+            &[1., 1.],
+            &[0., 0.],
+            1e-5,
+            VisionNormalization::RoundedF32Group8
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fixed_bidirectional_attention_matches_independent_f64_oracle() {
+        for (n, hd, heads) in [(1, 32, 1), (7, 32, 2), (33, 64, 2), (65, 32, 1)] {
+            let width = hd * heads;
+            let q: Vec<_> = (0..n * width)
+                .map(|i| ((i * 13 % 101) as f32 - 50.) / 97.)
+                .collect();
+            let k: Vec<_> = (0..n * width)
+                .map(|i| ((i * 41 % 113) as f32 - 56.) / 107.)
+                .collect();
+            let v: Vec<_> = (0..n * width)
+                .map(|i| ((i * 31 % 127) as f32 - 63.) / 83.)
+                .collect();
+            let out = fixed_attention(&q, &k, &v, n, width, heads, || false).unwrap();
+            for row in 0..n {
+                for h in 0..heads {
+                    let mut scores: Vec<_> = (0..n)
+                        .map(|j| {
+                            (0..hd)
+                                .map(|d| {
+                                    f64::from(q[row * width + h * hd + d])
+                                        * f64::from(k[j * width + h * hd + d])
+                                })
+                                .sum::<f64>()
+                                / (hd as f64).sqrt()
+                        })
+                        .collect();
+                    let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    scores.iter_mut().for_each(|s| *s = (*s - peak).exp());
+                    let total = scores.iter().sum::<f64>();
+                    for d in 0..hd {
+                        let expected = (0..n)
+                            .map(|j| scores[j] / total * f64::from(v[j * width + h * hd + d]))
+                            .sum::<f64>();
+                        assert!((f64::from(out[row * width + h * hd + d]) - expected).abs() < 2e-6);
+                    }
+                }
+            }
+            assert!(matches!(
+                fixed_attention(&q, &k, &v, n, width, heads, || true),
+                Err(Error::Cancelled)
+            ));
+        }
+        assert!(fixed_attention(&[0.; 16], &[0.; 16], &[0.; 16], 1, 16, 1, || false).is_err());
     }
 }

@@ -382,6 +382,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-tensor"
+version = "0.1.0"
+dependencies = [
+ "aixr-autograd",
+ "aixr-bench",
+ "aixr-checkpoint-grad",
+ "aixr-collective",
+ "aixr-compact-decoder",
+ "aixr-core",
+ "aixr-cpu-executor",
+ "aixr-cpu-opt",
+ "aixr-decoder",
+ "aixr-dlpack",
+ "aixr-dynamic",
+ "aixr-execution-plan",
+ "aixr-formula",
+ "aixr-formula-compiler",
+ "aixr-gguf",
+ "aixr-graph",
+ "aixr-graph-grad",
+ "aixr-integer",
+ "aixr-iterative",
+ "aixr-linalg",
+ "aixr-memory",
+ "aixr-model-loader",
+ "aixr-native-provider",
+ "aixr-nn",
+ "aixr-onnx",
+ "aixr-opt",
+ "aixr-pipeline-runtime",
+ "aixr-plan",
+ "aixr-precision",
+ "aixr-quant",
+ "aixr-runtime",
+ "aixr-signal",
+ "aixr-sparse",
+ "aixr-text-runtime",
+ "aixr-text-session",
+ "aixr-tokenizer",
+ "aixr-training-runtime",
+ "aixr-transformer",
+ "aixr-typed-graph",
+ "aixr-vulkan",
+]
+
+[[package]]
 name = "aixr-text-capi"
 version = "0.1.0"
 dependencies = [

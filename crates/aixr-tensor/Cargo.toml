@@ -1,0 +1,63 @@
+[package]
+name = "aixr-tensor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Composable public Rust entry point for the AixrTensor native workspace"
+
+[dependencies]
+aixr-core = { path = "../aixr-core" }
+aixr-linalg = { path = "../aixr-linalg", optional = true }
+aixr-signal = { path = "../aixr-signal", optional = true }
+aixr-sparse = { path = "../aixr-sparse", optional = true }
+aixr-iterative = { path = "../aixr-iterative", optional = true }
+aixr-formula = { path = "../aixr-formula", optional = true }
+aixr-formula-compiler = { path = "../aixr-formula-compiler", optional = true }
+aixr-quant = { path = "../aixr-quant", optional = true }
+aixr-precision = { path = "../aixr-precision", optional = true }
+aixr-integer = { path = "../aixr-integer", optional = true }
+aixr-cpu-opt = { path = "../aixr-cpu-opt", optional = true }
+aixr-autograd = { path = "../aixr-autograd", optional = true }
+aixr-graph-grad = { path = "../aixr-graph-grad", optional = true }
+aixr-checkpoint-grad = { path = "../aixr-checkpoint-grad", optional = true }
+aixr-graph = { path = "../aixr-graph", optional = true }
+aixr-typed-graph = { path = "../aixr-typed-graph", optional = true }
+aixr-opt = { path = "../aixr-opt", optional = true }
+aixr-dynamic = { path = "../aixr-dynamic", optional = true }
+aixr-execution-plan = { path = "../aixr-execution-plan", optional = true }
+aixr-cpu-executor = { path = "../aixr-cpu-executor", optional = true }
+aixr-runtime = { path = "../aixr-runtime", optional = true }
+aixr-plan = { path = "../aixr-plan", optional = true }
+aixr-memory = { path = "../aixr-memory", optional = true }
+aixr-native-provider = { path = "../aixr-native-provider", optional = true }
+aixr-pipeline-runtime = { path = "../aixr-pipeline-runtime", optional = true }
+aixr-onnx = { path = "../aixr-onnx", optional = true }
+aixr-dlpack = { path = "../aixr-dlpack", optional = true }
+aixr-gguf = { path = "../aixr-gguf", optional = true }
+aixr-model-loader = { path = "../aixr-model-loader", optional = true }
+aixr-decoder = { path = "../aixr-decoder", optional = true }
+aixr-compact-decoder = { path = "../aixr-compact-decoder", optional = true }
+aixr-tokenizer = { path = "../aixr-tokenizer", optional = true }
+aixr-text-runtime = { path = "../aixr-text-runtime", optional = true }
+aixr-text-session = { path = "../aixr-text-session", optional = true }
+aixr-nn = { path = "../aixr-nn", optional = true }
+aixr-transformer = { path = "../aixr-transformer", optional = true }
+aixr-training-runtime = { path = "../aixr-training-runtime", optional = true }
+aixr-collective = { path = "../aixr-collective", optional = true }
+aixr-bench = { path = "../aixr-bench", optional = true }
+aixr-vulkan = { path = "../aixr-vulkan", optional = true }
+
+[features]
+default = ["math"]
+math = ["dep:aixr-linalg", "dep:aixr-signal", "dep:aixr-sparse", "dep:aixr-iterative", "dep:aixr-formula", "dep:aixr-formula-compiler", "dep:aixr-quant", "dep:aixr-precision", "dep:aixr-integer", "dep:aixr-cpu-opt"]
+grad = ["dep:aixr-autograd", "dep:aixr-graph-grad", "dep:aixr-checkpoint-grad"]
+graph = ["dep:aixr-graph", "dep:aixr-typed-graph", "dep:aixr-opt", "dep:aixr-dynamic", "dep:aixr-execution-plan", "dep:aixr-cpu-executor"]
+runtime = ["graph", "dep:aixr-runtime", "dep:aixr-plan", "dep:aixr-memory", "dep:aixr-native-provider", "dep:aixr-pipeline-runtime"]
+formats = ["graph", "dep:aixr-onnx", "dep:aixr-dlpack", "dep:aixr-gguf", "dep:aixr-model-loader"]
+model = ["formats", "dep:aixr-decoder", "dep:aixr-compact-decoder", "dep:aixr-tokenizer", "dep:aixr-text-runtime", "dep:aixr-text-session"]
+training = ["grad", "dep:aixr-nn", "dep:aixr-transformer", "dep:aixr-training-runtime", "dep:aixr-collective"]
+bench = ["dep:aixr-bench"]
+vulkan = ["dep:aixr-vulkan", "aixr-graph?/vulkan", "aixr-typed-graph?/vulkan", "aixr-runtime?/vulkan", "aixr-onnx?/vulkan-coverage", "aixr-compact-decoder?/vulkan-model", "aixr-pipeline-runtime?/vulkan", "aixr-training-runtime?/vulkan-training"]
+full-cpu = ["math", "grad", "graph", "runtime", "formats", "model", "training", "bench"]
+full-vulkan = ["full-cpu", "vulkan", "aixr-compact-decoder/vulkan-adapter-training"]

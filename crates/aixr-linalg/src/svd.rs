@@ -324,6 +324,41 @@ impl Svd {
         self.singular.iter().filter(|&&s| s > self.cutoff).count()
     }
 
+    /// Materialize the tolerance-truncated Moore-Penrose pseudoinverse
+    /// V diag(1/sigma) U^T, shape [N,M]. No dense identity or normal
+    /// equations are formed. The explicit budget bounds reconstruction work.
+    pub fn pseudo_inverse(&self, max_work: usize) -> Result<Tensor> {
+        let rank = self.rank();
+        let cells = area(self.n, self.m)?;
+        let terms = cells.checked_mul(rank).ok_or(aixr_core::Error::Overflow)?;
+        let projections = area(self.m, rank)?;
+        let work = cells
+            .checked_add(terms)
+            .and_then(|v| v.checked_add(projections))
+            .ok_or(aixr_core::Error::Overflow)?;
+        if work > max_work {
+            return Err(invalid("pseudoinverse work budget exhausted"));
+        }
+        let mut result = zeros(cells)?;
+        let mut projected = zeros(rank)?;
+        for j in 0..self.m {
+            for (k, coefficient) in projected.iter_mut().enumerate() {
+                *coefficient = scaled_ratio(self.u[j * self.p + k], 1., self.singular[k])?;
+            }
+            let peak = scale(&projected);
+            if peak == 0. {
+                continue;
+            }
+            for i in 0..self.n {
+                let sum = (0..rank)
+                    .map(|k| self.vt[k * self.n + i] * (projected[k] / peak))
+                    .sum::<f64>();
+                result[i * self.m + j] = finite(sum * peak)?;
+            }
+        }
+        Tensor::from_f64(result, &[self.n, self.m])
+    }
+
     /// Minimum Euclidean norm member of the least-squares solution family
     /// under the explicit rank tolerance. Supports vector or matrix RHS
     /// for both underdetermined and rank-deficient systems.
@@ -360,6 +395,11 @@ impl Svd {
 }
 pub fn least_squares_min_norm(a: &Tensor, b: &Tensor, options: SvdOptions) -> Result<Tensor> {
     Svd::factor(a, options)?.least_squares_min_norm(b)
+}
+
+/// Materialize the tolerance-truncated Moore-Penrose pseudoinverse.
+pub fn pseudo_inverse(a: &Tensor, options: SvdOptions, max_work: usize) -> Result<Tensor> {
+    Svd::factor(a, options)?.pseudo_inverse(max_work)
 }
 
 #[cfg(test)]

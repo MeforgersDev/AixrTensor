@@ -67,10 +67,14 @@ fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     assert!(
         args.len() == 5 || args.len() == 6,
-        "usage: mtmd_reference text.gguf vision.gguf original.ppm external.bin [--full-vision|--vision-only|--vision-only-q8|--vision-only-q8-f16|--layer-major-q8|--layer-major-q8-fused|--layer-major-q8-fused-wide-rms|--layer-major-reference-math|--layer-major-reference-math-exact|--vision-only-q8-fused-f16]"
+        "usage: mtmd_reference text.gguf vision.gguf original.ppm external.bin [--full-vision|--vision-only|--vision-only-q8|--vision-only-q8-f16|--layer-major-q8|--layer-major-q8-fused|--layer-major-q8-fused-wide-rms|--layer-major-reference-math|--layer-major-reference-math-exact|--vision-only-q8-fused-f16|--vision-only-q8-fused-f16-rounded-norm|--vision-only-q8-fused-f16-fixed-attention]"
     );
     let full = args.len() == 6 && args[5] == "--full-vision";
-    let fused_vision = args.len() == 6 && args[5] == "--vision-only-q8-fused-f16";
+    let fixed_vision = args.len() == 6 && args[5] == "--vision-only-q8-fused-f16-fixed-attention";
+    let rounded_vision =
+        args.len() == 6 && (args[5] == "--vision-only-q8-fused-f16-rounded-norm" || fixed_vision);
+    let fused_vision =
+        args.len() == 6 && (args[5] == "--vision-only-q8-fused-f16" || rounded_vision);
     let f16_vision = args.len() == 6 && (args[5] == "--vision-only-q8-f16" || fused_vision);
     let q8_vision = args.len() == 6 && (args[5] == "--vision-only-q8" || f16_vision);
     let vision_only = args.len() == 6 && (args[5] == "--vision-only" || q8_vision);
@@ -283,6 +287,18 @@ fn main() {
     };
     let vm = if f16_vision {
         vm.with_binary16_intermediates()
+    } else {
+        vm
+    };
+    let vm = if rounded_vision {
+        vm.with_normalization(
+            aixr_compact_decoder::native_prompt::siglip::VisionNormalization::RoundedF32Group8,
+        )
+    } else {
+        vm
+    };
+    let vm = if fixed_vision {
+        vm.with_attention(aixr_compact_decoder::native_prompt::siglip::VisionAttention::FixedFma32)
     } else {
         vm
     };

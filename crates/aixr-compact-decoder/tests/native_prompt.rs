@@ -1078,3 +1078,41 @@ fn actual_smolvlm_crop_marker_text_decoder() {
     let n = logits.iter().map(Vec::len).sum::<usize>() + step.len();
     eprintln!("actual pretrained vision crop and text decoder with token metadata marker={marker}, width={}, next_token={next}, {n} bit-exact marker vs explicit embedding continuation logits",model.config().width);
 }
+
+#[test]
+fn fixed_vision_arithmetic_native_checkpoint_path() {
+    use aixr_compact_decoder::native_prompt::{
+        image_tiles as it,
+        siglip::{VisionAttention, VisionModel, VisionNormalization},
+    };
+    let bytes = vision_fixture::vision_weights_with_geometry(32, 64, 2, 96);
+    let mut input = b"P6\n4 4\n255\n".to_vec();
+    input.extend((0..48).map(|i| ((i * 29 + 11) % 256) as u8));
+    let image = it::decode_ppm(&input, it::ImageLimits::default()).unwrap();
+    let native = VisionModel::load(&bytes, Default::default()).unwrap();
+    let candidate = VisionModel::load(&bytes, Default::default())
+        .unwrap()
+        .with_normalization(VisionNormalization::RoundedF32Group8)
+        .with_attention(VisionAttention::FixedFma32);
+    let a = native.encode_crop(image.view(), [0, 0], || false).unwrap();
+    let b = candidate
+        .encode_crop(image.view(), [0, 0], || false)
+        .unwrap();
+    assert_eq!(a.features.len(), 4 * 64);
+    assert_eq!(b.embeddings.len(), 1);
+    assert_eq!(a.stats.linear_calls, b.stats.linear_calls);
+    assert_eq!(a.stats.attention_scores, b.stats.attention_scores);
+    for (&a, &b) in a.features.iter().zip(&b.features) {
+        assert!((a - b).abs() < 3e-5, "{a} != {b}");
+    }
+    for (&a, &b) in a.embeddings[0].values.iter().zip(&b.embeddings[0].values) {
+        assert!((a - b).abs() < 3e-5, "{a} != {b}");
+    }
+    let small = vision_fixture::vision_weights(32);
+    let unsupported = VisionModel::load(&small, Default::default())
+        .unwrap()
+        .with_attention(VisionAttention::FixedFma32);
+    assert!(unsupported
+        .encode_crop(image.view(), [0, 0], || false)
+        .is_err());
+}

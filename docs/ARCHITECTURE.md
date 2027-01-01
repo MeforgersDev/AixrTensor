@@ -1,7 +1,6 @@
 # Runtime architecture
 
-AixrTensor separates tensor semantics from actual device execution. The initial
-native implementation is deliberately small. Supported operations must return
+AixrTensor separates tensor semantics from actual device execution. The workspace groups independent native subsystems. Supported operations must return
 computed values, not plans or approximations presented as verified results.
 
 ## Core boundaries
@@ -44,20 +43,20 @@ GPU and CPU backends use different native execution mechanisms. A software
 Vulkan driver may execute valid Vulkan compute commands on a CPU; it is not
 evidence of physical GPU acceleration.
 
-## Planned integration sequence
+## Public Rust integration
 
-1. CPU graph execution with deterministic tensor and operator conformance.
-2. Genuine Vulkan execution and independent reference parity.
-3. Reverse-mode derivatives and tested native optimization steps.
-4. Unified runtime device dispatch with explicit queue/event scheduling.
-5. Graph optimization, memory liveness and safe allocation reuse.
-6. Measured data residency, cross-device routes and adaptive placement.
-7. Quantized kernels, advanced mathematical operators and formula experiments.
-8. Native model interop, benchmark adapters, fuzzing and release qualification.
+The `aixr-tensor` crate exposes feature-selected public namespaces without
+copying or converting underlying tensor types. Its core-only configuration
+requires no device backend. The math, graph, autodiff, runtime, formats,
+model, training and benchmarking families can be selected separately;
+Vulkan is an explicit optional backend. The compile-time feature report is
+not a device capability probe. See [the public crate](../crates/aixr-tensor/README.md).
 
-The current README and source/tests define the implemented surface rather
-than this sequence. Every new operator requires a mathematical specification,
-error conditions, supported dtype/layout matrix, and reference tests.
+The current runtime also implements typed graph execution and shape guards,
+native model sessions, bounded packed KV page sharing, explicit provider and
+C interoperability, and training/collective profiles. Their actual admission
+and mathematical scope are specified in the individual crate contracts
+and [runtime extensions](NATIVE_RUNTIME_EXTENSIONS.md).
 
 ## Sparse, spectral, factorization and device execution extensions
 
@@ -66,8 +65,10 @@ products without dense materialization of sparse-sparse results. The signal
 crate uses separable complex F64 transforms (radix-2 FFT and direct DFT for
 other lengths), with bounded work and checked linear convolution/correlation.
 The linear algebra crate implements checked F64 pivoted LU, SPD Cholesky,
-thin Householder QR and full-column-rank least squares; it does not claim
-SVD, eigensystems or rank-revealing QR.
+thin Householder and column-pivoted QR, thin Jacobi SVD, minimum-norm least
+squares, pseudoinverse, real symmetric eigenvalues/eigenvectors, and bounded
+spectral reconstruction and square roots. These are native dense CPU
+algorithms, not a general nonsymmetric eigensolver or GPU factorization.
 
 Vulkan packed Q4 and Q8 operations upload canonical payload and scale buffers,
 then decode directly during matrix products. Explicit finite-check dispatches

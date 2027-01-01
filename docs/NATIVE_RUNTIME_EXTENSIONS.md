@@ -473,3 +473,45 @@ reference-math gates passed separately. Strict Clippy passed on Linux
 and the Windows MSVC target; the fixed-profile prefill regression also
 checks exact one-position partition parity, cache snapshots, padded
 dot-term accounting and transactional quota rejection.
+
+## Public Rust entry point and spectral linear algebra
+
+The `aixr-tensor` crate exposes the original native tensor types and
+feature-selected subsystems through a single dependency. Its default math
+profile includes linear algebra, signal, sparse, formula, quantization,
+precision and CPU kernels; graph, runtime, model, training, and Vulkan
+families are independently selectable. The compile-time feature report is
+not a runtime device probe.
+
+Real symmetric F64 eigendecomposition uses bounded cyclic Jacobi similarity
+rotations on a scaled matrix. Batched trailing square matrices retain their
+leading shape and support explicit total work, matrix and element budgets.
+The SVD implementation materializes the tolerance-truncated pseudoinverse
+without normal equations. Spectral reconstruction, PSD square root and
+strict SPD inverse square root use the computed eigenbasis. These are native
+dense CPU algorithms; no nonsymmetric eigensolver, sparse factorization,
+GPU acceleration or uniform relative accuracy for near-zero eigenvalues is
+asserted.
+
+## Explicit vision arithmetic
+
+SigLIP vision execution supports opt-in rounded-F32, fixed-eight-lane
+normalization and a fixed-FMA bidirectional attention profile. The former
+rounds the wide mean sum, centered values and squared group reductions at
+specified F32 boundaries; the latter uses fixed 32-lane dot products and
+padded masked softmax with real value-column products. Attention padding is
+admitted in the aggregate work bound and unsupported head widths reject
+before image projection. Defaults are unchanged. The fixed attention path
+also checks cancellation between query rows.
+
+These arithmetic options are independently selectable, including with the
+existing binary16 intermediate and packed activation policies. The
+normalization rounding contract was derived from the contiguous F32 norm
+and AVX2 centered variance in pinned GGML
+`7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1`. The fixed attention profile is
+not a claim of parity with the external flash-attention implementation.
+The original full-image and batched-logit comparison thresholds remain
+unchanged. The new explicit example modes
+`--vision-only-q8-fused-f16-rounded-norm` and
+`--vision-only-q8-fused-f16-fixed-attention` expose the candidates to the
+same original-image reference gate.
