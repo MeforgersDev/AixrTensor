@@ -2,7 +2,7 @@
 //! owned backing layout descriptors, and actual native region/transfer trace.
 use aixr_pipeline_runtime::{
     owned_layout::{LayoutSpec, OwnedTensor},
-    typed_provider::{Feeds, Policy, ProviderLimits, Session},
+    typed_provider::{ArtifactLimits, Feeds, Policy, ProviderLimits, Session},
 };
 use aixr_typed_graph as tg;
 use serde::Serialize;
@@ -57,10 +57,12 @@ fn run() -> AnyResult<()> {
             && k != "--adapter"
             && k != "--layouts"
             && k != "--allow-software-vulkan"
+            && k != "--load-plan"
+            && k != "--save-plan"
         {
             return Err(format!("unknown option {k}").into());
         }
-        let v = if k == "--allow-software-vulkan" {
+        let v = if k == "--allow-software-vulkan" || k == "--load-plan" {
             "true".into()
         } else {
             a.next().ok_or("missing option argument")?
@@ -76,8 +78,16 @@ fn run() -> AnyResult<()> {
         _ => return Err("provider must be cpu, vulkan, or mixed".into()),
     };
     let l = ProviderLimits::default();
-    let graph: tg::Graph = serde_json::from_slice(&bounded_file(&graph, l.graph.max_file_bytes)?)?;
-    tg::validate(&graph, &l.graph)?;
+    let artifact_limits = ArtifactLimits::default();
+    let loading = flags.contains_key("--load-plan");
+    let graph_bytes = bounded_file(
+        &graph,
+        if loading {
+            artifact_limits.max_bytes
+        } else {
+            l.graph.max_file_bytes
+        },
+    )?;
     let raw = tg::decode_binary(&bounded_file(&input, l.graph.max_file_bytes)?, &l.graph)?;
     let mut layouts: BTreeMap<String, LayoutSpec> = if let Some(p) = flags.get("--layouts") {
         serde_json::from_slice(&bounded_file(Path::new(p), l.graph.max_file_bytes)?)?
@@ -122,7 +132,12 @@ fn run() -> AnyResult<()> {
         #[cfg(not(feature = "vulkan"))]
         return Err("Vulkan build feature required".into());
     };
-    let plan = session.compile(&graph, policy, &feeds)?;
+    let plan = if loading {
+        session.load_artifact(&graph_bytes, policy, &feeds, &artifact_limits)?
+    } else {
+        let graph: tg::Graph = serde_json::from_slice(&graph_bytes)?;
+        session.compile(&graph, policy, &feeds)?
+    };
     let result = session
         .execute(&plan, &feeds, &tg::CancellationToken::new())
         .inspect_err(|e| {
@@ -132,6 +147,9 @@ fn run() -> AnyResult<()> {
         })?;
     let bytes = tg::encode_binary(&result.outputs, &l.graph)?;
     create_new_output(&output, &bytes)?;
+    if let Some(path) = flags.get("--save-plan") {
+        create_new_output(Path::new(path), &plan.export_artifact(&artifact_limits)?)?;
+    }
     println!(
         "{}",
         serde_json::to_string(&Report {
@@ -145,7 +163,7 @@ fn run() -> AnyResult<()> {
 }
 fn main() {
     if let Err(error) = run() {
-        eprintln!("aixr-provider GRAPH.json INPUT.axtbin OUTPUT.axtbin [--provider cpu|vulkan|mixed] [--adapter N] [--layouts LAYOUTS.json] [--allow-software-vulkan]\n{error}");
+        eprintln!("aixr-provider GRAPH.json INPUT.axtbin OUTPUT.axtbin [--provider cpu|vulkan|mixed] [--adapter N] [--layouts LAYOUTS.json] [--allow-software-vulkan] [--load-plan] [--save-plan ARTIFACT]\n{error}");
         std::process::exit(1);
     }
 }

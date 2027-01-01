@@ -130,10 +130,18 @@ impl VulkanBackend {
         let pipeline_infos = [vk::ComputePipelineCreateInfo::default()
             .layout(owner.layout)
             .stage(stage)];
+        let cache = ctx
+            .native_cache
+            .lock()
+            .map_err(|_| Error::Internal("native cache mutex poisoned".into()))?;
+        let handle = cache
+            .as_ref()
+            .map_or(vk::PipelineCache::null(), |c| c.handle);
         let pipelines = unsafe {
             ctx.device
-                .create_compute_pipelines(vk::PipelineCache::null(), &pipeline_infos, None)
+                .create_compute_pipelines(handle, &pipeline_infos, None)
         };
+        drop(cache);
         match pipelines {
             Ok(p) => {
                 owner.pipeline = *p
@@ -231,7 +239,9 @@ impl VulkanBackend {
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&output_info)];
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+        let probe = self.dispatch_probe("AddressXor", [groups_for(count, 64), 1, 1])?;
         let duration = ctx.submit(|cmd| unsafe {
+            probe.start(cmd);
             ctx.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
             ctx.device.cmd_bind_descriptor_sets(
@@ -259,9 +269,11 @@ impl VulkanBackend {
                 vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::SHADER_READ,
             );
+            probe.end(cmd);
         })?;
         self.stats.completed(duration);
         add_counter(&self.stats.dispatches, 1);
+        probe.complete(duration)?;
         Ok(output)
     }
 }

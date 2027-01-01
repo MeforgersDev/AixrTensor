@@ -3,7 +3,14 @@
 mod batch;
 mod grammar;
 pub use grammar::{ByteGrammar, ConstrainedSession, GrammarLimits, Transition};
+mod continuous;
+mod continuous_prefix;
+pub use continuous_prefix::{ContinuousPrefixConfig, ContinuousPrefixStats};
 mod scheduler;
+pub use continuous::{
+    ContinuousConfig, ContinuousScheduler, ContinuousTick, Event as ContinuousEvent, Finish,
+    Request, RequestId,
+};
 pub use scheduler::{Scheduler, SequenceId, Tick, Usage};
 mod sampler;
 mod speculative;

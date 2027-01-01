@@ -241,3 +241,7 @@ cross-linking. Three bounded entries / 26 points are already verified;
 38 entries / 527 points remain, including partial native vmap and
 compute profiling. These are engineering acceptance weights, not hours or
 an exhaustive competitor equivalence score. See [W19](MILESTONE_19.md).
+
+## W20 verified acceptance
+
+[W20 milestone](MILESTONE_20.md) adds M01/M09/M11/G22 and 23 separately bounded expanded entries. The frozen [W15 qualification](competitive-audit/qualification.json) is 119/131 and 1184/1,354, with 12 open; [W20 expanded qualification](competitive-audit/expanded-qualification-w20.json) is 26/41, with 15 open. These are selected acceptance gates, not an exhaustive equivalence claim. Actual independent Vulkan exchange is software-qualified only; physical DL07 remains open.

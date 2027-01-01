@@ -31,8 +31,80 @@ pub(crate) enum Kernel {
     TypedTiledMatmul64,
     SparseMatmul,
     GgmlPacked,
+    AddressReplay,
 }
 impl Kernel {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Binary => "Binary",
+            Self::Unary => "Unary",
+            Self::Matmul => "Matmul",
+            Self::BiasRelu => "BiasRelu",
+            Self::ReduceRows => "ReduceRows",
+            Self::SoftmaxRows => "SoftmaxRows",
+            Self::NormRows => "NormRows",
+            Self::BatchedMatmul => "BatchedMatmul",
+            Self::Attention => "Attention",
+            Self::QuantizedMatmul => "QuantizedMatmul",
+            Self::CheckFinite => "CheckFinite",
+            Self::CompactMatmul => "CompactMatmul",
+            Self::CheckIndices => "CheckIndices",
+            Self::Indexing => "Indexing",
+            Self::ScatterAdd => "ScatterAdd",
+            Self::Conv2d => "Conv2d",
+            Self::Pool2d => "Pool2d",
+            Self::NormRowsAffine => "NormRowsAffine",
+            Self::TypedWords => "TypedWords",
+            Self::TypedI64 => "TypedI64",
+            Self::TypedReduce => "TypedReduce",
+            Self::TypedScatter => "TypedScatter",
+            Self::TypedParallelReduce => "TypedParallelReduce",
+            Self::TypedParallelReduce64 => "TypedParallelReduce64",
+            Self::TypedTiledMatmul64 => "TypedTiledMatmul64",
+            Self::SparseMatmul => "SparseMatmul",
+            Self::GgmlPacked => "GgmlPacked",
+            Self::AddressReplay => "AddressReplay",
+        }
+    }
+    pub(crate) fn cache_signature(h: &mut sha2::Sha256) {
+        use sha2::Digest;
+        for kernel in [
+            Self::Binary,
+            Self::Unary,
+            Self::Matmul,
+            Self::BiasRelu,
+            Self::ReduceRows,
+            Self::SoftmaxRows,
+            Self::NormRows,
+            Self::BatchedMatmul,
+            Self::Attention,
+            Self::QuantizedMatmul,
+            Self::CheckFinite,
+            Self::CompactMatmul,
+            Self::CheckIndices,
+            Self::Indexing,
+            Self::ScatterAdd,
+            Self::Conv2d,
+            Self::Pool2d,
+            Self::NormRowsAffine,
+            Self::TypedWords,
+            Self::TypedI64,
+            Self::TypedReduce,
+            Self::TypedScatter,
+            Self::TypedParallelReduce,
+            Self::TypedParallelReduce64,
+            Self::TypedTiledMatmul64,
+            Self::SparseMatmul,
+            Self::GgmlPacked,
+            Self::AddressReplay,
+        ] {
+            h.update(kernel.binding_count().to_le_bytes());
+            h.update((kernel.code().len() as u64).to_le_bytes());
+            h.update(kernel.code());
+        }
+        h.update(b"address-xor:binding0-storage:push16-compute");
+        h.update(include_bytes!("../shaders/spv/address_xor.comp.spv"));
+    }
     fn code(self) -> &'static [u8] {
         match self {
             Self::Binary => include_bytes!("../shaders/spv/binary.comp.spv"),
@@ -68,6 +140,7 @@ impl Kernel {
             }
             Self::SparseMatmul => include_bytes!("../shaders/spv/sparse_matmul.comp.spv"),
             Self::GgmlPacked => include_bytes!("../shaders/spv/ggml_packed.comp.spv"),
+            Self::AddressReplay => include_bytes!("../shaders/spv/address_replay.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {
@@ -195,12 +268,21 @@ impl Pipeline {
                     .module(module.shader)
                     .name(entry),
             )];
+        let cache = result
+            .ctx
+            .native_cache
+            .lock()
+            .map_err(|_| Error::Internal("native pipeline cache mutex poisoned".into()))?;
+        let native_cache = cache
+            .as_ref()
+            .map_or(vk::PipelineCache::null(), |c| c.handle);
         let pipelines = unsafe {
             result
                 .ctx
                 .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
+                .create_compute_pipelines(native_cache, &info, None)
         };
+        drop(cache);
         match pipelines {
             Ok(pipelines) => {
                 let Some(&pipe) = pipelines.first() else {

@@ -100,6 +100,7 @@ const TOKEN_IDS: &[&str] = &[
     "tokenizer.ggml.unknown_token_id",
     "tokenizer.ggml.padding_token_id",
     "tokenizer.ggml.separator_token_id",
+    "tokenizer.ggml.seperator_token_id",
     "tokenizer.ggml.eot_token_id",
     "tokenizer.ggml.eom_token_id",
 ];
@@ -194,8 +195,24 @@ fn vocab(g: &Gguf<'_>, key: &'static str) -> Result<usize> {
     }
     array(g, "tokenizer.ggml.merges", 8)?;
     for &key in TOKEN_IDS {
-        if g.metadata.contains_key(key) && uint(g, key)? >= n {
-            return Err(Error::InvalidMetadata(key));
+        if let Some(value) = g.metadata.get(key) {
+            let legacy_absent = matches!(
+                key,
+                "tokenizer.ggml.padding_token_id"
+                    | "tokenizer.ggml.separator_token_id"
+                    | "tokenizer.ggml.seperator_token_id"
+            ) && *value == Value::U32(u32::MAX);
+            if !legacy_absent && uint(g, key)? >= n {
+                return Err(Error::InvalidMetadata(key));
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        g.metadata.get("tokenizer.ggml.separator_token_id"),
+        g.metadata.get("tokenizer.ggml.seperator_token_id"),
+    ) {
+        if a != b {
+            return Err(Error::InvalidMetadata("conflicting separator aliases"));
         }
     }
     Ok(n)

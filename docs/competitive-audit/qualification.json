@@ -722,12 +722,36 @@
       "relative_effort_points": 20,
       "qualification": "W19 bounded native acceptance",
       "evidence": "docs/W19_NATIVE_MODEL_TRAINING.md"
+    },
+    {
+      "id": "M01",
+      "relative_effort_points": 8,
+      "qualification": "W20 bounded native acceptance",
+      "evidence": "docs/W20_NATIVE_IQ_PRETRAINED.md"
+    },
+    {
+      "id": "M09",
+      "relative_effort_points": 20,
+      "qualification": "W20 bounded native acceptance",
+      "evidence": "docs/W20_NATIVE_IQ_PRETRAINED.md"
+    },
+    {
+      "id": "M11",
+      "relative_effort_points": 20,
+      "qualification": "W20 bounded native acceptance",
+      "evidence": "docs/W20_NATIVE_IQ_PRETRAINED.md"
+    },
+    {
+      "id": "G22",
+      "relative_effort_points": 20,
+      "qualification": "W20 bounded native acceptance",
+      "evidence": "docs/W20_FOREIGN_VULKAN.md"
     }
   ],
-  "qualified_points": 1116,
-  "qualified_rows": 115,
-  "remaining_after_qualified_points": 238,
-  "remaining_after_qualified_rows": 16,
+  "qualified_points": 1184,
+  "qualified_rows": 119,
+  "remaining_after_qualified_points": 170,
+  "remaining_after_qualified_rows": 12,
   "to_half_points": 0,
   "related_remaining_gates": [
     {
@@ -737,24 +761,23 @@
         "G27",
         "D17"
       ],
-      "evidence": "docs/W19_DEVICE_RESOURCES.md",
-      "status": "Actual software device identity, explicit CPU process collectives and native external contexts; actual physical multi-GPU/link measurement and separately qualified providers/collective gates remain."
+      "evidence": "docs/W20_TRANSFER_PROBE.md",
+      "status": "Native UUID/driver and PCI-extension/sysfs readout where observed, real software directed transfer buckets; distinct physical providers/links/collectives/transfer queue remain open."
     },
     {
       "ids": [
-        "G22",
         "DL07"
       ],
-      "evidence": "docs/W19_ABI_EXCHANGE.md",
-      "status": "Actual native opaque-FD internal compatible Vulkan contexts and official external CPU table. Foreign accelerator/runtime ownership, stream transfer and physical qualification remain."
+      "evidence": "docs/W20_FOREIGN_VULKAN.md",
+      "status": "Actual independent raw Vulkan FD/fence ownership G22 bounded software proof; physical backend-specific and stream qualification remains."
     },
     {
       "ids": [
         "G28",
         "DL04"
       ],
-      "evidence": "docs/W19_ABI_EXCHANGE.md",
-      "status": "Linux actual eight native ABI registries and official C/ASan tests, cross-target Windows lint and corrected exact checkout; actual Windows C/sanitizer pending and full global ABI qualification separate."
+      "evidence": "docs/W20_NATIVE_ABI_PORTS.md",
+      "status": "W19 Windows hosted Rust and official DLPack C passed, all-eight C failed due MSVC fopen deprecation; W20 portable fix and new retained request/loader C tests, Linux ASan and cross-target Windows lint passed. Actual W20 Windows C/PE/sanitizer still pending."
     },
     {
       "ids": [
@@ -769,24 +792,15 @@
         "D10",
         "D12"
       ],
-      "evidence": "docs/W19_DEVICE_RESOURCES.md",
-      "status": "Actual dedicated oversized and ranked strict heap policy, persistent coherent staging. Driver-required/preferred cases, multiple eligible types under pressure and noncoherent ranges remain unobserved."
+      "evidence": "docs/W20_NATIVE_DEVICE.md",
+      "status": "Actual named/priority/driver cache and prior ranked allocation/coherent mapping. Driver required/preferred cases, multiple eligible types under pressure, and noncoherent ranges remain unobserved."
     },
     {
       "ids": [
         "GF14"
       ],
-      "evidence": "docs/W19_TYPED_PROVIDER.md",
-      "status": "Actual common CPU/Vulkan descriptor/regions and specialization for admitted scalar formats; full backend type/layout/shape codegen and actual physical hardware range unqualified."
-    },
-    {
-      "ids": [
-        "M01",
-        "M09",
-        "M11"
-      ],
-      "evidence": "docs/W19_ADVANCED_MODELS.md",
-      "status": "Actual native multiple model families, context boundaries and new TQ/IQ4 formats; arbitrary checkpoint compatibility, remaining IQ grid groups and complete tokenizer model-family policies not qualified."
+      "evidence": "docs/W20_NATIVE_TRANSFORMS_AND_ARTIFACTS.md",
+      "status": "Actual additional resident F32 float binaries/unary/reduction/matmul and VJP. Broader physical backend type/layout/shape and unsupported F64 native coverage remain."
     }
   ],
   "integrated_W16_qualification": {
@@ -890,5 +904,44 @@
     "workspace_native_test_file_lines": 75268,
     "additional_C_header_lines": 5382
   },
-  "expanded_source_audit": "docs/competitive-audit/expanded-qualification-w19.json"
+  "expanded_source_audit": "docs/competitive-audit/expanded-qualification-w20.json",
+  "integrated_W20_qualification": {
+    "default_regular": 1109,
+    "all_feature_regular": 1160,
+    "software_vulkan": 238,
+    "software_vulkan_breakdown": {
+      "backend": 150,
+      "graph": 28,
+      "typed_graph": 20,
+      "runtime": 17,
+      "pipeline": 18,
+      "model": 3,
+      "training": 2
+    },
+    "shader_modules": 29,
+    "full_release": "pass",
+    "strict_default_and_all_feature_clippy": "pass",
+    "windows_gnu_cross_target_strict_clippy": "pass",
+    "actual_windows_hosted_C": "PENDING_HOSTED_CI",
+    "native_C_and_external_reference": "pass",
+    "integrated_distinct_gates_passed": 63,
+    "native_Rust_ASan_tests": 70,
+    "native_C_ASan_UBSan": "pass",
+    "LeakSanitizer": "NOT_RUN_PTRACE_RESTRICTED",
+    "actual_pretrained_logits": 910336,
+    "actual_IQ_GGML_decoded_bits": 243712,
+    "actual_vocab_sequences": 4800,
+    "actual_vocab_piece_ids": 362449,
+    "actual_chat_token_ids": 70032,
+    "actual_hybrid_GGML_values": 10584,
+    "actual_foreign_Vulkan_scalars": 17298,
+    "actual_typed_gpu_ORT_cases": 111,
+    "actual_typed_gpu_ORT_exact_values": 1264,
+    "physical_gpu": "NOT_RUN",
+    "workspace_native_raw_lines": 233841,
+    "workspace_approx_nonblank_noncomment_lines": 222850,
+    "workspace_native_non_test_file_lines": 152047,
+    "workspace_native_test_file_lines": 81794,
+    "additional_C_header_lines": 5918
+  }
 }

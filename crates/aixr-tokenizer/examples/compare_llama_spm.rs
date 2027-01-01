@@ -8,8 +8,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let bytes = std::fs::read(&file)?;
     let gguf = aixr_gguf::parse(&bytes, &Default::default())?;
-    let t = if gguf.metadata.get("tokenizer.ggml.model") == Some(&aixr_gguf::Value::String("gpt2"))
-    {
+    let bpe = gguf.metadata.get("tokenizer.ggml.model") == Some(&aixr_gguf::Value::String("gpt2"));
+    let t = if bpe {
         from_gpt2_gguf(&gguf, Default::default())?
     } else {
         from_llama_gguf(&gguf, Default::default())?
@@ -48,7 +48,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "¼",
         "Ⅻ",
         "<eom>",
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|reserved_special_token_0|>",
     ];
+    let alphabet = if t.len() > 4096 {
+        &alphabet[..]
+    } else {
+        &alphabet[..alphabet.len() - 6]
+    };
     let mut corpus = vec![
         "".to_owned(),
         "abc".into(),
@@ -78,9 +89,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut token_sequences = 0;
     let mut token_ids = 0;
     let mut piece_count = 0;
+    let mut reconstruction_count = 0;
+    let mut previous: Option<(usize, u32, Vec<u32>)> = None;
     for line in std::str::from_utf8(&result.stdout)?.lines() {
         let fields = line.split(',').collect::<Vec<_>>();
-        if fields[0] == "piece" {
+        if fields[0] == "decoded" {
+            let index = fields[1].parse::<usize>()?;
+            let flags = fields[2].parse::<u32>()?;
+            let (prior_index, prior_flags, ids) =
+                previous.take().ok_or("missing predecessor tokens")?;
+            assert_eq!((index, flags), (prior_index, prior_flags));
+            let bytes = if bpe {
+                t.detokenize_reference_bpe(&ids, DecodeSpecial::Render)?
+            } else {
+                t.detokenize(&ids, DecodeSpecial::Render, true)?
+            };
+            let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            if hex != fields[3] {
+                return Err(format!(
+                    "decoded mismatch index {index} input {:?} flags {flags}: {hex} vs {}",
+                    corpus[index], fields[3]
+                )
+                .into());
+            }
+            reconstruction_count += 1;
+        } else if fields[0] == "piece" {
             let id = fields[1].parse::<u32>()?;
             let bytes = t.decode_bytes(&[id], DecodeSpecial::Render)?;
             let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -100,7 +133,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 EncodeSpecial::Literal
             };
-            let actual = if flags & 1 != 0 {
+            let actual = if bpe {
+                t.encode_reference_bpe(&corpus[index], flags & 1 != 0, flags & 2 != 0)?
+            } else if flags & 1 != 0 {
                 t.encode_with_model_specials(&corpus[index], policy)?
             } else {
                 t.encode(&corpus[index], policy)?
@@ -114,11 +149,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             token_sequences += 1;
             token_ids += actual.len();
+            previous = Some((index, flags, actual));
         }
     }
-    if token_sequences != corpus.len() * 4 || piece_count != t.len() {
+    if token_sequences != corpus.len() * 4
+        || piece_count != t.len()
+        || reconstruction_count != token_sequences
+    {
         return Err("incomplete comparator rows".into());
     }
-    println!("actual pinned llama.cpp native vocabulary exact sequences={token_sequences} token_ids={token_ids} pieces={piece_count}");
+    println!("actual pinned llama.cpp native vocabulary exact sequences={token_sequences} token_ids={token_ids} pieces={piece_count} reconstructed_sequences={reconstruction_count}");
     Ok(())
 }

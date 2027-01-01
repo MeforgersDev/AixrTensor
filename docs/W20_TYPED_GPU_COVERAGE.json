@@ -1,0 +1,1687 @@
+{
+  "adapter_kind": "SoftwareCpu",
+  "adapter_name": "llvmpipe (LLVM 19.1.7, 256 bits)",
+  "api_version": 4210993,
+  "checked_overflow_reject": true,
+  "driver_version": 1,
+  "exact_scalars": 1264,
+  "external_reference": "actual ONNX Runtime 1.22.0 CPU / same serialized files",
+  "physical_gpu": "NOT_RUN",
+  "rows": [
+    {
+      "download_bytes": 24,
+      "dtype": "i32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 36
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Sub",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 36
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 36
+    },
+    {
+      "download_bytes": 28,
+      "dtype": "i32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Div",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 36
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 24
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Abs",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 24
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 36
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Greater",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 36
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i32",
+      "exact_scalars": 2,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceSum",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 24
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i32",
+      "exact_scalars": 2,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMin",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 24
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i32",
+      "exact_scalars": 2,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMax",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 24
+    },
+    {
+      "download_bytes": 32,
+      "dtype": "i32",
+      "exact_scalars": 8,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "MatMul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 72
+    },
+    {
+      "download_bytes": 84,
+      "dtype": "i32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 112
+    },
+    {
+      "download_bytes": 84,
+      "dtype": "i32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Sub",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 112
+    },
+    {
+      "download_bytes": 84,
+      "dtype": "i32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 112
+    },
+    {
+      "download_bytes": 88,
+      "dtype": "i32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Div",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 112
+    },
+    {
+      "download_bytes": 84,
+      "dtype": "i32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 84
+    },
+    {
+      "download_bytes": 84,
+      "dtype": "i32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Abs",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 84
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 112
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Greater",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 112
+    },
+    {
+      "download_bytes": 12,
+      "dtype": "i32",
+      "exact_scalars": 3,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceSum",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 84
+    },
+    {
+      "download_bytes": 12,
+      "dtype": "i32",
+      "exact_scalars": 3,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMin",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 84
+    },
+    {
+      "download_bytes": 12,
+      "dtype": "i32",
+      "exact_scalars": 3,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMax",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 84
+    },
+    {
+      "download_bytes": 48,
+      "dtype": "i32",
+      "exact_scalars": 12,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "MatMul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 196
+    },
+    {
+      "download_bytes": 68,
+      "dtype": "i32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 68,
+      "dtype": "i32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Sub",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 68,
+      "dtype": "i32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 72,
+      "dtype": "i32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Div",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 68,
+      "dtype": "i32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 68
+    },
+    {
+      "download_bytes": 68,
+      "dtype": "i32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Abs",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 68
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "i32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "i32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Greater",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 4,
+      "dtype": "i32",
+      "exact_scalars": 1,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceSum",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 68
+    },
+    {
+      "download_bytes": 4,
+      "dtype": "i32",
+      "exact_scalars": 1,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMin",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 68
+    },
+    {
+      "download_bytes": 4,
+      "dtype": "i32",
+      "exact_scalars": 1,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMax",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 68
+    },
+    {
+      "download_bytes": 16,
+      "dtype": "i32",
+      "exact_scalars": 4,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "MatMul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 340
+    },
+    {
+      "download_bytes": 48,
+      "dtype": "i64",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 72
+    },
+    {
+      "download_bytes": 48,
+      "dtype": "i64",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Sub",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 72
+    },
+    {
+      "download_bytes": 48,
+      "dtype": "i64",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 72
+    },
+    {
+      "download_bytes": 52,
+      "dtype": "i64",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Div",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 72
+    },
+    {
+      "download_bytes": 48,
+      "dtype": "i64",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 48
+    },
+    {
+      "download_bytes": 48,
+      "dtype": "i64",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Abs",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 48
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i64",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 72
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i64",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Greater",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 72
+    },
+    {
+      "download_bytes": 16,
+      "dtype": "i64",
+      "exact_scalars": 2,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceSum",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 48
+    },
+    {
+      "download_bytes": 16,
+      "dtype": "i64",
+      "exact_scalars": 2,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMin",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 48
+    },
+    {
+      "download_bytes": 16,
+      "dtype": "i64",
+      "exact_scalars": 2,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMax",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 48
+    },
+    {
+      "download_bytes": 64,
+      "dtype": "i64",
+      "exact_scalars": 8,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "MatMul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 144
+    },
+    {
+      "download_bytes": 168,
+      "dtype": "i64",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 224
+    },
+    {
+      "download_bytes": 168,
+      "dtype": "i64",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Sub",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 224
+    },
+    {
+      "download_bytes": 168,
+      "dtype": "i64",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 224
+    },
+    {
+      "download_bytes": 172,
+      "dtype": "i64",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Div",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 224
+    },
+    {
+      "download_bytes": 168,
+      "dtype": "i64",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 168
+    },
+    {
+      "download_bytes": 168,
+      "dtype": "i64",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Abs",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 168
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i64",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 224
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i64",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Greater",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 224
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i64",
+      "exact_scalars": 3,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceSum",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 168
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i64",
+      "exact_scalars": 3,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMin",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 168
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "i64",
+      "exact_scalars": 3,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMax",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 168
+    },
+    {
+      "download_bytes": 96,
+      "dtype": "i64",
+      "exact_scalars": 12,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "MatMul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 392
+    },
+    {
+      "download_bytes": 136,
+      "dtype": "i64",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 272
+    },
+    {
+      "download_bytes": 136,
+      "dtype": "i64",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Sub",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 272
+    },
+    {
+      "download_bytes": 136,
+      "dtype": "i64",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 272
+    },
+    {
+      "download_bytes": 140,
+      "dtype": "i64",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Div",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 272
+    },
+    {
+      "download_bytes": 136,
+      "dtype": "i64",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 136,
+      "dtype": "i64",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Abs",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "i64",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 272
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "i64",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Greater",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 272
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i64",
+      "exact_scalars": 1,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceSum",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i64",
+      "exact_scalars": 1,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMin",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "i64",
+      "exact_scalars": 1,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMax",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 32,
+      "dtype": "i64",
+      "exact_scalars": 4,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "MatMul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 680
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "u8",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 12
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "u8",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Greater",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 12
+    },
+    {
+      "download_bytes": 4,
+      "dtype": "u8",
+      "exact_scalars": 2,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMin",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 8
+    },
+    {
+      "download_bytes": 4,
+      "dtype": "u8",
+      "exact_scalars": 2,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMax",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 8
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "u8",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 32
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "u8",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Greater",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 32
+    },
+    {
+      "download_bytes": 4,
+      "dtype": "u8",
+      "exact_scalars": 3,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMin",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 24
+    },
+    {
+      "download_bytes": 4,
+      "dtype": "u8",
+      "exact_scalars": 3,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMax",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 24
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "u8",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 40
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "u8",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Greater",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 40
+    },
+    {
+      "download_bytes": 4,
+      "dtype": "u8",
+      "exact_scalars": 1,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMin",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 20
+    },
+    {
+      "download_bytes": 4,
+      "dtype": "u8",
+      "exact_scalars": 1,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "ReduceMax",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 20
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "bool",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "And",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 12
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "bool",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Or",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 12
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "bool",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Xor",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 12
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "bool",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Not",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 8
+    },
+    {
+      "download_bytes": 8,
+      "dtype": "bool",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 12
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "bool",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "And",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 32
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "bool",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Or",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 32
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "bool",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Xor",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 32
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "bool",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Not",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 24
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "bool",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 32
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "bool",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "And",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 40
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "bool",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Or",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 40
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "bool",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Xor",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 40
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "bool",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Not",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 20
+    },
+    {
+      "download_bytes": 20,
+      "dtype": "bool",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Equal",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 40
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "f32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 2,
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 36
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "f32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 2,
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 36
+    },
+    {
+      "download_bytes": 24,
+      "dtype": "f32",
+      "exact_scalars": 6,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 24
+    },
+    {
+      "download_bytes": 32,
+      "dtype": "f32",
+      "exact_scalars": 8,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "MatMul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ],
+      "upload_bytes": 72
+    },
+    {
+      "download_bytes": 84,
+      "dtype": "f32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 2,
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 112
+    },
+    {
+      "download_bytes": 84,
+      "dtype": "f32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 2,
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 112
+    },
+    {
+      "download_bytes": 84,
+      "dtype": "f32",
+      "exact_scalars": 21,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 84
+    },
+    {
+      "download_bytes": 48,
+      "dtype": "f32",
+      "exact_scalars": 12,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "MatMul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ],
+      "upload_bytes": 196
+    },
+    {
+      "download_bytes": 68,
+      "dtype": "f32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 2,
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 68,
+      "dtype": "f32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 2,
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 136
+    },
+    {
+      "download_bytes": 68,
+      "dtype": "f32",
+      "exact_scalars": 17,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 68
+    },
+    {
+      "download_bytes": 16,
+      "dtype": "f32",
+      "exact_scalars": 4,
+      "native": "software_vulkan_pass",
+      "native_dispatches": 1,
+      "operation": "MatMul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ],
+      "upload_bytes": 340
+    },
+    {
+      "dtype": "f64",
+      "expected_scalars": 6,
+      "native": "unsupported_before_traffic",
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ]
+    },
+    {
+      "dtype": "f64",
+      "expected_scalars": 6,
+      "native": "unsupported_before_traffic",
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ]
+    },
+    {
+      "dtype": "f64",
+      "expected_scalars": 6,
+      "native": "unsupported_before_traffic",
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        2,
+        3
+      ]
+    },
+    {
+      "dtype": "f64",
+      "expected_scalars": 21,
+      "native": "unsupported_before_traffic",
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ]
+    },
+    {
+      "dtype": "f64",
+      "expected_scalars": 21,
+      "native": "unsupported_before_traffic",
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ]
+    },
+    {
+      "dtype": "f64",
+      "expected_scalars": 21,
+      "native": "unsupported_before_traffic",
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        3,
+        7
+      ]
+    },
+    {
+      "dtype": "f64",
+      "expected_scalars": 17,
+      "native": "unsupported_before_traffic",
+      "operation": "Add",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ]
+    },
+    {
+      "dtype": "f64",
+      "expected_scalars": 17,
+      "native": "unsupported_before_traffic",
+      "operation": "Mul",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ]
+    },
+    {
+      "dtype": "f64",
+      "expected_scalars": 17,
+      "native": "unsupported_before_traffic",
+      "operation": "Neg",
+      "reference": "actual_ORT_1.22_pass",
+      "shape": [
+        1,
+        17
+      ]
+    }
+  ],
+  "shader_int64": true,
+  "software_passes": 111,
+  "timing": "not compared: separate reference processes",
+  "unsupported_before_traffic": 9,
+  "uuid": [
+    109,
+    101,
+    115,
+    97,
+    50,
+    53,
+    46,
+    48,
+    46,
+    55,
+    45,
+    50,
+    43,
+    100,
+    101,
+    0
+  ]
+}

@@ -2,6 +2,7 @@
 //! No dense linear weight expansion: all projections use borrowed GGUF matrices.
 pub mod advanced;
 mod execution;
+pub mod hybrid;
 mod load;
 mod pages;
 mod prefix;

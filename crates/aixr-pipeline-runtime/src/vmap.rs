@@ -209,7 +209,50 @@ impl Builder<'_> {
 /// batching rule. All edges use a canonical leading mapped axis internally.
 /// Generated DAG is revalidated with the original resource/shape limits.
 pub fn lower(source: &tg::Graph, spec: &VmapSpec, limits: &tg::Limits) -> Result<VmapPlan> {
+    lower_with_invariants(source, spec, &BTreeSet::new(), limits)
+}
+
+/// The mapped output axes and invariant set form a disjoint partition of
+/// source outputs. Invariance is proven structurally: the complete backward
+/// dependency cone must be free of mapped inputs. A batch of zero still
+/// evaluates requested invariant outputs, without indexing a nonexistent lane.
+pub fn lower_with_invariants(
+    source: &tg::Graph,
+    spec: &VmapSpec,
+    invariant_outputs: &BTreeSet<String>,
+    limits: &tg::Limits,
+) -> Result<VmapPlan> {
     let validated = tg::validate(source, limits).map_err(ext)?;
+    let mut invariant = BTreeSet::new();
+    for i in &source.inputs {
+        if i.constant.is_some() || spec.input_axes.get(&i.id) == Some(&None) {
+            invariant.insert(i.id.clone());
+        }
+    }
+    for &index in validated.order() {
+        let n = &source.nodes[index];
+        if n.inputs.iter().all(|id| invariant.contains(id)) {
+            invariant.insert(n.id.clone());
+        }
+    }
+    let mut required = BTreeSet::new();
+    for id in invariant_outputs {
+        if !source.outputs.contains(id)
+            || spec.output_axes.contains_key(id)
+            || !invariant.contains(id)
+        {
+            return Err(bad(format!(
+                "vmap output {id} is not provably invariant or is mapped"
+            )));
+        }
+        required.insert(id.clone());
+    }
+    for &index in validated.order().iter().rev() {
+        let n = &source.nodes[index];
+        if required.contains(&n.id) {
+            required.extend(n.inputs.iter().cloned());
+        }
+    }
     if spec.batch > limits.max_elements
         || spec.input_axes.len()
             != source
@@ -217,7 +260,7 @@ pub fn lower(source: &tg::Graph, spec: &VmapSpec, limits: &tg::Limits) -> Result
                 .iter()
                 .filter(|i| i.constant.is_none())
                 .count()
-        || spec.output_axes.len() != source.outputs.len()
+        || spec.output_axes.len().checked_add(invariant_outputs.len()) != Some(source.outputs.len())
     {
         return Err(bad("vmap batch cap or mapping arity mismatch"));
     }
@@ -237,6 +280,7 @@ pub fn lower(source: &tg::Graph, spec: &VmapSpec, limits: &tg::Limits) -> Result
     let mut inputs = vec![];
     let mut mapped = BTreeMap::<String, String>::new();
     let mut shared = BTreeSet::new();
+    let mut direct = BTreeMap::<String, String>::new();
     for i in &source.inputs {
         if i.constant.is_some() && spec.input_axes.contains_key(&i.id) {
             return Err(bad("vmap constant mapping forbidden"));
@@ -262,6 +306,7 @@ pub fn lower(source: &tg::Graph, spec: &VmapSpec, limits: &tg::Limits) -> Result
             builder.permute(&i.id, perm)?
         } else {
             shared.insert(i.id.clone());
+            direct.insert(i.id.clone(), i.id.clone());
             builder
                 .values
                 .insert(i.id.clone(), Builder::info(i.shape.clone(), i.dtype)?);
@@ -282,180 +327,190 @@ pub fn lower(source: &tg::Graph, spec: &VmapSpec, limits: &tg::Limits) -> Result
         let first = &validated.values()[&n.inputs[0]].shape;
         let rank = first.len();
         use tg::Op::*;
-        let result = match &n.op {
-            FloatBinary { .. }
-            | IntegerBinary { .. }
-            | Compare { .. }
-            | Logical { .. }
-            | Select => {
-                let aligned = args
-                    .iter()
-                    .map(|id| builder.rank_align(id, meta.shape.len()))
-                    .collect::<Result<Vec<_>>>()?;
-                builder.emit(n.op.clone(), aligned)?
-            }
-            FloatMatmul | IntegerMatmul { .. } => builder.matmul(
-                n.op.clone(),
-                &args,
-                first,
-                &validated.values()[&n.inputs[1]].shape,
-                &meta.shape,
-            )?,
-            FloatReduce { op, axis } => builder.emit(
-                FloatReduceAxes {
-                    op: *op,
-                    axes: source_vec_axes(*axis, rank),
-                    keepdim: false,
-                },
-                args,
-            )?,
-            IntegerReduce { op, axis, overflow } => builder.emit(
-                IntegerReduceAxes {
-                    op: *op,
-                    axes: source_vec_axes(*axis, rank),
-                    keepdim: false,
-                    overflow: *overflow,
-                },
-                args,
-            )?,
-            BoolReduce { op, axis } => builder.emit(
-                BoolReduceAxes {
-                    op: *op,
-                    axes: source_vec_axes(*axis, rank),
-                    keepdim: false,
-                },
-                args,
-            )?,
-            FloatReduceAxes { op, axes, keepdim } => builder.emit(
-                FloatReduceAxes {
-                    op: *op,
-                    axes: shift_axes(axes),
-                    keepdim: *keepdim,
-                },
-                args,
-            )?,
-            IntegerReduceAxes {
-                op,
-                axes,
-                keepdim,
-                overflow,
-            } => builder.emit(
-                IntegerReduceAxes {
-                    op: *op,
-                    axes: shift_axes(axes),
-                    keepdim: *keepdim,
-                    overflow: *overflow,
-                },
-                args,
-            )?,
-            BoolReduceAxes { op, axes, keepdim } => builder.emit(
-                BoolReduceAxes {
-                    op: *op,
-                    axes: shift_axes(axes),
-                    keepdim: *keepdim,
-                },
-                args,
-            )?,
-            Concat { axis } => builder.emit(Concat { axis: axis + 1 }, args)?,
-            Stack { axis } => builder.emit(Stack { axis: axis + 1 }, args)?,
-            Slice {
-                axis,
-                start,
-                end,
-                step,
-            } => builder.emit(
-                Slice {
-                    axis: axis + 1,
-                    start: *start,
-                    end: *end,
-                    step: *step,
-                },
-                args,
-            )?,
-            Reshape { shape } => builder.reshape(&args[0], prefixed(spec.batch, shape))?,
-            Permute { axes } => builder.permute(
-                &args[0],
-                std::iter::once(0).chain(shift_axes(axes)).collect(),
-            )?,
-            Broadcast { shape } => {
-                let r = builder.rank_align(&args[0], shape.len())?;
-                builder.broadcast(&r, prefixed(spec.batch, shape))?
-            }
-            IndexSelect { axis } | GatherAxis { axis } => builder.gather_axis(
-                &args,
-                *axis,
-                rank,
-                validated.values()[&n.inputs[1]].shape.len(),
-            )?,
-            Gather { axis } => builder.emit(Gather { axis: axis + 1 }, args)?,
-            GatherNd { batch_dims } => builder.emit(
-                GatherNd {
-                    batch_dims: batch_dims + 1,
-                },
-                args,
-            )?,
-            IntegerScatterNdAdd {
-                batch_dims,
-                overflow,
-            } => builder.emit(
-                IntegerScatterNdAdd {
-                    batch_dims: batch_dims + 1,
-                    overflow: *overflow,
-                },
-                args,
-            )?,
-            FloatScatterNdAdd { batch_dims } => builder.emit(
-                FloatScatterNdAdd {
-                    batch_dims: batch_dims + 1,
-                },
-                args,
-            )?,
-            ScatterNdSet { batch_dims } => builder.emit(
-                ScatterNdSet {
-                    batch_dims: batch_dims + 1,
-                },
-                args,
-            )?,
-            IntegerScatterAdd { axis, overflow } => builder.emit(
-                IntegerScatterAdd {
-                    axis: axis + 1,
-                    overflow: *overflow,
-                },
-                args,
-            )?,
-            FloatScatterAdd { axis } => builder.emit(FloatScatterAdd { axis: axis + 1 }, args)?,
-            ScatterSet { axis } => builder.emit(ScatterSet { axis: axis + 1 }, args)?,
-            QuantizeLinearU8 { axis } | DequantizeLinearU8 { axis } => {
-                // Native affine kernels accept scalar/per-axis parameters,
-                // not per-lane quantization parameters. A shared direct
-                // parameter input/constant keeps its original rank.
-                if !shared.contains(&n.inputs[1]) || !shared.contains(&n.inputs[2]) {
-                    return Err(bad(format!(
-                        "vmap node {} requires unmapped direct quantization parameters",
-                        n.id
-                    )));
+        let result = if required.contains(&n.id) {
+            let original_args = n.inputs.iter().map(|id| direct[id].clone()).collect();
+            let raw = builder.emit(n.op.clone(), original_args)?;
+            direct.insert(n.id.clone(), raw.clone());
+            let r = builder.reshape(&raw, prefixed(1, &meta.shape))?;
+            builder.broadcast(&r, prefixed(spec.batch, &meta.shape))?
+        } else {
+            match &n.op {
+                FloatBinary { .. }
+                | IntegerBinary { .. }
+                | Compare { .. }
+                | Logical { .. }
+                | Select => {
+                    let aligned = args
+                        .iter()
+                        .map(|id| builder.rank_align(id, meta.shape.len()))
+                        .collect::<Result<Vec<_>>>()?;
+                    builder.emit(n.op.clone(), aligned)?
                 }
-                let native = if matches!(n.op, QuantizeLinearU8 { .. }) {
-                    QuantizeLinearU8 {
-                        axis: axis.map(|a| a + 1),
+                FloatMatmul | IntegerMatmul { .. } => builder.matmul(
+                    n.op.clone(),
+                    &args,
+                    first,
+                    &validated.values()[&n.inputs[1]].shape,
+                    &meta.shape,
+                )?,
+                FloatReduce { op, axis } => builder.emit(
+                    FloatReduceAxes {
+                        op: *op,
+                        axes: source_vec_axes(*axis, rank),
+                        keepdim: false,
+                    },
+                    args,
+                )?,
+                IntegerReduce { op, axis, overflow } => builder.emit(
+                    IntegerReduceAxes {
+                        op: *op,
+                        axes: source_vec_axes(*axis, rank),
+                        keepdim: false,
+                        overflow: *overflow,
+                    },
+                    args,
+                )?,
+                BoolReduce { op, axis } => builder.emit(
+                    BoolReduceAxes {
+                        op: *op,
+                        axes: source_vec_axes(*axis, rank),
+                        keepdim: false,
+                    },
+                    args,
+                )?,
+                FloatReduceAxes { op, axes, keepdim } => builder.emit(
+                    FloatReduceAxes {
+                        op: *op,
+                        axes: shift_axes(axes),
+                        keepdim: *keepdim,
+                    },
+                    args,
+                )?,
+                IntegerReduceAxes {
+                    op,
+                    axes,
+                    keepdim,
+                    overflow,
+                } => builder.emit(
+                    IntegerReduceAxes {
+                        op: *op,
+                        axes: shift_axes(axes),
+                        keepdim: *keepdim,
+                        overflow: *overflow,
+                    },
+                    args,
+                )?,
+                BoolReduceAxes { op, axes, keepdim } => builder.emit(
+                    BoolReduceAxes {
+                        op: *op,
+                        axes: shift_axes(axes),
+                        keepdim: *keepdim,
+                    },
+                    args,
+                )?,
+                Concat { axis } => builder.emit(Concat { axis: axis + 1 }, args)?,
+                Stack { axis } => builder.emit(Stack { axis: axis + 1 }, args)?,
+                Slice {
+                    axis,
+                    start,
+                    end,
+                    step,
+                } => builder.emit(
+                    Slice {
+                        axis: axis + 1,
+                        start: *start,
+                        end: *end,
+                        step: *step,
+                    },
+                    args,
+                )?,
+                Reshape { shape } => builder.reshape(&args[0], prefixed(spec.batch, shape))?,
+                Permute { axes } => builder.permute(
+                    &args[0],
+                    std::iter::once(0).chain(shift_axes(axes)).collect(),
+                )?,
+                Broadcast { shape } => {
+                    let r = builder.rank_align(&args[0], shape.len())?;
+                    builder.broadcast(&r, prefixed(spec.batch, shape))?
+                }
+                IndexSelect { axis } | GatherAxis { axis } => builder.gather_axis(
+                    &args,
+                    *axis,
+                    rank,
+                    validated.values()[&n.inputs[1]].shape.len(),
+                )?,
+                Gather { axis } => builder.emit(Gather { axis: axis + 1 }, args)?,
+                GatherNd { batch_dims } => builder.emit(
+                    GatherNd {
+                        batch_dims: batch_dims + 1,
+                    },
+                    args,
+                )?,
+                IntegerScatterNdAdd {
+                    batch_dims,
+                    overflow,
+                } => builder.emit(
+                    IntegerScatterNdAdd {
+                        batch_dims: batch_dims + 1,
+                        overflow: *overflow,
+                    },
+                    args,
+                )?,
+                FloatScatterNdAdd { batch_dims } => builder.emit(
+                    FloatScatterNdAdd {
+                        batch_dims: batch_dims + 1,
+                    },
+                    args,
+                )?,
+                ScatterNdSet { batch_dims } => builder.emit(
+                    ScatterNdSet {
+                        batch_dims: batch_dims + 1,
+                    },
+                    args,
+                )?,
+                IntegerScatterAdd { axis, overflow } => builder.emit(
+                    IntegerScatterAdd {
+                        axis: axis + 1,
+                        overflow: *overflow,
+                    },
+                    args,
+                )?,
+                FloatScatterAdd { axis } => {
+                    builder.emit(FloatScatterAdd { axis: axis + 1 }, args)?
+                }
+                ScatterSet { axis } => builder.emit(ScatterSet { axis: axis + 1 }, args)?,
+                QuantizeLinearU8 { axis } | DequantizeLinearU8 { axis } => {
+                    // Native affine kernels accept scalar/per-axis parameters,
+                    // not per-lane quantization parameters. A shared direct
+                    // parameter input/constant keeps its original rank.
+                    if !shared.contains(&n.inputs[1]) || !shared.contains(&n.inputs[2]) {
+                        return Err(bad(format!(
+                            "vmap node {} requires unmapped direct quantization parameters",
+                            n.id
+                        )));
                     }
-                } else {
-                    DequantizeLinearU8 {
-                        axis: axis.map(|a| a + 1),
-                    }
-                };
-                builder.emit(
-                    native,
-                    vec![args[0].clone(), n.inputs[1].clone(), n.inputs[2].clone()],
-                )?
+                    let native = if matches!(n.op, QuantizeLinearU8 { .. }) {
+                        QuantizeLinearU8 {
+                            axis: axis.map(|a| a + 1),
+                        }
+                    } else {
+                        DequantizeLinearU8 {
+                            axis: axis.map(|a| a + 1),
+                        }
+                    };
+                    builder.emit(
+                        native,
+                        vec![args[0].clone(), n.inputs[1].clone(), n.inputs[2].clone()],
+                    )?
+                }
+                FloatUnary { .. }
+                | FloatPowI { .. }
+                | FloatUnaryChain { .. }
+                | FloatAssertFinite
+                | IntegerUnary { .. }
+                | Not
+                | Cast { .. } => builder.emit(n.op.clone(), args)?,
             }
-            FloatUnary { .. }
-            | FloatPowI { .. }
-            | FloatUnaryChain { .. }
-            | FloatAssertFinite
-            | IntegerUnary { .. }
-            | Not
-            | Cast { .. } => builder.emit(n.op.clone(), args)?,
         };
         let actual = &builder.values[&result];
         if actual.shape != prefixed(spec.batch, &meta.shape) || actual.dtype != meta.dtype {
@@ -469,6 +524,22 @@ pub fn lower(source: &tg::Graph, spec: &VmapSpec, limits: &tg::Limits) -> Result
     let mut outputs = BTreeMap::new();
     let mut graph_outputs = Vec::new();
     for id in &source.outputs {
+        if invariant_outputs.contains(id) {
+            let raw = direct[id].clone();
+            let final_id = if graph_outputs.contains(&raw) {
+                builder.emit(
+                    tg::Op::Reshape {
+                        shape: builder.values[&raw].shape.clone(),
+                    },
+                    vec![raw],
+                )?
+            } else {
+                raw
+            };
+            graph_outputs.push(final_id.clone());
+            outputs.insert(id.clone(), final_id);
+            continue;
+        }
         let rank = validated.values()[id].shape.len() + 1;
         let target = axis(
             *spec
@@ -748,3 +819,6 @@ pub fn lower_jvp(source: &tg::Graph, spec: &VmapSpec, limits: &tg::Limits) -> Re
         tangent_outputs,
     })
 }
+
+mod reverse;
+pub use reverse::{lower_vjp, VmapVjpPlan, VmapVjpSpec};

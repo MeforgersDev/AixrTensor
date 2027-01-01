@@ -272,8 +272,8 @@ fn graph() -> tg::Graph {
             tg::Input {
                 id: "scale".into(),
                 shape: vec![],
-                dtype: tg::DType::F32,
-                constant: Some(tg::Data::F32(vec![tg::FloatScalar::Number(2.0)])),
+                dtype: tg::DType::F64,
+                constant: Some(tg::Data::F64(vec![tg::FloatScalar::Number(2.0)])),
             },
             tg::Input {
                 id: "one".into(),
@@ -310,7 +310,7 @@ fn graph() -> tg::Graph {
                 "as_f",
                 &["twice"],
                 tg::Op::Cast {
-                    to: tg::DType::F32,
+                    to: tg::DType::F64,
                     mode: tg::CastMode::Exact,
                 },
             ),
@@ -775,11 +775,11 @@ mod ort_reference {
             g.text(2, "provider_reference");
             g.value(11, "x", 6, &[2, 3]);
             g.constant("bias", 6, &2i32.to_le_bytes());
-            g.constant("scale", 1, &2f32.to_le_bytes());
+            g.constant("scale", 11, &2f64.to_le_bytes());
             g.constant("one", 6, &1i32.to_le_bytes());
             g.node("Add", &["x", "bias"], "sum", None);
             g.node("Mul", &["sum", "bias"], "twice", None);
-            g.node("Cast", &["twice"], "as_f", Some(1));
+            g.node("Cast", &["twice"], "as_f", Some(11));
             g.node("Mul", &["as_f", "scale"], "scaled", None);
             g.node("Cast", &["scaled"], "back", Some(6));
             g.node("Add", &["back", "one"], "last", None);

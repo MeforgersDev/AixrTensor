@@ -119,6 +119,15 @@ fn check(
         max_candidate_elements: 1 << 23,
         max_output_bytes: 1 << 24,
     };
+    if f.dtype().is_iqgrid() {
+        // Keep the full network intact while exercising a true packed
+        // embedding/output projection through the regular conversion path.
+        policy.matrix = rule(EncodeType::F32);
+        let mut iq = rule(f);
+        iq.gate.max_relative_l2 = 0.85;
+        iq.gate.max_weighted_relative_l2 = 0.85;
+        policy.per_tensor.insert("token_embd.weight".into(), iq);
+    }
     if mixed {
         policy.per_layer.insert(0, rule(EncodeType::Q4K));
         policy
@@ -141,6 +150,12 @@ fn check(
     let bytes = std::fs::read(path)?;
     let re = parse(&bytes, &gl)?;
     assert_eq!(report.output_file_bytes, bytes.len());
+    if f.dtype().is_iqgrid() {
+        assert_eq!(
+            re.tensor("token_embd.weight")?.descriptor().dtype,
+            f.dtype()
+        );
+    }
     assert_eq!(re.tensor("output.weight").is_err(), tied);
     for d in g.descriptors() {
         let other = re.tensor(d.name)?;
@@ -225,6 +240,13 @@ fn check(
         EncodeType::F16 | EncodeType::Bf16 => 0.02,
         EncodeType::Tq1_0 | EncodeType::Tq2_0 | EncodeType::Ptq1_0 => 1.0,
         EncodeType::Iq4Nl | EncodeType::Iq4Xs => 0.35,
+        EncodeType::Iq2Xxs
+        | EncodeType::Iq2Xs
+        | EncodeType::Iq3Xxs
+        | EncodeType::Iq1S
+        | EncodeType::Iq3S
+        | EncodeType::Iq2S
+        | EncodeType::Iq1M => 0.9,
         _ => 0.,
     };
     assert!(
@@ -238,8 +260,13 @@ fn check(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let folder = std::path::PathBuf::from(std::env::args_os().nth(1).ok_or("output folder")?);
     let lowbit = std::env::args().nth(2).as_deref() == Some("--lowbit");
+    let iq_grid = std::env::args().nth(2).as_deref() == Some("--iq-grid");
     std::fs::create_dir_all(&folder)?;
-    let modes: &[bool] = if lowbit { &[true] } else { &[true, false] };
+    let modes: &[bool] = if lowbit || iq_grid {
+        &[true]
+    } else {
+        &[true, false]
+    };
     for &tied in modes {
         let kind = if tied { "tied" } else { "untied" };
         let source_file = folder.join(format!("{kind}-source.gguf"));
@@ -249,7 +276,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .session()?
             .append(&[1, 3, 4, 3, 5, 7])?;
         if tied {
-            let formats: &[(EncodeType, &str)] = if lowbit {
+            let formats: &[(EncodeType, &str)] = if iq_grid {
+                &[
+                    (EncodeType::Iq2Xxs, "iq2_xxs"),
+                    (EncodeType::Iq2Xs, "iq2_xs"),
+                    (EncodeType::Iq2S, "iq2_s"),
+                    (EncodeType::Iq3Xxs, "iq3_xxs"),
+                    (EncodeType::Iq3S, "iq3_s"),
+                    (EncodeType::Iq1S, "iq1_s"),
+                    (EncodeType::Iq1M, "iq1_m"),
+                ]
+            } else if lowbit {
                 &[
                     (EncodeType::Tq1_0, "tq1_0"),
                     (EncodeType::Tq2_0, "tq2_0"),

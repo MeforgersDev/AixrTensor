@@ -28,6 +28,20 @@ pub fn decode_block(dtype: Type, bytes: &[u8], out: &mut [f32]) -> Result<()> {
                 *x = d * f32::from(q as i8);
             }
         }
+        Type::Iq2Xxs
+        | Type::Iq2Xs
+        | Type::Iq3Xxs
+        | Type::Iq1S
+        | Type::Iq3S
+        | Type::Iq2S
+        | Type::Iq1M => {
+            for (x, y) in out
+                .iter_mut()
+                .zip(crate::IqGridBlock::new(dtype, bytes)?.values())
+            {
+                *x = y;
+            }
+        }
         Type::Tq1_0 | Type::Tq2_0 | Type::Ptq1_0 | Type::Iq4Nl | Type::Iq4Xs => {
             for (x, y) in out
                 .iter_mut()
@@ -61,6 +75,13 @@ pub enum EncodeType {
     Ptq1_0,
     Iq4Nl,
     Iq4Xs,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq1S,
+    Iq3S,
+    Iq2S,
+    Iq1M,
 }
 impl EncodeType {
     pub fn dtype(self) -> Type {
@@ -80,6 +101,13 @@ impl EncodeType {
             Self::Ptq1_0 => Type::Ptq1_0,
             Self::Iq4Nl => Type::Iq4Nl,
             Self::Iq4Xs => Type::Iq4Xs,
+            Self::Iq2Xxs => Type::Iq2Xxs,
+            Self::Iq2Xs => Type::Iq2Xs,
+            Self::Iq3Xxs => Type::Iq3Xxs,
+            Self::Iq1S => Type::Iq1S,
+            Self::Iq3S => Type::Iq3S,
+            Self::Iq2S => Type::Iq2S,
+            Self::Iq1M => Type::Iq1M,
         }
     }
     pub fn file_type(self) -> u32 {
@@ -99,6 +127,13 @@ impl EncodeType {
             Self::Ptq1_0 => 143,
             Self::Iq4Nl => 25,
             Self::Iq4Xs => 30,
+            Self::Iq2Xxs => 19,
+            Self::Iq2Xs => 20,
+            Self::Iq3Xxs => 23,
+            Self::Iq1S => 24,
+            Self::Iq3S => 26,
+            Self::Iq2S => 28,
+            Self::Iq1M => 31,
         }
     }
 }
@@ -121,6 +156,14 @@ impl std::str::FromStr for EncodeType {
             "ptq1_0" => Self::Ptq1_0,
             "iq4_nl" => Self::Iq4Nl,
             "iq4_xs" => Self::Iq4Xs,
+            "iq2_xxs" => Self::Iq2Xxs,
+            "iq2_xs" => Self::Iq2Xs,
+            "iq3_xxs" => Self::Iq3Xxs,
+            "iq1_s" => Self::Iq1S,
+            "iq3_s" => Self::Iq3S,
+            "iq2_s" => Self::Iq2S,
+            "iq1_m" => Self::Iq1M,
+
             _ => return Err(Error::Invalid("encode dtype")),
         })
     }
@@ -412,6 +455,13 @@ pub fn encode_block(format: EncodeType, x: &[f32], weights: &[f64], out: &mut [u
         Type::Tq1_0 | Type::Tq2_0 | Type::Ptq1_0 | Type::Iq4Nl | Type::Iq4Xs => {
             crate::lowbit::encode(dtype, x, w, out)?
         }
+        Type::Iq2Xxs
+        | Type::Iq2Xs
+        | Type::Iq3Xxs
+        | Type::Iq1S
+        | Type::Iq3S
+        | Type::Iq2S
+        | Type::Iq1M => crate::iqgrid::encode(dtype, x, w, out)?,
         Type::Q8K => unreachable!("activation-only format"),
     }
     Ok(())

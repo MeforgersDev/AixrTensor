@@ -292,6 +292,7 @@ dependencies = [
  "aixr-vulkan",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -459,6 +460,7 @@ dependencies = [
  "aixr-precision",
  "aixr-quant",
  "ash",
+ "sha2",
 ]
 
 [[package]]

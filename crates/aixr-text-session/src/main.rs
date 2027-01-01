@@ -1,4 +1,6 @@
-use aixr_text_session::{Budget, Engine, Limits, Sampling};
+use aixr_text_session::{
+    Budget, ContinuousConfig, ContinuousScheduler, Engine, Finish, Limits, Sampling,
+};
 use aixr_tokenizer::EncodeSpecial;
 use std::io::Read;
 fn read(path: &std::ffi::OsStr, limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -24,6 +26,79 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let bytes = read(&args[1], limits.runtime.decoder.loader.max_file_bytes)?;
     let engine = Engine::load(&bytes, limits.clone())?;
+    if args[0] == "continuous" {
+        if args.len() < 7 {
+            return Err(
+                "usage: continuous FILE MAX_NEW CHUNK CACHE_BYTES MAX_TICKS PROMPT...".into(),
+            );
+        }
+        let budget = Budget {
+            max_new_tokens: number(&args[2])?,
+            max_new_bytes: limits.runtime.max_generated_bytes,
+        };
+        let mut scheduler = ContinuousScheduler::new(
+            &engine,
+            ContinuousConfig {
+                prefill_chunk: number(&args[3])?,
+                max_kv_bytes: number(&args[4])?,
+                ..Default::default()
+            },
+        )?;
+        let ticks = number(&args[5])?;
+        if ticks > 1_000_000 {
+            return Err("tick limit".into());
+        }
+        let mut ids = Vec::new();
+        for p in &args[6..] {
+            ids.push(scheduler.admit_text(
+                p.to_str().ok_or("invalid prompt UTF-8")?,
+                EncodeSpecial::Reject,
+                budget,
+                Sampling::Greedy,
+                None,
+            )?);
+        }
+        let mut rows = 0usize;
+        let mut dispatches = 0usize;
+        for _ in 0..ticks {
+            let Some(tick) = scheduler.tick()? else {
+                break;
+            };
+            rows = rows
+                .checked_add(tick.stats.decoded_tokens)
+                .ok_or("row overflow")?;
+            dispatches = dispatches
+                .checked_add(tick.stats.actual_projection_dispatches)
+                .ok_or("dispatch overflow")?;
+            for event in tick.events {
+                println!("{event:?}");
+            }
+        }
+        let mut complete = true;
+        for id in ids {
+            let r = scheduler.request(id)?;
+            println!(
+                "id={} finish={:?} generated={:?} bytes={:?} error={:?}",
+                id.get(),
+                r.finish(),
+                r.generated(),
+                r.generated_bytes(),
+                r.error()
+            );
+            complete &= matches!(
+                r.finish(),
+                Some(Finish::Eos | Finish::TokenLimit | Finish::ByteLimit)
+            ) && r.error().is_none();
+        }
+        println!(
+            "native_rows={rows} projection_dispatches={dispatches} resident_backing_bytes={}",
+            scheduler.resident_backing_bytes()?
+        );
+        if !complete {
+            return Err("incomplete or failed continuous generation".into());
+        }
+        return Ok(());
+    }
     let (mut session, steps, output) =
         match args[0].to_str() {
             Some("start") if args.len() == 6 => {

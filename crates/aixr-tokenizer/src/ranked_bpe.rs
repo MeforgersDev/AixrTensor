@@ -6,7 +6,7 @@ use crate::encode::Work;
 use crate::spm::{array, flag, id};
 use crate::{EncodeSpecial, Error, Limits, Merge, Piece, Result, SpecialIds, TokenId, Tokenizer};
 use aixr_gguf::{Gguf, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use unicode_general_category::{get_general_category, GeneralCategory as C};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +20,8 @@ pub(crate) struct RankedBpe {
     pub(crate) ids: SpecialIds,
     pre: Pre,
     whole_piece: BTreeMap<Vec<u8>, TokenId>,
+    user_defined: BTreeSet<TokenId>,
+    pub(crate) clean_spaces: bool,
 }
 /// GPT-2's reversible byte alphabet. Printable Latin-1 bytes retain their
 /// codepoint; the remaining bytes map bijectively to U+0100 and above.
@@ -50,7 +52,6 @@ pub fn from_gpt2_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
     };
     if flag(g, "tokenizer.ggml.add_space_prefix", false)?
         || flag(g, "tokenizer.ggml.remove_extra_whitespaces", false)?
-        || flag(g, "tokenizer.ggml.clean_spaces", false)?
     {
         return Err(Error::Metadata("unsupported BPE normalization"));
     }
@@ -68,6 +69,8 @@ pub fn from_gpt2_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
                     | "tokenizer.ggml.eos_token_id"
                     | "tokenizer.ggml.unknown_token_id"
                     | "tokenizer.ggml.padding_token_id"
+                    | "tokenizer.ggml.seperator_token_id"
+                    | "tokenizer.ggml.separator_token_id"
                     | "tokenizer.ggml.eot_token_id"
                     | "tokenizer.ggml.eom_token_id"
                     | "tokenizer.ggml.add_bos_token"
@@ -80,6 +83,7 @@ pub fn from_gpt2_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
             return Err(Error::Metadata("unknown tokenizer key"));
         }
     }
+    let clean_spaces = flag(g, "tokenizer.ggml.clean_spaces", pre != Pre::Qwen2)?;
     let raw = array(g, "tokenizer.ggml.tokens", 8)?;
     let kinds = array(g, "tokenizer.ggml.token_type", 5)?;
     let merges = array(g, "tokenizer.ggml.merges", 8)?;
@@ -101,6 +105,18 @@ pub fn from_gpt2_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
             return Err(Error::Metadata("BPE scores"));
         }
     }
+    // The legacy GGUF exporter spells separator as "seperator"; this
+    // metadata is informational here but malformed aliases are rejected.
+    let sep = g.metadata.get("tokenizer.ggml.separator_token_id");
+    let legacy = g.metadata.get("tokenizer.ggml.seperator_token_id");
+    if sep.is_some() && legacy.is_some() && sep != legacy {
+        return Err(Error::Metadata("conflicting separator aliases"));
+    }
+    if let Some(v) = sep.or(legacy) {
+        if !matches!(v, Value::U32(x) if *x == u32::MAX || (*x as usize) < raw.len()) {
+            return Err(Error::Metadata("invalid separator id"));
+        }
+    }
     let ids = SpecialIds {
         bos: id(g, "tokenizer.ggml.bos_token_id", Some(11))?,
         eos: id(g, "tokenizer.ggml.eos_token_id", Some(11))?.ok_or(Error::Metadata("EOS"))?,
@@ -116,6 +132,7 @@ pub fn from_gpt2_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
     let mut text_ids = BTreeMap::new();
     let mut labels = BTreeMap::new();
     let mut pieces = Vec::new();
+    let mut user_defined = BTreeSet::new();
     pieces
         .try_reserve_exact(raw.len())
         .map_err(|_| Error::Allocation)?;
@@ -145,6 +162,10 @@ pub fn from_gpt2_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
                 Piece::Bytes(bytes)
             }
             2 | 3 => Piece::Special(label.to_string()),
+            4 => {
+                user_defined.insert(i as TokenId);
+                Piece::Special(label.to_string())
+            }
             _ => return Err(Error::Metadata("unsupported BPE token type")),
         };
         pieces.push(piece);
@@ -204,6 +225,8 @@ pub fn from_gpt2_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
         ids,
         pre,
         whole_piece: normal,
+        user_defined,
+        clean_spaces,
     });
     Ok(tokenizer)
 }
@@ -358,6 +381,16 @@ impl RankedBpe {
         policy: EncodeSpecial,
         model_specials: bool,
     ) -> Result<Vec<TokenId>> {
+        self.encode_inner(t, bytes, policy, model_specials, false)
+    }
+    pub(crate) fn encode_inner(
+        &self,
+        t: &Tokenizer,
+        bytes: &[u8],
+        policy: EncodeSpecial,
+        model_specials: bool,
+        upstream_user_defined: bool,
+    ) -> Result<Vec<TokenId>> {
         if bytes.len() > t.limits.max_input_bytes {
             return Err(Error::Limit("input bytes"));
         }
@@ -370,13 +403,17 @@ impl RankedBpe {
         if model_specials && self.ids.add_bos {
             t.emit(&mut out, self.ids.bos.ok_or(Error::Metadata("BOS"))?)?;
         }
-        if policy == EncodeSpecial::Literal {
+        if policy == EncodeSpecial::Literal && !upstream_user_defined {
             self.literal(t, text, &mut out, &mut work)?;
         } else {
             let mut start = 0;
             let mut cursor = 0;
             while cursor < text.len() {
-                if let Some((len, id)) = t.special_match(&bytes[cursor..], &mut work)? {
+                if let Some((len, id)) =
+                    t.special_match_where(&bytes[cursor..], &mut work, |id| {
+                        policy != EncodeSpecial::Literal || self.user_defined.contains(&id)
+                    })?
+                {
                     if policy == EncodeSpecial::Reject {
                         return Err(Error::SpecialToken(id));
                     }
@@ -395,4 +432,40 @@ impl RankedBpe {
         }
         Ok(out)
     }
+}
+
+/// Three separately specified byte transformations. No Unicode folding and
+/// no use in the default lossless decode route. Adjacent punctuation and
+/// selected apostrophe contractions lose only the indicated ASCII space.
+pub(crate) fn reference_cleanup(raw: Vec<u8>) -> Vec<u8> {
+    let mut punctuation = Vec::with_capacity(raw.len());
+    for (i, &byte) in raw.iter().enumerate() {
+        if byte == b' ' && raw.get(i + 1).is_some_and(|c| b"?!.,".contains(c)) {
+            continue;
+        }
+        punctuation.push(byte);
+    }
+    let mut apostrophe = Vec::with_capacity(punctuation.len());
+    let mut i = 0;
+    while i < punctuation.len() {
+        if punctuation[i..].starts_with(b" ' ") {
+            apostrophe.push(b'\'');
+            i += 3;
+        } else {
+            apostrophe.push(punctuation[i]);
+            i += 1;
+        }
+    }
+    let mut result = Vec::with_capacity(apostrophe.len());
+    for (i, &byte) in apostrophe.iter().enumerate() {
+        if byte == b' '
+            && [b"'s".as_slice(), b"'m", b"'re", b"'ve"]
+                .iter()
+                .any(|suffix| apostrophe[i + 1..].starts_with(suffix))
+        {
+            continue;
+        }
+        result.push(byte);
+    }
+    result
 }

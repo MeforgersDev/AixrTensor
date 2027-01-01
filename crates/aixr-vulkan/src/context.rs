@@ -27,6 +27,8 @@ fn allocate_session_id() -> Result<u64> {
 
 pub(crate) struct Context {
     pub(crate) session_id: u64,
+    pub(crate) compute_profile: Mutex<Option<crate::backend::compute_profile::Profiler>>,
+    pub(crate) native_cache: Mutex<Option<crate::pipeline_cache::NativePipelineCache>>,
     pub(crate) ledger: Arc<crate::ledger::MemoryLedger>,
     // Instance retained until device/dispatch-table destruction.
     pub(crate) instance: Option<Arc<InstanceState>>,
@@ -35,6 +37,7 @@ pub(crate) struct Context {
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) physical: vk::PhysicalDevice,
     pub(crate) memory_budget_extension: bool,
+    pub(crate) memory_priority: Option<crate::MemoryPriorityPolicy>,
     pub(crate) buffer_address_extension: bool,
     pub(crate) external_memory_fd: bool,
     pub(crate) non_coherent_atom_size: u64,
@@ -49,6 +52,17 @@ impl Context {
         policy: AdapterPolicy,
         budget: crate::MemoryBudget,
     ) -> Result<Arc<Self>> {
+        Self::new_prioritized(selector, policy, budget, None)
+    }
+    pub(crate) fn new_prioritized(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+        memory_priority: Option<crate::MemoryPriorityPolicy>,
+    ) -> Result<Arc<Self>> {
+        if let Some(p) = memory_priority {
+            p.validate()?;
+        }
         let session_id = allocate_session_id()?;
         let instance = InstanceState::new()?;
         let devices = instance.enumerate()?;
@@ -132,7 +146,30 @@ impl Context {
         };
         let external_memory_fd =
             cfg!(target_os = "linux") && has_extension(ash::khr::external_memory_fd::NAME);
+        let mut priority_feature = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+        if memory_priority.is_some() {
+            if !has_extension(ash::ext::memory_priority::NAME) {
+                return Err(Error::Unsupported(
+                    "VK_EXT_memory_priority not advertised by selected device".into(),
+                ));
+            }
+            let mut queried =
+                vk::PhysicalDeviceFeatures2::default().push_next(&mut priority_feature);
+            unsafe {
+                instance
+                    .instance
+                    .get_physical_device_features2(physical, &mut queried)
+            };
+            if priority_feature.memory_priority == 0 {
+                return Err(Error::Unsupported(
+                    "memoryPriority device feature not advertised".into(),
+                ));
+            }
+        }
         let mut enabled_extensions = Vec::new();
+        if memory_priority.is_some() {
+            enabled_extensions.push(ash::ext::memory_priority::NAME.as_ptr());
+        }
         if memory_budget_extension {
             enabled_extensions.push(ash::ext::memory_budget::NAME.as_ptr());
         }
@@ -152,6 +189,13 @@ impl Context {
             .enabled_extension_names(&enabled_extensions);
         if buffer_address_extension {
             create_info = create_info.push_next(&mut address_enabled);
+        }
+        // Query structure may have been written by the driver; use a fresh
+        // enabled feature with no borrowed query-chain pointers.
+        let mut priority_enabled =
+            vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
+        if memory_priority.is_some() {
+            create_info = create_info.push_next(&mut priority_enabled);
         }
         let device = unsafe {
             instance
@@ -173,6 +217,8 @@ impl Context {
         let ledger = crate::ledger::MemoryLedger::new(budget, info.max_memory_allocation_count);
         Ok(Arc::new(Self {
             session_id,
+            compute_profile: Mutex::new(None),
+            native_cache: Mutex::new(None),
             ledger,
             instance: Some(instance),
             device,
@@ -180,6 +226,7 @@ impl Context {
             memory,
             physical,
             memory_budget_extension,
+            memory_priority,
             buffer_address_extension,
             external_memory_fd,
             non_coherent_atom_size,
@@ -188,6 +235,22 @@ impl Context {
             queue_lock: Mutex::new(()),
             health: AtomicU8::new(HEALTHY),
         }))
+    }
+    /// Apply the priority extension on every physical allocation, preserving
+    /// the existing chain (dedicated/export/import/device-address requests).
+    pub(crate) unsafe fn allocate_memory(
+        &self,
+        info: &vk::MemoryAllocateInfo<'_>,
+        category: crate::ledger::Category,
+    ) -> std::result::Result<vk::DeviceMemory, vk::Result> {
+        if let Some(policy) = self.memory_priority {
+            let mut priority =
+                vk::MemoryPriorityAllocateInfoEXT::default().priority(policy.value(category));
+            let info = (*info).push_next(&mut priority);
+            unsafe { self.device.allocate_memory(&info, None) }
+        } else {
+            unsafe { self.device.allocate_memory(info, None) }
+        }
     }
     pub(crate) fn check_health(&self) -> Result<()> {
         if self.health.load(Ordering::Acquire) == HEALTHY {
@@ -308,10 +371,26 @@ impl Drop for Context {
             }
             return;
         }
+        let profile = self
+            .compute_profile
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(p) = profile {
+            p.destroy(self);
+        }
         unsafe {
             // Every synchronous submission awaited its fence. Async event owners
             // retain Context until they drain. Device-lost is
             // already terminal, and in that case destruction is still possible.
+            if let Some(cache) = self
+                .native_cache
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                self.device.destroy_pipeline_cache(cache.handle, None);
+            }
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
         }
@@ -478,6 +557,99 @@ impl Drop for NativeSubmission {
                 break;
             }
         }
+        if self.ctx.may_destroy() {
+            unsafe {
+                if self.fence != vk::Fence::null() {
+                    self.ctx.device.destroy_fence(self.fence, None);
+                }
+                self.ctx.device.destroy_command_pool(self.pool, None);
+            }
+        }
+    }
+}
+
+/// A genuinely reusable command buffer (not ONE_TIME_SUBMIT). The owning
+/// plan retains resource descriptors and never changes them after recording.
+pub(crate) struct NativeRecording {
+    ctx: Arc<Context>,
+    pool: vk::CommandPool,
+    command: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+impl Context {
+    pub(crate) fn record_reusable(
+        self: &Arc<Self>,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<NativeRecording> {
+        self.check_health()?;
+        let family = self
+            .info
+            .compute_queue_family
+            .ok_or_else(|| Error::Unsupported("no compute queue".into()))?;
+        let pool = unsafe {
+            self.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+                None,
+            )
+        }
+        .map_err(|e| Error::vk("vkCreateCommandPool reusable", e))?;
+        let mut owner = NativeRecording {
+            ctx: self.clone(),
+            pool,
+            command: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+        };
+        owner.command = unsafe {
+            self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }
+        .map_err(|e| Error::vk("vkAllocateCommandBuffers reusable", e))?[0];
+        unsafe {
+            self.device
+                .begin_command_buffer(owner.command, &vk::CommandBufferBeginInfo::default())
+        }
+        .map_err(|e| Error::vk("vkBeginCommandBuffer reusable", e))?;
+        record(owner.command);
+        unsafe { self.device.end_command_buffer(owner.command) }
+            .map_err(|e| Error::vk("vkEndCommandBuffer reusable", e))?;
+        owner.fence = unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(|e| Error::vk("vkCreateFence reusable", e))?;
+        Ok(owner)
+    }
+}
+impl NativeRecording {
+    pub(crate) fn replay(&mut self) -> Result<Duration> {
+        let ctx = &self.ctx;
+        let _queue = ctx
+            .queue_lock
+            .lock()
+            .map_err(|_| Error::Internal("queue mutex poisoned".into()))?;
+        ctx.check_health()?;
+        unsafe { ctx.device.reset_fences(&[self.fence]) }
+            .map_err(|e| Error::vk("vkResetFences reusable", e))?;
+        let cmds = [self.command];
+        let infos = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        let begin = Instant::now();
+        if let Err(e) = unsafe { ctx.device.queue_submit(ctx.queue, &infos, self.fence) } {
+            ctx.recover_submit_failure(e);
+            return Err(Error::vk("vkQueueSubmit reusable", e));
+        }
+        if let Err(e) = unsafe { ctx.device.wait_for_fences(&[self.fence], true, u64::MAX) } {
+            ctx.recover_submit_failure(e);
+            return Err(Error::vk("vkWaitForFences reusable", e));
+        }
+        Ok(begin.elapsed())
+    }
+}
+impl Drop for NativeRecording {
+    fn drop(&mut self) {
         if self.ctx.may_destroy() {
             unsafe {
                 if self.fence != vk::Fence::null() {

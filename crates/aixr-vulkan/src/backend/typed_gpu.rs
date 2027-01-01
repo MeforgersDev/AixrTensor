@@ -3,6 +3,8 @@
 //! use packed bytes in aligned u32 words; the last padding lanes are zero. I64 uses two u32 words and optional shaderInt64.
 use super::*;
 
+mod float_bridge;
+mod float_matmul;
 mod gather;
 mod layout;
 mod matmul;
@@ -291,6 +293,13 @@ pub struct GpuTypedTensor {
     dtype: TypedDType,
 }
 impl GpuTypedTensor {
+    pub fn allocation_attribution(&self) -> crate::ResourceAttribution {
+        self.storage.allocation_attribution()
+    }
+    pub fn name_allocation(&self, name: &str) -> Result<()> {
+        self.storage.name_allocation(name)
+    }
+
     pub fn dtype(&self) -> TypedDType {
         self.dtype
     }
@@ -1034,6 +1043,7 @@ impl VulkanBackend {
                 bindings.push(&t.storage.allocation);
             }
             let descriptors = pipeline.descriptors(&bindings)?;
+            let probe = self.dispatch_probe(plan.kernel.name(), plan.groups)?;
             let duration = self.ctx.submit(|command| unsafe {
                 let dev = &self.ctx.device;
                 dev.cmd_fill_buffer(command, status.allocation.buffer, 0, 4, 0);
@@ -1082,6 +1092,7 @@ impl VulkanBackend {
                         vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
                     );
                 }
+                probe.start(command);
                 dev.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline.pipeline);
                 dev.cmd_bind_descriptor_sets(
                     command,
@@ -1113,9 +1124,11 @@ impl VulkanBackend {
                     vk::PipelineStageFlags::TRANSFER,
                     vk::AccessFlags::TRANSFER_READ,
                 );
+                probe.end(command);
             })?;
             self.stats.completed(duration);
             add_counter(&self.stats.dispatches, 1);
+            probe.complete(duration)?;
             if check_status {
                 match self.download_words(&status, true)?.as_slice() {
                     [0] => (),

@@ -24,6 +24,12 @@ int main(int argc, char **argv) {
             printf("%d,%d",i-2,flags);
             for(int32_t k=0;k<n;k++)printf(",%d",ids[k]);
             putchar('\n');
+            char reconstructed[32768];
+            int32_t used=llama_detokenize(v,ids,n,reconstructed,sizeof(reconstructed),false,true);
+            if(used<0){status=1;break;}
+            printf("decoded,%d,%d,",i-2,flags);
+            for(int32_t j=0;j<used;++j)printf("%02x",(unsigned int)(unsigned char)reconstructed[j]);
+            putchar('\n');
         }
     }
     for(int32_t id=0;id<llama_vocab_n_tokens(v)&&!status;id++){

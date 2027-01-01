@@ -17,6 +17,7 @@ mod mixed_graph;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod packed_simd;
 mod packing;
+mod persistent_tune;
 mod resident;
 mod resident_blocked;
 mod resident_compressed;
@@ -50,6 +51,9 @@ pub use mixed_graph::{
 };
 pub use packing::{
     matmul_packed, matmul_packed_with_report, PackedOutcome, PackingConfig, PackingReport,
+};
+pub use persistent_tune::{
+    PersistentResidentTuner, PersistentTuneContext, PersistentTuneOrigin, PersistentTuneOutcome,
 };
 pub use resident::{ResidentRhs, ResidentTileStats};
 pub use resident_blocked::ResidentAlgorithm;

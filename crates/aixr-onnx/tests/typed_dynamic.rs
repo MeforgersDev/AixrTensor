@@ -2293,7 +2293,8 @@ mod typed_gpu_coverage {
                 ],
                 tg::DType::U8 => &["Equal", "Greater", "ReduceMin", "ReduceMax"],
                 tg::DType::Bool => &["And", "Or", "Xor", "Not", "Equal"],
-                tg::DType::F32 | tg::DType::F64 => &["Add", "Mul", "Neg"],
+                tg::DType::F32 => &["Add", "Mul", "Neg", "MatMul"],
+                tg::DType::F64 => &["Add", "Mul", "Neg"],
             };
             for shape in [[2, 3], [3, 7], [1, 17]] {
                 let (m, k) = (shape[0], shape[1]);
@@ -2415,7 +2416,12 @@ mod typed_gpu_coverage {
                             })
                             .collect()
                     };
-                    let want = if dt.is_float() {
+                    let want = if dt.is_float() && mat {
+                        let values = expected.iter().map(|x| *x as f64).collect::<Vec<_>>();
+                        let mut lit = native_float_literal(dt, &values);
+                        lit.shape = result_shape.clone();
+                        lit
+                    } else if dt.is_float() {
                         // Exact native sign of zero is observable for Neg and
                         // multiplication. Do not use the integer oracle to
                         // manufacture +0 for a floating operation.
@@ -2447,7 +2453,7 @@ mod typed_gpu_coverage {
                     assert_eq!(ort["Y"], want, "ORT independent oracle {dt:?} {op}");
                     let before = gpu.stats();
                     let result = tg::execute_vulkan(&graph, &input, &limits, &gpu, 1 << 20);
-                    if dt.is_float() {
+                    if dt == tg::DType::F64 {
                         assert!(
                             result.is_err(),
                             "unsupported Float arithmetic was not rejected"
@@ -2493,7 +2499,7 @@ mod typed_gpu_coverage {
             .iter()
             .filter(|r| r["native"] == "unsupported_before_traffic")
             .count();
-        assert!(pass > 90 && rejects == 18);
+        assert_eq!((pass, rejects), (111, 9));
         let report = json!({"adapter_name":info.name,"adapter_kind":format!("{:?}",info.kind),"uuid":info.uuid,"driver_version":info.driver_version,"api_version":info.api_version,"shader_int64":info.shader_int64,
             "physical_gpu":"NOT_RUN","external_reference":"actual ONNX Runtime 1.22.0 CPU / same serialized files","timing":"not compared: separate reference processes",
             "software_passes":pass,"unsupported_before_traffic":rejects,"checked_overflow_reject":true,"exact_scalars":exact,"rows":rows});

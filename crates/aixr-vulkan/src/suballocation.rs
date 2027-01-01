@@ -569,6 +569,7 @@ impl Suballocator {
         for entry in &mut state.entries {
             if !entry.retired {
                 entry.retired = true;
+                entry.block.reservation.retire();
                 report.retired_blocks += 1;
                 report.retired_bytes += entry.block.bytes;
             }
@@ -836,13 +837,23 @@ impl Suballocator {
         let range = ranges
             .reserve(requirement.size, requirement.alignment)?
             .ok_or_else(|| Error::Internal("new shared block must fit at zero".into()))?;
-        let mut reservation = self.ctx.ledger.reserve(category, block_bytes)?;
+        let mut reservation = self.ctx.ledger.reserve_at(
+            category,
+            block_bytes,
+            if self.host_mapped {
+                "mapped-shared-block"
+            } else {
+                "device-shared-block"
+            },
+            memory_type,
+            self.ctx.memory.memory_types[memory_type as usize].heap_index,
+        )?;
         let memory = unsafe {
-            self.ctx.device.allocate_memory(
+            self.ctx.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(block_bytes)
                     .memory_type_index(memory_type),
-                None,
+                category,
             )
         }
         .map_err(|e| Error::vk("vkAllocateMemory(shared block)", e))?;
@@ -909,6 +920,7 @@ impl Suballocator {
         entry.ranges.release(range);
         if self.ctx.check_health().is_err() {
             entry.retired = true;
+            entry.block.reservation.retire();
         }
         if entry.ranges.live() == 0 {
             let retired = entry.retired;
@@ -952,6 +964,9 @@ pub(crate) struct RangeLease {
     range: Range,
 }
 impl RangeLease {
+    pub(crate) fn backing_id(&self) -> u64 {
+        self.block.reservation.id()
+    }
     pub(crate) fn memory(&self) -> vk::DeviceMemory {
         self.block.memory
     }

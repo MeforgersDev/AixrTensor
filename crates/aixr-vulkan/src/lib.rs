@@ -19,6 +19,10 @@ mod instance;
 mod ledger;
 mod memory;
 mod pipeline;
+mod pipeline_cache;
+mod priority;
+pub use pipeline_cache::PipelineCacheInfo;
+pub use priority::MemoryPriorityPolicy;
 mod quantized;
 mod relocatable;
 mod spatial;
@@ -26,9 +30,7 @@ mod staging_pool;
 mod suballocation;
 mod transfer;
 
-pub use backend::AddressXorKernel;
-#[cfg(target_os = "linux")]
-pub use backend::ExternalMemoryTicket;
+pub use backend::{AddressXorKernel, RecordedAddressStats, RecordedAddressXor};
 pub use backend::{AddressableBuffer, NativeExternalReport, NativeMemoryCapabilities};
 pub use backend::{
     AsyncEvent, AsyncEventInfo, AsyncEventKind, AsyncEventStatus, AsyncExecution, AsyncLimits,
@@ -39,6 +41,9 @@ pub use backend::{
     TypedReduction, TypedReductionAlgorithm, TypedReductionLimits, TypedReductionPreference,
     TypedReuse, TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor, UnaryOp, VulkanBackend,
 };
+pub use backend::{ComputeObservation, ComputeProfile, TimestampCapability, TimestampObservation};
+#[cfg(target_os = "linux")]
+pub use backend::{ExternalMemoryTicket, ForeignVulkanImportReport, ForeignVulkanMemory};
 pub use backend::{GgmlWorkLimit, GpuGgmlMatrix};
 pub use backend::{
     GpuSparseMatrix, GpuSparseSequence, SparseFormat, SparseMatrixSpec, SparsePayload,
@@ -49,7 +54,6 @@ pub use backend::{
     SignedFenceDType, SignedFenceEvent, SignedFenceEventInfo, SignedFenceExecution,
     SignedFenceStatus, SignedFenceValues,
 };
-pub use backend::{TimestampCapability, TimestampObservation};
 pub use compact::{GpuCompactOperand, GpuCompactTensor};
 pub use device_pool::{DevicePoolConfig, DevicePoolPurge, DevicePoolUsage};
 pub use driver_budget::{
@@ -60,7 +64,10 @@ pub use indexing::{AxisShape, GpuIndices};
 pub use instance::{
     enumerate_devices, AdapterKind, AdapterPolicy, AdapterSelector, DeviceInfo, MemoryHeap,
 };
-pub use ledger::{MemoryBudget, MemoryCategoryUsage, MemoryUsage};
+pub use ledger::{
+    AllocationAttribution, AllocationCategory, AllocationInventory, AllocationStatus, MemoryBudget,
+    MemoryCategoryUsage, MemoryUsage, ResourceAttribution, ResourceStatus,
+};
 pub use memory::{GpuBuffer, GpuMask};
 pub use memory::{
     MemoryCandidateStatus, NativeAttemptStatus, NativeMemoryAttempt, RankedAllocationReport,

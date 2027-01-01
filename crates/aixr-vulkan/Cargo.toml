@@ -11,3 +11,4 @@ aixr-precision = { path = "../aixr-precision" }
 aixr-gguf = { path = "../aixr-gguf" }
 
 aixr-core = { path = "../aixr-core" }
+sha2 = "0.10"

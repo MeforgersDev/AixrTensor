@@ -136,3 +136,21 @@ fn standard_tied_mixed_precision_compact_matrix_payload_is_not_duplicated() {
         &f.oracle(&TOKENS, true),
     );
 }
+
+#[test]
+fn pretrained_legacy_optional_token_id_sentinel_does_not_relax_required_id_bounds() {
+    let mut f = fixture(true, K);
+    f.set("tokenizer.ggml.padding_token_id", Meta::U(u32::MAX));
+    f.set("tokenizer.ggml.seperator_token_id", Meta::U(u32::MAX));
+    let bytes = f.encode();
+    let model = load_llama(&bytes, &Limits::default()).unwrap();
+    assert_oracle(
+        &model.session().unwrap().append(&TOKENS).unwrap(),
+        &f.oracle(&TOKENS, true),
+    );
+    f.set("tokenizer.ggml.separator_token_id", Meta::U(2));
+    assert!(load_llama(&f.encode(), &Limits::default()).is_err());
+    f.set("tokenizer.ggml.separator_token_id", Meta::U(u32::MAX));
+    f.set("tokenizer.ggml.bos_token_id", Meta::U(u32::MAX));
+    assert!(load_llama(&f.encode(), &Limits::default()).is_err());
+}

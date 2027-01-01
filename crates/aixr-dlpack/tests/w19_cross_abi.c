@@ -17,7 +17,13 @@
 #define OK(x) do{int32_t code=(x);if(code){fprintf(stderr,"%d: %s -> %d\n",__LINE__,#x,code);abort();}}while(0)
 typedef struct {uint8_t *p;size_t n;} Blob;
 static Blob file(const char *name){
-    FILE *f=fopen(name,"rb");assert(f);
+    FILE *f=NULL;
+#ifdef _WIN32
+    assert(fopen_s(&f,name,"rb")==0);
+#else
+    f=fopen(name,"rb");
+#endif
+    assert(f);
     assert(fseek(f,0,SEEK_END)==0);long n=ftell(f);assert(n>0);rewind(f);
     Blob b={malloc((size_t)n),(size_t)n};assert(b.p);assert(fread(b.p,1,b.n,f)==b.n);fclose(f);return b;
 }

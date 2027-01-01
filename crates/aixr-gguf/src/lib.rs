@@ -4,8 +4,10 @@ use aixr_precision::{Bf16, F16};
 use std::collections::BTreeMap;
 pub mod convert;
 pub mod encoder;
+mod iqgrid;
 mod kblocks;
 mod lowbit;
+pub use iqgrid::IqGridBlock;
 pub use lowbit::LowBitBlock;
 mod mapped;
 pub mod writer;
@@ -85,6 +87,13 @@ pub enum Type {
     Ptq1_0,
     Iq4Nl,
     Iq4Xs,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq1S,
+    Iq3S,
+    Iq2S,
+    Iq1M,
 }
 impl Type {
     fn parse(n: u32) -> Result<Self> {
@@ -105,6 +114,14 @@ impl Type {
             143 => Ok(Self::Ptq1_0),
             20 => Ok(Self::Iq4Nl),
             23 => Ok(Self::Iq4Xs),
+            16 => Ok(Self::Iq2Xxs),
+            17 => Ok(Self::Iq2Xs),
+            18 => Ok(Self::Iq3Xxs),
+            19 => Ok(Self::Iq1S),
+            21 => Ok(Self::Iq3S),
+            22 => Ok(Self::Iq2S),
+            29 => Ok(Self::Iq1M),
+
             _ => Err(Error::UnsupportedType(n)),
         }
     }
@@ -120,8 +137,23 @@ impl Type {
             Self::Tq1_0 | Self::Tq2_0 | Self::Ptq1_0 | Self::Iq4Nl | Self::Iq4Xs
         )
     }
+    pub fn is_iqgrid(self) -> bool {
+        matches!(
+            self,
+            Self::Iq2Xxs
+                | Self::Iq2Xs
+                | Self::Iq3Xxs
+                | Self::Iq1S
+                | Self::Iq3S
+                | Self::Iq2S
+                | Self::Iq1M
+        )
+    }
     pub fn is_quantized(self) -> bool {
-        self.is_k_quantized() || self.is_lowbit() || matches!(self, Self::Q4_0 | Self::Q8_0)
+        self.is_k_quantized()
+            || self.is_lowbit()
+            || self.is_iqgrid()
+            || matches!(self, Self::Q4_0 | Self::Q8_0)
     }
     pub fn block(self) -> (usize, usize) {
         match self {
@@ -140,6 +172,13 @@ impl Type {
             Self::Ptq1_0 => (128, 28),
             Self::Iq4Nl => (32, 18),
             Self::Iq4Xs => (256, 136),
+            Self::Iq2Xxs => (256, 66),
+            Self::Iq2Xs => (256, 74),
+            Self::Iq3Xxs => (256, 98),
+            Self::Iq1S => (256, 50),
+            Self::Iq3S => (256, 110),
+            Self::Iq2S => (256, 82),
+            Self::Iq1M => (256, 56),
         }
     }
 }
@@ -250,6 +289,17 @@ impl<'a> TensorData<'a, '_> {
             Type::Q2K | Type::Q3K | Type::Q4K | Type::Q5K | Type::Q6K | Type::Q8K => {
                 for b in self.bytes.chunks_exact(self.descriptor.dtype.block().1) {
                     out.extend(KBlock::new(self.descriptor.dtype, b)?.values());
+                }
+            }
+            Type::Iq2Xxs
+            | Type::Iq2Xs
+            | Type::Iq3Xxs
+            | Type::Iq1S
+            | Type::Iq3S
+            | Type::Iq2S
+            | Type::Iq1M => {
+                for b in self.bytes.chunks_exact(self.descriptor.dtype.block().1) {
+                    out.extend(IqGridBlock::new(self.descriptor.dtype, b)?.values());
                 }
             }
             Type::Tq1_0 | Type::Tq2_0 | Type::Ptq1_0 | Type::Iq4Nl | Type::Iq4Xs => {

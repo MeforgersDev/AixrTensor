@@ -1,5 +1,6 @@
 //! End-to-end text inference for the explicit Aixr byte-BPE and GGUF decoder
 //! dialect. Greedy generation only; no external model or tokenizer runtime.
+pub mod chat;
 use aixr_compact_decoder::{Model, WeightReport};
 use aixr_tokenizer::{DecodeSpecial, EncodeSpecial, Piece, TokenId, Tokenizer};
 #[derive(Debug)]

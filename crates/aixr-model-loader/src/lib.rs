@@ -83,6 +83,8 @@ pub struct LoadReport {
     pub q8_tensors: usize,
     pub k_quantized_tensors: [usize; 6],
     pub lowbit_tensors: [usize; 5],
+    /// IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ1_M.
+    pub iqgrid_tensors: [usize; 7],
 }
 pub struct Loaded {
     pub model: Model<f32>,
@@ -258,6 +260,7 @@ fn load_internal(
         q8_tensors: 0,
         k_quantized_tensors: [0; 6],
         lowbit_tensors: [0; 5],
+        iqgrid_tensors: [0; 7],
     };
     let mut total = 0;
     for desc in g.descriptors() {
@@ -295,6 +298,13 @@ fn load_internal(
             Type::Ptq1_0 => report.lowbit_tensors[2] += 1,
             Type::Iq4Nl => report.lowbit_tensors[3] += 1,
             Type::Iq4Xs => report.lowbit_tensors[4] += 1,
+            Type::Iq2Xxs => report.iqgrid_tensors[0] += 1,
+            Type::Iq2Xs => report.iqgrid_tensors[1] += 1,
+            Type::Iq3Xxs => report.iqgrid_tensors[2] += 1,
+            Type::Iq1S => report.iqgrid_tensors[3] += 1,
+            Type::Iq3S => report.iqgrid_tensors[4] += 1,
+            Type::Iq2S => report.iqgrid_tensors[5] += 1,
+            Type::Iq1M => report.iqgrid_tensors[6] += 1,
         }
     }
     for name in shapes.keys() {

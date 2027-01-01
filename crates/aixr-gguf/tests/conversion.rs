@@ -172,7 +172,14 @@ fn every_wire_encoder_deterministic_zero_extremes_and_generated_error_bounds() {
             | EncodeType::Tq2_0
             | EncodeType::Ptq1_0
             | EncodeType::Iq4Nl
-            | EncodeType::Iq4Xs => unreachable!("new formats have independent tests"),
+            | EncodeType::Iq4Xs
+            | EncodeType::Iq2Xxs
+            | EncodeType::Iq2Xs
+            | EncodeType::Iq3Xxs
+            | EncodeType::Iq1S
+            | EncodeType::Iq3S
+            | EncodeType::Iq2S
+            | EncodeType::Iq1M => unreachable!("new formats have independent tests"),
         };
         for seed in 0..24 {
             let x: Vec<_> = if seed == 0 {

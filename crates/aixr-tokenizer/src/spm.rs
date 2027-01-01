@@ -56,6 +56,7 @@ pub(crate) fn id(
 ) -> Result<Option<TokenId>> {
     match g.metadata.get(key) {
         None => Ok(default),
+        Some(Value::U32(v)) if *v == u32::MAX && default.is_none() => Ok(None),
         Some(Value::U32(v)) => Ok(Some(*v)),
         _ => Err(Error::Metadata(key)),
     }
@@ -103,6 +104,8 @@ pub fn from_llama_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
                     | "tokenizer.ggml.eos_token_id"
                     | "tokenizer.ggml.unknown_token_id"
                     | "tokenizer.ggml.padding_token_id"
+                    | "tokenizer.ggml.seperator_token_id"
+                    | "tokenizer.ggml.separator_token_id"
                     | "tokenizer.ggml.eot_token_id"
                     | "tokenizer.ggml.eom_token_id"
                     | "tokenizer.ggml.add_bos_token"
@@ -123,6 +126,18 @@ pub fn from_llama_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
     }
     if scores.len() != tokens.len() || kinds.len() != tokens.len() {
         return Err(Error::Metadata("vocabulary array length"));
+    }
+    // The legacy GGUF exporter spells separator as "seperator"; this
+    // metadata is informational here but malformed aliases are rejected.
+    let sep = g.metadata.get("tokenizer.ggml.separator_token_id");
+    let legacy = g.metadata.get("tokenizer.ggml.seperator_token_id");
+    if sep.is_some() && legacy.is_some() && sep != legacy {
+        return Err(Error::Metadata("conflicting separator aliases"));
+    }
+    if let Some(v) = sep.or(legacy) {
+        if !matches!(v, Value::U32(x) if *x == u32::MAX || (*x as usize) < tokens.len()) {
+            return Err(Error::Metadata("invalid separator id"));
+        }
     }
     let ids = SpecialIds {
         bos: id(g, "tokenizer.ggml.bos_token_id", Some(1))?,

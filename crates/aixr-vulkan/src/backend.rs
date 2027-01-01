@@ -8,14 +8,18 @@ use crate::{
 };
 use ash::vk;
 mod address_native;
+mod recorded_address;
+pub use recorded_address::{RecordedAddressStats, RecordedAddressXor};
 mod async_native;
+pub(crate) mod compute_profile;
 mod timestamp_native;
 pub use address_native::AddressXorKernel;
+pub use compute_profile::{ComputeObservation, ComputeProfile};
 pub use timestamp_native::{TimestampCapability, TimestampObservation};
 mod external_native;
-#[cfg(target_os = "linux")]
-pub use external_native::ExternalMemoryTicket;
 pub use external_native::{AddressableBuffer, NativeExternalReport, NativeMemoryCapabilities};
+#[cfg(target_os = "linux")]
+pub use external_native::{ExternalMemoryTicket, ForeignVulkanImportReport, ForeignVulkanMemory};
 mod resource_arena;
 pub use resource_arena::{ImageArenaInfo, ImageWords, NativeImageArena, ResourceRange};
 mod ggml_gpu;
@@ -274,6 +278,36 @@ impl VulkanBackend {
             cross_pool_pressure: false,
         })
     }
+    /// Native priority policy for dedicated and optional shared backing.
+    /// Requested priorities are immutable for the session; incompatible
+    /// device capabilities fail before allocating memory.
+    pub fn open_with_memory_priority(
+        selector: AdapterSelector,
+        policy: AdapterPolicy,
+        budget: crate::MemoryBudget,
+        staging_config: crate::StagingPoolConfig,
+        device_config: crate::DevicePoolConfig,
+        shared_device: Option<crate::SuballocationConfig>,
+        priority: crate::MemoryPriorityPolicy,
+    ) -> Result<Self> {
+        let ctx = Context::new_prioritized(selector, policy, budget, Some(priority))?;
+        let device_pool = if let Some(config) = shared_device {
+            crate::device_pool::DevicePool::new_suballocated(ctx.clone(), config)?
+        } else {
+            crate::device_pool::DevicePool::new(ctx.clone(), device_config)
+        };
+        Ok(Self {
+            staging_pool: crate::staging_pool::StagingPool::new(ctx.clone(), staging_config),
+            device_pool,
+            ctx,
+            pipelines: Arc::new(Mutex::new(HashMap::new())),
+            stats: Arc::new(Stats::default()),
+            cross_pool_pressure: false,
+        })
+    }
+    pub fn memory_priority_policy(&self) -> Option<crate::MemoryPriorityPolicy> {
+        self.ctx.memory_priority
+    }
     /// Open an opt-in native shared-memory suballocator. Every device buffer
     /// remains a distinct VkBuffer with a compatible aligned binding. The
     /// staging cache is independent; whole-device buffer caching is disabled.
@@ -412,6 +446,9 @@ impl VulkanBackend {
         &self.ctx.info
     }
     /// Consistent snapshot of native VkBuffer memory allocations and reservations.
+    pub fn allocation_inventory(&self) -> crate::AllocationInventory {
+        self.ctx.ledger.inventory(self.session_id())
+    }
     pub fn memory_usage(&self) -> crate::MemoryUsage {
         self.ctx.ledger.snapshot()
     }
@@ -740,6 +777,57 @@ impl VulkanBackend {
         add_counter(&self.stats.parameter_upload_bytes, bytes);
         Ok(dest)
     }
+    /// Enable a native driver cache before the first ordinary pipeline creation.
+    /// Initial data must originate from a trusted producer, not an arbitrary file.
+    pub fn enable_pipeline_cache(
+        &self,
+        initial: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<crate::PipelineCacheInfo> {
+        self.check_health()?;
+        let pipelines = self
+            .pipelines
+            .lock()
+            .map_err(|_| Error::Internal("pipeline mutex poisoned".into()))?;
+        let mut cache = self
+            .ctx
+            .native_cache
+            .lock()
+            .map_err(|_| Error::Internal("native cache mutex poisoned".into()))?;
+        if !pipelines.is_empty() || cache.is_some() {
+            return Err(Error::Unsupported(
+                "pipeline cache must be configured once before creating pipelines".into(),
+            ));
+        }
+        let created =
+            crate::pipeline_cache::NativePipelineCache::create(&self.ctx, initial, max_bytes)?;
+        let info = created.info();
+        *cache = Some(created);
+        Ok(info)
+    }
+    pub fn load_pipeline_cache(
+        &self,
+        path: &std::path::Path,
+        max_bytes: usize,
+    ) -> Result<crate::PipelineCacheInfo> {
+        let data = crate::pipeline_cache::read_file(path, max_bytes)?;
+        self.enable_pipeline_cache(Some(&data), max_bytes)
+    }
+    pub fn pipeline_cache_bytes(&self) -> Result<Vec<u8>> {
+        self.check_health()?;
+        let cache = self
+            .ctx
+            .native_cache
+            .lock()
+            .map_err(|_| Error::Internal("native cache mutex poisoned".into()))?;
+        cache
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported("pipeline cache disabled".into()))?
+            .data(&self.ctx)
+    }
+    pub fn save_pipeline_cache_new(&self, path: &std::path::Path) -> Result<()> {
+        crate::pipeline_cache::write_new(path, &self.pipeline_cache_bytes()?)
+    }
     fn pipeline(&self, kernel: Kernel) -> Result<Arc<Pipeline>> {
         let mut cache = self
             .pipelines
@@ -800,7 +888,9 @@ impl VulkanBackend {
         allocations.push(&output.allocation);
         allocations.push(&params_allocation);
         let descriptors = pipeline.descriptors(&allocations)?;
+        let probe = self.dispatch_probe(kernel.name(), groups)?;
         let duration = self.ctx.submit(|command| unsafe {
+            probe.start(command);
             self.ctx.device.cmd_bind_pipeline(
                 command,
                 vk::PipelineBindPoint::COMPUTE,
@@ -826,9 +916,11 @@ impl VulkanBackend {
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
             );
+            probe.end(command);
         })?;
         self.stats.completed(duration);
         add_counter(&self.stats.dispatches, 1);
+        probe.complete(duration)?;
         Ok(())
     }
 

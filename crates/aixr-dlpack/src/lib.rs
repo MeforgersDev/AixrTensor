@@ -17,7 +17,9 @@ mod complex;
 pub use complex::{
     Complex32, Complex64, ComplexBFloat, ComplexHalf, ComplexOp, ComplexScalar, ComplexTensor,
 };
+mod epoch;
 mod error;
+pub use epoch::*;
 mod exchange;
 mod export;
 pub use exchange::*;
@@ -28,9 +30,15 @@ mod official_exchange;
 mod ops;
 pub use native::NativeTensor;
 pub use official_exchange::*;
+mod async_ports;
+mod callable;
+pub use async_ports::*;
+mod loan;
 mod pointers;
+mod retained;
 mod writeback;
 pub use c_api::*;
+pub use callable::*;
 pub use error::{Error, ErrorKind, Result};
 pub use export::{
     allocate_versioned_cpu, export_legacy_copy, export_legacy_native_copy, export_versioned_copy,
@@ -44,4 +52,6 @@ pub use layout::{
     plan_descriptor, plan_typed_descriptor, DLPackDType, ImportLimits, StrideConvention,
     TypedViewPlan, ViewPlan,
 };
+pub use loan::*;
+pub use retained::*;
 pub use writeback::{aixr_dlpack_tensor_copy_into_versioned, CpuBackedMut};

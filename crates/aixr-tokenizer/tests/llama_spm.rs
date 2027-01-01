@@ -164,3 +164,29 @@ fn strict_reject_unsupported_and_malformed_metadata() {
         assert!(from_llama_gguf(&g, Limits::default()).is_err());
     }
 }
+
+#[test]
+fn legacy_absent_padding_and_separator_alias_are_checked() {
+    let mut f = spm_fixture(false, true);
+    f.set("tokenizer.ggml.padding_token_id", Meta::U(u32::MAX));
+    f.set("tokenizer.ggml.seperator_token_id", Meta::U(u32::MAX));
+    let bytes = f.encode();
+    let g = aixr_gguf::parse(&bytes, &Default::default()).unwrap();
+    assert_eq!(
+        from_llama_gguf(&g, Limits::default())
+            .unwrap()
+            .special_ids()
+            .unwrap()
+            .padding,
+        None
+    );
+    f.set("tokenizer.ggml.separator_token_id", Meta::U(3));
+    let bytes = f.encode();
+    let g = aixr_gguf::parse(&bytes, &Default::default()).unwrap();
+    assert!(from_llama_gguf(&g, Limits::default()).is_err());
+    f.set("tokenizer.ggml.separator_token_id", Meta::U(u32::MAX));
+    f.set("tokenizer.ggml.padding_token_id", Meta::U(u32::MAX - 1));
+    let bytes = f.encode();
+    let g = aixr_gguf::parse(&bytes, &Default::default()).unwrap();
+    assert!(from_llama_gguf(&g, Limits::default()).is_err());
+}

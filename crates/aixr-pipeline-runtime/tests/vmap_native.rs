@@ -567,3 +567,532 @@ fn vmap_checked_scatter_select_boolean_quantization_shared_params() {
     spec.input_axes.insert("scale".into(), Some(0));
     assert!(lower(&quant, &spec, &l).is_err());
 }
+
+#[test]
+fn invariant_outputs_are_structural_and_survive_empty_batches_and_nesting() {
+    use aixr_pipeline_runtime::vmap::lower_with_invariants;
+    use std::collections::BTreeSet;
+    use tg::{Binary, Op};
+    let g = tg::Graph {
+        version: 1,
+        inputs: vec![
+            input("x", &[2], tg::DType::F64),
+            input("w", &[2], tg::DType::F64),
+        ],
+        nodes: vec![
+            node("sq", &["w", "w"], Op::FloatBinary { op: Binary::Mul }),
+            node(
+                "bias",
+                &["sq"],
+                Op::FloatReduce {
+                    op: tg::FloatReduce::Sum,
+                    axis: None,
+                },
+            ),
+            node("y", &["x", "bias"], Op::FloatBinary { op: Binary::Add }),
+        ],
+        outputs: vec!["bias".into(), "y".into(), "w".into()],
+    };
+    let invariants = BTreeSet::from(["bias".into(), "w".into()]);
+    let l = tg::Limits::default();
+    for batch in [0, 1, 2, 9] {
+        let spec = VmapSpec {
+            batch,
+            input_axes: BTreeMap::from([("x".into(), Some(-1)), ("w".into(), None)]),
+            output_axes: BTreeMap::from([("y".into(), -1)]),
+        };
+        let p = lower_with_invariants(&g, &spec, &invariants, &l).unwrap();
+        let x = (0..2 * batch).map(|x| x as f64 - 2.).collect::<Vec<_>>();
+        let f = BTreeMap::from([
+            ("x".into(), f64lit(&[2, batch], &x)),
+            ("w".into(), f64lit(&[2], &[3., 4.])),
+        ]);
+        let out = tg::execute_binary(&p.graph, &f, &l).unwrap();
+        assert_eq!(out[&p.outputs["bias"]], f64lit(&[], &[25.]));
+        assert_eq!(out[&p.outputs["w"]], f64lit(&[2], &[3., 4.]));
+        assert_eq!(
+            doubles(&out[&p.outputs["y"]]),
+            x.iter().map(|v| v + 25.).collect::<Vec<_>>()
+        );
+        let nested = VmapSpec {
+            batch: 3,
+            input_axes: BTreeMap::from([("x".into(), Some(0)), ("w".into(), None)]),
+            output_axes: BTreeMap::from([(p.outputs["y"].clone(), 0)]),
+        };
+        let inv = BTreeSet::from([p.outputs["bias"].clone(), p.outputs["w"].clone()]);
+        // The first transform has introduced broadcasts for the internal
+        // mapped consumer; the invariant branch remains structurally separate.
+        let outer = lower_with_invariants(&p.graph, &nested, &inv, &l).unwrap();
+        let f = BTreeMap::from([
+            ("x".into(), f64lit(&[3, 2, batch], &x.repeat(3))),
+            ("w".into(), f64lit(&[2], &[3., 4.])),
+        ]);
+        let out = tg::execute_binary(&outer.graph, &f, &l).unwrap();
+        assert_eq!(out[&outer.outputs[&p.outputs["bias"]]], f64lit(&[], &[25.]));
+        assert_eq!(
+            out[&outer.outputs[&p.outputs["w"]]],
+            f64lit(&[2], &[3., 4.])
+        );
+        assert_eq!(
+            doubles(&out[&outer.outputs[&p.outputs["y"]]]),
+            x.iter().map(|v| v + 25.).collect::<Vec<_>>().repeat(3)
+        );
+        let mut wrong = spec.clone();
+        wrong.output_axes.remove("y");
+        assert!(lower_with_invariants(
+            &g,
+            &wrong,
+            &BTreeSet::from(["y".into(), "bias".into(), "w".into()]),
+            &l
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn batched_reverse_mode_multiple_outputs_matmul_broadcast_and_finite_difference() {
+    use aixr_pipeline_runtime::vmap::{lower_vjp, VmapVjpSpec};
+    use tg::{Binary, FloatUnary, Op};
+    let source = tg::Graph {
+        version: 1,
+        inputs: vec![
+            input("x", &[3], tg::DType::F64),
+            input("w", &[3, 2], tg::DType::F64),
+            input("b", &[], tg::DType::F64),
+            input("unused", &[2], tg::DType::F64),
+        ],
+        nodes: vec![
+            node("dot", &["x", "w"], Op::FloatMatmul),
+            node("sum", &["dot", "b"], Op::FloatBinary { op: Binary::Add }),
+            node(
+                "act",
+                &["sum"],
+                Op::FloatUnary {
+                    op: FloatUnary::Tanh,
+                },
+            ),
+            node("sq", &["act", "act"], Op::FloatBinary { op: Binary::Mul }),
+            node(
+                "loss",
+                &["sq"],
+                Op::FloatReduce {
+                    op: tg::FloatReduce::Mean,
+                    axis: None,
+                },
+            ),
+        ],
+        outputs: vec!["act".into(), "loss".into()],
+    };
+    let l = tg::Limits::default();
+    let mut matches = 0;
+    let mut max_err = 0f64;
+    for batch in [0, 1, 3, 11, 23] {
+        let spec = VmapVjpSpec {
+            primal: VmapSpec {
+                batch,
+                input_axes: BTreeMap::from([
+                    ("x".into(), Some(-1)),
+                    ("w".into(), None),
+                    ("b".into(), None),
+                    ("unused".into(), None),
+                ]),
+                output_axes: BTreeMap::from([("act".into(), 0), ("loss".into(), 0)]),
+            },
+            cotangent_axes: BTreeMap::from([("act".into(), Some(0)), ("loss".into(), None)]),
+            gradient_axes: BTreeMap::from([
+                ("x".into(), -1),
+                ("w".into(), 0),
+                ("b".into(), 0),
+                ("unused".into(), 0),
+            ]),
+        };
+        let plan = lower_vjp(&source, &spec, &l).unwrap();
+        let x = (0..3 * batch)
+            .map(|i| ((i * 13 % 47) as f64 - 23.) / 30.)
+            .collect::<Vec<_>>();
+        let seeds = (0..2 * batch)
+            .map(|i| ((i * 31 % 29) as f64 - 14.) / 13.)
+            .collect::<Vec<_>>();
+        let w = [0.3, -0.7, 0.5, 0.4, -0.6, 0.2];
+        let bias = 0.19;
+        let c = 0.73;
+        let feed = BTreeMap::from([
+            ("x".into(), f64lit(&[3, batch], &x)),
+            ("w".into(), f64lit(&[3, 2], &w)),
+            ("b".into(), f64lit(&[], &[bias])),
+            ("unused".into(), f64lit(&[2], &[1., -2.])),
+            (
+                plan.cotangent_inputs["act"].clone(),
+                f64lit(&[batch, 2], &seeds),
+            ),
+            (plan.cotangent_inputs["loss"].clone(), f64lit(&[], &[c])),
+        ]);
+        let out = tg::execute_binary(&plan.vmapped.graph, &feed, &l).unwrap();
+        let gx = doubles(&out[&plan.gradient_outputs["x"]]);
+        let gw = doubles(&out[&plan.gradient_outputs["w"]]);
+        let gb = doubles(&out[&plan.gradient_outputs["b"]]);
+        assert_eq!(
+            doubles(&out[&plan.gradient_outputs["unused"]]),
+            vec![0.; 2 * batch]
+        );
+        let mut compare = |actual: f64, expected: f64, fd: f64| {
+            assert!((actual - expected).abs() < 2e-13, "{actual} != {expected}");
+            let delta = (actual - fd).abs();
+            assert!(delta < 2e-8, "finite diff {actual} != {fd}");
+            max_err = max_err.max(delta);
+            matches += 1;
+        };
+        for lane in 0..batch {
+            let mut xx = [x[lane], x[batch + lane], x[2 * batch + lane]];
+            let mut ww = w;
+            let ss = [seeds[lane * 2], seeds[lane * 2 + 1]];
+            let f = |xx: &[f64; 3], ww: &[f64; 6], b: f64| {
+                let a = [
+                    (xx[0] * ww[0] + xx[1] * ww[2] + xx[2] * ww[4] + b).tanh(),
+                    (xx[0] * ww[1] + xx[1] * ww[3] + xx[2] * ww[5] + b).tanh(),
+                ];
+                a[0] * ss[0] + a[1] * ss[1] + c * (a[0] * a[0] + a[1] * a[1]) / 2.
+            };
+            let a = [
+                (xx[0] * w[0] + xx[1] * w[2] + xx[2] * w[4] + bias).tanh(),
+                (xx[0] * w[1] + xx[1] * w[3] + xx[2] * w[5] + bias).tanh(),
+            ];
+            let d = [
+                (ss[0] + c * a[0]) * (1. - a[0] * a[0]),
+                (ss[1] + c * a[1]) * (1. - a[1] * a[1]),
+            ];
+            let h = 1e-6;
+            for i in 0..3 {
+                let old = xx[i];
+                xx[i] = old + h;
+                let fp = f(&xx, &w, bias);
+                xx[i] = old - h;
+                let fm = f(&xx, &w, bias);
+                xx[i] = old;
+                compare(
+                    gx[i * batch + lane],
+                    w[2 * i] * d[0] + w[2 * i + 1] * d[1],
+                    (fp - fm) / (2. * h),
+                );
+            }
+            for i in 0..6 {
+                let old = ww[i];
+                ww[i] = old + h;
+                let fp = f(&xx, &ww, bias);
+                ww[i] = old - h;
+                let fm = f(&xx, &ww, bias);
+                ww[i] = old;
+                compare(gw[lane * 6 + i], xx[i / 2] * d[i % 2], (fp - fm) / (2. * h));
+            }
+            compare(
+                gb[lane],
+                d[0] + d[1],
+                (f(&xx, &w, bias + h) - f(&xx, &w, bias - h)) / (2. * h),
+            );
+        }
+    }
+    println!("native reverse-mode {matches} independent analytic/finite-difference scalars, max absolute FD {max_err:e}");
+}
+
+#[test]
+fn reverse_gather_slice_select_scatter_adjoint_duplicate_indices() {
+    use aixr_pipeline_runtime::vmap::{lower_vjp, VmapVjpSpec};
+    use tg::Op;
+    let dt = tg::DType::F64;
+    let source = tg::Graph {
+        version: 1,
+        inputs: vec![
+            input("x", &[2, 5], dt),
+            input("ids", &[3], tg::DType::I64),
+            input("flag", &[2, 3], tg::DType::Bool),
+            input("bias", &[], dt),
+        ],
+        nodes: vec![
+            node("selected", &["x", "ids"], Op::GatherAxis { axis: 1 }),
+            node("gate", &["flag", "selected", "bias"], Op::Select),
+            node(
+                "tail",
+                &["x"],
+                Op::Slice {
+                    axis: 1,
+                    start: 1,
+                    end: 5,
+                    step: 2,
+                },
+            ),
+            node(
+                "sum",
+                &["tail"],
+                Op::FloatReduce {
+                    op: tg::FloatReduce::Sum,
+                    axis: None,
+                },
+            ),
+        ],
+        outputs: vec!["gate".into(), "sum".into()],
+    };
+    let l = tg::Limits::default();
+    let batch = 7;
+    let spec = VmapVjpSpec {
+        primal: VmapSpec {
+            batch,
+            input_axes: BTreeMap::from([
+                ("x".into(), Some(0)),
+                ("ids".into(), Some(0)),
+                ("flag".into(), Some(0)),
+                ("bias".into(), None),
+            ]),
+            output_axes: BTreeMap::from([("gate".into(), 0), ("sum".into(), 0)]),
+        },
+        cotangent_axes: BTreeMap::from([("gate".into(), Some(0)), ("sum".into(), Some(0))]),
+        gradient_axes: BTreeMap::from([("x".into(), 0), ("bias".into(), 0)]),
+    };
+    let p = lower_vjp(&source, &spec, &l).unwrap();
+    let ids = (0..batch)
+        .flat_map(|i| [i as i64 % 5, (i + 2) as i64 % 5, i as i64 % 5])
+        .collect::<Vec<_>>();
+    let flags = (0..batch * 6)
+        .map(|i| u8::from(i % 4 != 0))
+        .collect::<Vec<_>>();
+    let gy = (0..batch * 6)
+        .map(|i| (i as f64 - 16.) / 4.)
+        .collect::<Vec<_>>();
+    let gs = (0..batch).map(|i| i as f64 * 0.5).collect::<Vec<_>>();
+    let f = BTreeMap::from([
+        ("x".into(), f64lit(&[batch, 2, 5], &vec![2.; batch * 10])),
+        ("ids".into(), i64lit(&[batch, 3], &ids)),
+        (
+            "flag".into(),
+            tg::BinaryLiteral {
+                shape: vec![batch, 2, 3],
+                dtype: tg::DType::Bool,
+                bytes: flags.clone(),
+            },
+        ),
+        ("bias".into(), f64lit(&[], &[0.25])),
+        (
+            p.cotangent_inputs["gate"].clone(),
+            f64lit(&[batch, 2, 3], &gy),
+        ),
+        (p.cotangent_inputs["sum"].clone(), f64lit(&[batch], &gs)),
+    ]);
+    let out = tg::execute_binary(&p.vmapped.graph, &f, &l).unwrap();
+    let mut dx = vec![0.; batch * 10];
+    let mut db = vec![0.; batch];
+    for lane in 0..batch {
+        for row in 0..2 {
+            for col in 0..3 {
+                let i = lane * 6 + row * 3 + col;
+                if flags[i] != 0 {
+                    dx[lane * 10 + row * 5 + ids[lane * 3 + col] as usize] += gy[i];
+                } else {
+                    db[lane] += gy[i];
+                }
+            }
+            for col in [1, 3] {
+                dx[lane * 10 + row * 5 + col] += gs[lane];
+            }
+        }
+    }
+    assert_eq!(doubles(&out[&p.gradient_outputs["x"]]), dx);
+    assert_eq!(doubles(&out[&p.gradient_outputs["bias"]]), db);
+    println!("77 exact independent duplicated-index/slice/select gradients");
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires actual Vulkan adapter"]
+fn actual_native_vmap_reverse_f32_single_dispatch_graph() {
+    use aixr_pipeline_runtime::vmap::{lower_vjp, VmapVjpSpec};
+    use tg::{Binary, Op};
+    let dt = tg::DType::F32;
+    let source = tg::Graph {
+        version: 1,
+        inputs: vec![input("x", &[4], dt), input("w", &[4], dt)],
+        nodes: vec![
+            node("z", &["x", "w"], Op::FloatBinary { op: Binary::Mul }),
+            node("sq", &["z", "z"], Op::FloatBinary { op: Binary::Mul }),
+            node(
+                "y",
+                &["sq"],
+                Op::FloatReduce {
+                    op: tg::FloatReduce::Sum,
+                    axis: None,
+                },
+            ),
+        ],
+        outputs: vec!["y".into()],
+    };
+    let l = ProviderLimits::default();
+    let batch = 17;
+    let p = lower_vjp(
+        &source,
+        &VmapVjpSpec {
+            primal: VmapSpec {
+                batch,
+                input_axes: BTreeMap::from([("x".into(), Some(0)), ("w".into(), None)]),
+                output_axes: BTreeMap::from([("y".into(), 0)]),
+            },
+            cotangent_axes: BTreeMap::from([("y".into(), Some(0))]),
+            gradient_axes: BTreeMap::from([("x".into(), 0), ("w".into(), 0)]),
+        },
+        &l.graph,
+    )
+    .unwrap();
+    let f32lit = |shape: &[usize], v: &[f32]| tg::BinaryLiteral {
+        shape: shape.to_vec(),
+        dtype: dt,
+        bytes: v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+    };
+    let vals = |v: &tg::BinaryLiteral| {
+        v.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|x| f32::from_le_bytes(*x))
+            .collect::<Vec<_>>()
+    };
+    let x = (0..batch * 4)
+        .map(|i| i as f32 * 0.125 - 2.)
+        .collect::<Vec<_>>();
+    let w = [0.5, -0.75, 1., -2.];
+    let g = (0..batch).map(|i| i as f32 * 0.25 - 1.).collect::<Vec<_>>();
+    let raw = BTreeMap::from([
+        ("x".into(), f32lit(&[batch, 4], &x)),
+        ("w".into(), f32lit(&[4], &w)),
+        (p.cotangent_inputs["y"].clone(), f32lit(&[batch], &g)),
+    ]);
+    let expected = tg::execute_binary(&p.vmapped.graph, &raw, &l.graph).unwrap();
+    let gpu = aixr_vulkan::VulkanBackend::new(0, aixr_vulkan::AdapterPolicy::AnyVulkan).unwrap();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        assert_eq!(gpu.info().kind, aixr_vulkan::AdapterKind::SoftwareCpu);
+    }
+    let sess = Session::with_vulkan(l, gpu.clone());
+    let f = feeds(raw);
+    let compiled = sess
+        .compile(&p.vmapped.graph, Policy::StrictVulkan, &f)
+        .unwrap();
+    let result = sess
+        .execute(&compiled, &f, &tg::CancellationToken::new())
+        .unwrap();
+    // Native row reduction has a compensated workgroup accumulation order,
+    // distinct from the scalar CPU reduction. Compare primal using its
+    // numerical contract; dyadic gradient arithmetic remains exact.
+    let actual_primal = vals(&result.outputs[&p.vmapped.outputs["y"]]);
+    let cpu_primal = vals(&expected[&p.vmapped.outputs["y"]]);
+    let mut max_primal = 0f32;
+    for (a, b) in actual_primal.iter().zip(cpu_primal) {
+        let delta = (*a - b).abs();
+        max_primal = max_primal.max(delta);
+        assert!(
+            delta <= 2. * f32::EPSILON * b.abs().max(1.),
+            "native compensated primal {a} != {b}"
+        );
+    }
+    for key in p.gradient_outputs.values() {
+        assert_eq!(expected[key], result.outputs[key]);
+    }
+    let dx = vals(&result.outputs[&p.gradient_outputs["x"]]);
+    let dw = vals(&result.outputs[&p.gradient_outputs["w"]]);
+    for i in 0..x.len() {
+        assert_eq!(dx[i], 2. * g[i / 4] * x[i] * w[i % 4] * w[i % 4]);
+        assert_eq!(dw[i], 2. * g[i / 4] * x[i] * x[i] * w[i % 4]);
+    }
+    assert!(gpu.stats().dispatches > 0);
+    eprintln!("actual {:?}: 136 exact independent native reverse-mode values, 17 primal values max abs {max_primal:e}, {} dispatches, {} upload bytes",gpu.info().kind,gpu.stats().dispatches,gpu.stats().tensor_upload_bytes);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires actual Vulkan adapter"]
+fn actual_native_vmap_matrix_reverse_f32() {
+    use aixr_pipeline_runtime::vmap::{lower_vjp, VmapVjpSpec};
+    let dt = tg::DType::F32;
+    let source = tg::Graph {
+        version: 1,
+        inputs: vec![input("x", &[3], dt), input("w", &[3, 2], dt)],
+        nodes: vec![node("y", &["x", "w"], tg::Op::FloatMatmul)],
+        outputs: vec!["y".into()],
+    };
+    let l = ProviderLimits::default();
+    let batch = 19;
+    let plan = lower_vjp(
+        &source,
+        &VmapVjpSpec {
+            primal: VmapSpec {
+                batch,
+                input_axes: BTreeMap::from([("x".into(), Some(-1)), ("w".into(), None)]),
+                output_axes: BTreeMap::from([("y".into(), -1)]),
+            },
+            cotangent_axes: BTreeMap::from([("y".into(), Some(0))]),
+            gradient_axes: BTreeMap::from([("x".into(), 0), ("w".into(), -1)]),
+        },
+        &l.graph,
+    )
+    .unwrap();
+    let lit = |shape: &[usize], x: &[f32]| tg::BinaryLiteral {
+        shape: shape.to_vec(),
+        dtype: dt,
+        bytes: x.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    };
+    let vals = |v: &tg::BinaryLiteral| {
+        v.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect::<Vec<_>>()
+    };
+    let x = (0..3 * batch)
+        .map(|i| (i as f32 % 17. - 8.) / 8.)
+        .collect::<Vec<_>>();
+    let w = [0.25, -0.5, 1., 0.125, -0.75, 0.625];
+    let dy = (0..2 * batch)
+        .map(|i| (i as f32 % 11. - 5.) / 4.)
+        .collect::<Vec<_>>();
+    let raw = BTreeMap::from([
+        ("x".into(), lit(&[3, batch], &x)),
+        ("w".into(), lit(&[3, 2], &w)),
+        (plan.cotangent_inputs["y"].clone(), lit(&[batch, 2], &dy)),
+    ]);
+    let host = tg::execute_binary(&plan.vmapped.graph, &raw, &l.graph).unwrap();
+    let gpu = aixr_vulkan::VulkanBackend::new(0, aixr_vulkan::AdapterPolicy::AnyVulkan).unwrap();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        assert_eq!(gpu.info().kind, aixr_vulkan::AdapterKind::SoftwareCpu);
+    }
+    let sess = Session::with_vulkan(l, gpu.clone());
+    let f = feeds(raw);
+    let p = sess
+        .compile(&plan.vmapped.graph, Policy::StrictVulkan, &f)
+        .unwrap();
+    let native = sess.execute(&p, &f, &tg::CancellationToken::new()).unwrap();
+    assert_eq!(native.outputs, host);
+    let got = vals(&native.outputs[&plan.vmapped.outputs["y"]]);
+    let dx = vals(&native.outputs[&plan.gradient_outputs["x"]]);
+    let dw = vals(&native.outputs[&plan.gradient_outputs["w"]]);
+    for lane in 0..batch {
+        for c in 0..2 {
+            let y = (0..3)
+                .map(|k| x[k * batch + lane] * w[k * 2 + c])
+                .sum::<f32>();
+            assert_eq!(got[c * batch + lane], y);
+        }
+        for k in 0..3 {
+            assert_eq!(
+                dx[lane * 3 + k],
+                dy[lane * 2] * w[k * 2] + dy[lane * 2 + 1] * w[k * 2 + 1]
+            );
+            for c in 0..2 {
+                assert_eq!(
+                    dw[(k * 2 + c) * batch + lane],
+                    x[k * batch + lane] * dy[lane * 2 + c]
+                );
+            }
+        }
+    }
+    println!(
+        "{:?}: 209 exact independent native matrix VJP/primal scalars, {} dispatches",
+        gpu.info().kind,
+        gpu.stats().dispatches
+    );
+}

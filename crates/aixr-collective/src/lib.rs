@@ -5,6 +5,11 @@
 //! values from a previous generation. No network, GPU, process transport
 //! or distributed performance claim is made by this implementation.
 mod compute;
+mod expert;
+pub use expert::{
+    execute_expert_parallel, ExpertLimits, ExpertOutput, ExpertPlacement, ExpertRankInput,
+    ExpertRankStats, ExpertReplica, ExpertRoute, ExpertWeights, RoutedExpert,
+};
 mod loopback;
 mod point_to_point;
 use aixr_core::Tensor;

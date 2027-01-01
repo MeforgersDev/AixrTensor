@@ -418,6 +418,7 @@ impl DevicePool {
         {
             s.usage.add_cached(size, entry.kind);
             s.usage.recycled = s.usage.recycled.saturating_add(1);
+            entry.allocation.mark_cached();
             s.entries.push(entry);
             return;
         }
@@ -462,6 +463,10 @@ impl DeviceLease {
         }
     }
     fn new(pool: &Arc<DevicePool>, entry: Entry, generation: u64) -> Self {
+        entry.allocation.mark_checkout(match entry.kind {
+            DeviceKind::Tensor => "tensor-lease",
+            DeviceKind::Parameter => "parameter-lease",
+        });
         Self {
             pool: Arc::downgrade(pool),
             entry: Some(entry),

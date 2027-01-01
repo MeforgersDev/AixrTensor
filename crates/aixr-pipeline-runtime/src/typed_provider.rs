@@ -165,6 +165,9 @@ impl CompiledPlan {
             })
             .collect()
     }
+    pub fn source_graph(&self) -> &tg::Graph {
+        &self.source
+    }
     pub fn policy(&self) -> Policy {
         self.policy
     }
@@ -1028,3 +1031,6 @@ impl Session {
         }
     }
 }
+
+mod artifact;
+pub use artifact::ArtifactLimits;

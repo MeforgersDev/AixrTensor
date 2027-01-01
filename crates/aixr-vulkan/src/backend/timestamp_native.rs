@@ -32,7 +32,7 @@ pub struct TimestampObservation {
     pub host_submit_wait_ns: u64,
     pub payload_bytes: u64,
 }
-fn elapsed_ticks(start: u64, end: u64, bits: u32) -> Result<(u64, u64, u64)> {
+pub(super) fn elapsed_ticks(start: u64, end: u64, bits: u32) -> Result<(u64, u64, u64)> {
     let mask = match bits {
         1..=63 => (1u64 << bits) - 1,
         64 => u64::MAX,

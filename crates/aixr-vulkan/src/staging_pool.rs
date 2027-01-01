@@ -252,6 +252,7 @@ impl StagingPool {
                 s.usage.cached_allocations -= 1;
                 s.usage.hits = s.usage.hits.saturating_add(1);
                 s.usage.checkout(size);
+                entry.allocation.mark_checkout("staging-lease");
                 return Ok(StagingLease {
                     pool: self.clone(),
                     allocation: Some(entry.allocation),
@@ -273,6 +274,7 @@ impl StagingPool {
         };
         match allocation {
             Ok(allocation) => {
+                allocation.mark_checkout("staging-lease");
                 let mut s = self.lock();
                 s.usage.new_allocations = s.usage.new_allocations.saturating_add(1);
                 s.usage.checkout(allocation.allocation_bytes);
@@ -322,6 +324,7 @@ impl StagingPool {
                 .peak_cached_allocations
                 .max(s.usage.cached_allocations);
             s.usage.recycled = s.usage.recycled.saturating_add(1);
+            allocation.mark_cached();
             s.entries.push(Entry { usage, allocation });
             return;
         }

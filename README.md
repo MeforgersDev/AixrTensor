@@ -254,6 +254,10 @@ and the [separate expanded source audit](docs/competitive-audit/expanded-qualifi
 The original bounded weighted index is 1,116/1,354 (82.4%);
 physical hardware and broader competitor scope remain independent.
 
+## W20 actual native execution
+
+W20 verifies actual pretrained model files, seven additional IQ formats, real vocabulary and chat framing, hybrid recurrent/attention state, continuous ragged inference, native expert placement, native typed F32 Vulkan and reverse-mode transformations, durable chunked storage and tuning, device profiling and independent Vulkan/ABI ownership. See [W20 milestone](docs/MILESTONE_20.md) and [expanded qualification](docs/competitive-audit/expanded-qualification-w20.json). Original initial-open weighted index: 1184/1,354 (87.4%); physical qualification remains separate.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

@@ -8,6 +8,7 @@
 //! before publication. Host address alignment is verified at checkout; these
 //! buffers are not GPU allocations, pinned memory, or hardware DMA guarantees.
 mod buffer;
+pub mod chunked;
 mod event;
 mod pool;
 pub mod tier;

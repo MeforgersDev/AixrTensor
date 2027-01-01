@@ -89,7 +89,7 @@ impl Allocation {
                 }
                 (*memory_type_index,t.property_flags)
             } else { (index, flags) };
-            let mut reservation=ctx.ledger.reserve(Category::Tensor,requirements.size)?;
+            let mut reservation=ctx.ledger.reserve_at(Category::Tensor,requirements.size,"special-buffer",index,ctx.memory.memory_types[index as usize].heap_index)?;
             let mut dedicated=vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
             let mut address=vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             #[cfg(target_os="linux")]
@@ -108,7 +108,7 @@ impl Allocation {
                     info=info.push_next(&mut import);
                 }
             }
-            let memory=unsafe { ctx.device.allocate_memory(&info,None) }.map_err(|e| Error::vk("vkAllocateMemory special",e))?;
+            let memory=unsafe { ctx.allocate_memory(&info,Category::Tensor) }.map_err(|e| Error::vk("vkAllocateMemory special",e))?;
             // On success Vulkan owns an imported FD, even if binding fails.
             // In all other paths Rust retains and closes it normally.
             #[cfg(target_os="linux")]
@@ -144,7 +144,9 @@ impl Allocation {
                 allocation_bytes: requirements.size,
                 flags,
                 backing: Backing::Dedicated(reservation),
-            },
+                attribution: None,
+            }
+            .register_resource("special-buffer")?,
             memory_type_index,
         })
     }

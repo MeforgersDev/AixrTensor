@@ -1,12 +1,12 @@
-//! Explicit, process-local correctness-gated resident kernel tuning.
-//! Profiles are not portable hardware claims or persistent cache artifacts.
+//! Explicit correctness-gated resident kernel tuning.
+//! In-memory profiles are not portable hardware claims.
 //! All candidates execute on the same retained payload and caller data,
 //! preallocated output, strict native rounding. A hit never runs trials.
 use crate::{CpuCapabilities, CpuError, ResidentAlgorithm, ResidentRhs, ResolvedKernel, Result};
 use aixr_core::DType;
 use std::{collections::VecDeque, ops::Range, time::Instant};
 
-const CANDIDATES: [ResidentAlgorithm; 6] = [
+pub(crate) const CANDIDATES: [ResidentAlgorithm; 6] = [
     ResidentAlgorithm::SingleRow,
     ResidentAlgorithm::MultiRow,
     ResidentAlgorithm::Blocked { block_k: 32 },
@@ -181,13 +181,13 @@ impl ResidentTuner {
     }
 
     /// Explicitly drop cached timing records when caller changes thermal,
-    /// affinity, thread placement or other host conditions. No disk import.
+    /// affinity, thread placement or other host conditions.
     pub fn invalidate(&mut self) {
         self.entries.clear();
         self.capabilities = CpuCapabilities::detect();
     }
 
-    fn key(
+    pub(crate) fn key(
         &self,
         rhs: &ResidentRhs,
         m: usize,
@@ -304,6 +304,7 @@ impl ResidentTuner {
         }
         rhs.reference_tile(m, left, tile.clone(), &mut expected, &mut cancelled)?;
         for &algorithm in &CANDIDATES {
+            out.fill(0xa5);
             rhs.multiply_tile_algorithm(
                 m,
                 left,
@@ -331,6 +332,7 @@ impl ResidentTuner {
         // first/last warm-cache advantage for a given candidate.
         for _ in 0..self.config.warmups {
             for &algorithm in &CANDIDATES {
+                out.fill(0xa5);
                 rhs.multiply_tile_algorithm(
                     m,
                     left,
@@ -347,6 +349,7 @@ impl ResidentTuner {
                 if cancelled() {
                     return Err(CpuError::Cancelled);
                 }
+                out.fill(0xa5);
                 let start = Instant::now();
                 std::hint::black_box(rhs.multiply_tile_algorithm(
                     m,

@@ -1,6 +1,6 @@
 //! Opt-in, synchronized same-physical-device cross-logical-device exchange.
 //! The Linux opaque FD is process-owned until Vulkan imports it. No host-copy
-//! emulation or raw handle supplied by an arbitrary foreign caller is admitted.
+//! emulation; the separate opt-in foreign bridge requires an explicit unsafe contract.
 use super::VulkanBackend;
 use crate::{
     instance::AdapterKind,
@@ -93,8 +93,12 @@ impl VulkanBackend {
     /// extract an unchecked raw GPU address; address dispatch below binds
     /// the address only while retaining its owning memory lease.
     pub fn upload_addressable(&self, values: &[f32]) -> Result<AddressableBuffer> {
-        let (buffer, _) = self.special_buffer(values.len(), SpecialMemory::Address)?;
-        self.upload_values(&buffer, values)?;
+        let output = self.empty_addressable(values.len())?;
+        self.upload_values(&output.buffer, values)?;
+        Ok(output)
+    }
+    pub(super) fn empty_addressable(&self, len: usize) -> Result<AddressableBuffer> {
+        let (buffer, _) = self.special_buffer(len, SpecialMemory::Address)?;
         let instance = self
             .ctx
             .instance
@@ -350,5 +354,151 @@ impl VulkanBackend {
         };
         self.upload_values(&buffer, values)?;
         Ok((buffer, report))
+    }
+}
+
+/// Exchange metadata is intentionally separate from a DLPack raw data
+/// pointer. Only exact storage+transfer, dedicated OPAQUE_FD allocations
+/// with a completed producer fence are accepted. This is an unsafe native
+/// Vulkan bridge, not a generic external pointer or stream reinterpretation.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForeignVulkanMemory {
+    pub adapter_uuid: [u8; 16],
+    pub driver_uuid: [u8; 16],
+    pub elements: usize,
+    pub allocation_bytes: u64,
+    pub memory_type_index: u32,
+    pub handle_type: vk::ExternalMemoryHandleTypeFlags,
+    pub usage: vk::BufferUsageFlags,
+    pub dedicated: bool,
+    pub producer_fence_completed: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForeignVulkanImportReport {
+    pub descriptor: ForeignVulkanMemory,
+    pub destination_session: u64,
+    pub destination_acquire_submissions: u64,
+    pub host_staged_copy_bytes: u64,
+    pub native_handle_imported: bool,
+    pub adapter_kind: AdapterKind,
+}
+
+#[cfg(target_os = "linux")]
+impl ExternalMemoryTicket {
+    /// Producer queue ownership has been released and the actual native
+    /// fence already completed during ticket creation.
+    pub fn foreign_descriptor(&self) -> ForeignVulkanMemory {
+        ForeignVulkanMemory {
+            adapter_uuid: self.source.allocation.ctx.info.uuid,
+            driver_uuid: self.driver_uuid,
+            elements: self.source.len(),
+            allocation_bytes: self.source.allocation_bytes(),
+            memory_type_index: self.memory_type_index,
+            handle_type: vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+            usage: SPECIAL_USAGE,
+            dedicated: true,
+            producer_fence_completed: true,
+        }
+    }
+
+    /// Consume an opaque FD into a compatible independent Vulkan runtime.
+    /// The source allocation remains retained throughout the callback.
+    /// No host payload is produced by this operation.
+    ///
+    /// # Safety
+    /// Consumer must import the FD into a dedicated VkDeviceMemory binding,
+    /// with exactly the specified usage, adapter, driver and allocation.
+    /// It must acquire ownership from VK_QUEUE_FAMILY_EXTERNAL, perform
+    /// native work and ensure all work and allocation users have completed
+    /// and released their resources before returning (including on failure
+    /// or unwind). The FD must be relinquished to Vulkan only after
+    /// successful vkAllocateMemory, otherwise it remains owned by Rust.
+    /// Consumer must not retain pointers or allocation leases beyond scope.
+    pub unsafe fn with_foreign_opaque_fd<T>(
+        self,
+        consumer_adapter_uuid: [u8; 16],
+        consumer_driver_uuid: [u8; 16],
+        consume: impl FnOnce(OwnedFd, ForeignVulkanMemory) -> Result<T>,
+    ) -> Result<T> {
+        let desc = self.foreign_descriptor();
+        if desc.adapter_uuid != consumer_adapter_uuid || desc.driver_uuid != consumer_driver_uuid {
+            return Err(Error::ForeignBuffer);
+        }
+        let result = consume(self.fd, desc);
+        // Retain exporter even while the independently created native
+        // device imports and submits; no payload copy or premature free.
+        drop(self.source);
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl VulkanBackend {
+    pub fn native_driver_uuid(&self) -> Result<[u8; 16]> {
+        driver_uuid(&self.ctx)
+    }
+
+    /// Adopt an independently exported dedicated opaque FD after an actual
+    /// producer external queue-family release and completed fence. The
+    /// driver consumes the FD exactly on successful import; native acquire
+    /// completes before the resident buffer can participate in operations.
+    /// Unsupported handle types and mismatched geometry are not reinterpreted
+    /// or copied by the host.
+    ///
+    /// # Safety
+    /// Caller guarantees that descriptor metadata describes the actual
+    /// VkDeviceMemory behind this FD, the producer really submitted the
+    /// external release and waited for completion, and producer resources
+    /// stay alive through this call. The producer relinquishes access to
+    /// the shared payload. This is not proof of synchronization merely
+    /// from an untrusted boolean: these premises are a foreign API contract.
+    pub unsafe fn import_foreign_opaque_fd(
+        &self,
+        fd: OwnedFd,
+        descriptor: ForeignVulkanMemory,
+    ) -> Result<(GpuBuffer, ForeignVulkanImportReport)> {
+        self.check_health()?;
+        if descriptor.handle_type != vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+            || descriptor.usage != SPECIAL_USAGE
+            || !descriptor.dedicated
+            || !descriptor.producer_fence_completed
+        {
+            return Err(Error::TransferPathMismatch);
+        }
+        if descriptor.adapter_uuid != self.info().uuid
+            || descriptor.driver_uuid != self.native_driver_uuid()?
+        {
+            return Err(Error::ForeignBuffer);
+        }
+        let cap = self.native_memory_capabilities()?;
+        if !cap.opaque_fd_importable {
+            return Err(Error::Unsupported(
+                "foreign opaque FD import unsupported".into(),
+            ));
+        }
+        let (buffer, _) = self.special_buffer(
+            descriptor.elements,
+            SpecialMemory::ImportFd {
+                fd,
+                memory_type_index: descriptor.memory_type_index,
+                allocation_bytes: descriptor.allocation_bytes,
+            },
+        )?;
+        let duration = ownership_barrier(&self.ctx, buffer.allocation.buffer, false)?;
+        self.stats.completed(duration);
+        Ok((
+            buffer,
+            ForeignVulkanImportReport {
+                descriptor,
+                destination_session: self.session_id(),
+                destination_acquire_submissions: 1,
+                host_staged_copy_bytes: 0,
+                native_handle_imported: true,
+                adapter_kind: self.info().kind,
+            },
+        ))
     }
 }

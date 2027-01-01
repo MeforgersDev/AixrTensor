@@ -237,9 +237,13 @@ impl Allocation {
         {
             // Global ledger pressure cannot be fixed by trying another heap:
             // preserve that error rather than issuing speculative allocations.
-            let mut reservation = ctx
-                .ledger
-                .reserve(Category::Tensor, plan.requirement_bytes)?;
+            let mut reservation = ctx.ledger.reserve_at(
+                Category::Tensor,
+                plan.requirement_bytes,
+                "ranked-buffer",
+                c.memory_type_index,
+                ctx.memory.memory_types[c.memory_type_index as usize].heap_index,
+            )?;
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(resource.buffer);
             let mut allocate = vk::MemoryAllocateInfo::default()
                 .allocation_size(plan.requirement_bytes)
@@ -247,7 +251,7 @@ impl Allocation {
             if plan.driver_requires_dedicated || plan.driver_prefers_dedicated {
                 allocate = allocate.push_next(&mut dedicated);
             }
-            let memory = match unsafe { ctx.device.allocate_memory(&allocate, None) } {
+            let memory = match unsafe { ctx.allocate_memory(&allocate, Category::Tensor) } {
                 Ok(v) => v,
                 Err(e) if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
                     last_error = Some(Error::vk("vkAllocateMemory ranked", e));
@@ -288,7 +292,9 @@ impl Allocation {
                     allocation_bytes,
                     flags,
                     backing: Backing::Dedicated(reservation),
-                },
+                    attribution: None,
+                }
+                .register_resource("ranked-buffer")?,
                 RankedAllocationReport {
                     plan,
                     attempts: report,

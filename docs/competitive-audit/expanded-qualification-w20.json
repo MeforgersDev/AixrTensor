@@ -1,0 +1,366 @@
+{
+  "scope": "Separate extended source-inspection index; excludes overlapping rows from new totals. No changes to frozen W15 150 rows and 1354 baseline-open points. Common mathematical, implementation and physical hardware gates are graded separately; this is not exhaustive competitor equivalence or measured person-hours.",
+  "baseline": "0be0825eabaac7ba0643b659b752cfea257c2274",
+  "status_definitions": {
+    "OPEN": "No accepted native gate",
+    "PARTIAL": "Verified bounded subset, full new criterion still open, zero credit",
+    "COMPLETE_BOUNDED": "All stated bounded new acceptance verified in listed evidence; other physical or general extensions not inferred"
+  },
+  "duplicate_cross_links": [
+    {
+      "proposal": "PVD03",
+      "canonical": "X04",
+      "additional_acceptance": "sectioned symbol relocation and registered backend revalidation",
+      "evidence": "docs/W19_PROVIDER_NEW_GAPS.json"
+    },
+    {
+      "proposal": "NX-COMP-06",
+      "canonical": "X02",
+      "additional_acceptance": "externally lowered callable and tuple-output gradient signatures, not independent points",
+      "evidence": "docs/W19_COMPILER_EXPANDED_GAPS.md"
+    },
+    {
+      "proposal": "GPU model graph capture/replay",
+      "canonical": "X05",
+      "additional_acceptance": "whole decoder stable shape and recapture; no double count",
+      "evidence": "docs/W19_NATIVE_MODEL_TRAINING.md"
+    }
+  ],
+  "entries": [
+    {
+      "id": "X01",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability": "Native graph-wide vectorizing transform (vmap) with mapped/unmapped axes and primitive batching rules",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_TRANSFORMS_AND_ARTIFACTS.md"
+    },
+    {
+      "id": "X02",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Registered custom differentiation and batching rules for user-defined native primitives",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_TRANSFORMS_AND_ARTIFACTS.md"
+    },
+    {
+      "id": "X03",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Optional functional per-lane error values in transformed/batched graphs",
+      "status": "OPEN",
+      "evidence": "docs/competitive-audit/expansion-w19.json"
+    },
+    {
+      "id": "X04",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability": "Portable versioned compiled artifact with capability/signature/effect metadata and independent load validation",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_TRANSFORMS_AND_ARTIFACTS.md"
+    },
+    {
+      "id": "X05",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Native recorded command replay with late-bound tensor bindings",
+      "status": "PARTIAL",
+      "evidence": "docs/W20_NATIVE_DEVICE.md — actual recorded address replay; general graph/decoder capture remains open"
+    },
+    {
+      "id": "X06",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Persistent measured tuning-result cache with implementation+device+environment invalidation",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_PERSISTENT_TUNING.md"
+    },
+    {
+      "id": "X07",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Native dynamic kernel specialization lifecycle and content-addressed executable reuse",
+      "status": "OPEN",
+      "evidence": "docs/competitive-audit/expansion-w19.json"
+    },
+    {
+      "id": "X08",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Native operation-level device timestamp/correlation profiling",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_DEVICE.md"
+    },
+    {
+      "id": "X09",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability": "Continuous native ragged batching including chunked prefill and mixed decode",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_CONTINUOUS_NATIVE.md"
+    },
+    {
+      "id": "X10",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Pressure-aware request preemption, resume and actual KV pool admission",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_CONTINUOUS_NATIVE.md"
+    },
+    {
+      "id": "X11",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Partially materialized prefix cache blocks and eviction policy observability",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_CONTINUOUS_NATIVE.md"
+    },
+    {
+      "id": "X12",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Chunked out-of-core multidimensional array storage with index-space transforms",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_CHUNKED_STORAGE.md"
+    },
+    {
+      "id": "X13",
+      "priority": "P2",
+      "relative_effort_points": 20,
+      "capability": "Transactional multi-chunk storage commit/abort with generation conflict checks",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_CHUNKED_STORAGE.md"
+    },
+    {
+      "id": "X14",
+      "priority": "P2",
+      "relative_effort_points": 8,
+      "capability": "Resizable sparse chunk metadata and bounded storage statistics",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_CHUNKED_STORAGE.md"
+    },
+    {
+      "id": "PVD01",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Native versioned dynamically registered execution provider ABI",
+      "status": "OPEN",
+      "evidence": "docs/W19_PROVIDER_NEW_GAPS.json"
+    },
+    {
+      "id": "PVD02",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Provider-preferred layout transformation and second capability pass",
+      "status": "OPEN",
+      "evidence": "docs/W19_PROVIDER_NEW_GAPS.json"
+    },
+    {
+      "id": "PVD04",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Non-blocking live device telemetry and explicit provider release/recreate lifecycle",
+      "status": "OPEN",
+      "evidence": "docs/W19_PROVIDER_NEW_GAPS.json"
+    },
+    {
+      "id": "PVD05",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Nested same-axis memory blocking and native quantized ancillary buffer sections",
+      "status": "OPEN",
+      "evidence": "docs/W19_PROVIDER_NEW_GAPS.json"
+    },
+    {
+      "id": "NX-COMP-01",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability": "Shared parameter-only module extraction with native preparation and versioned snapshots",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "crates/aixr-opt/PARAMETER_STAGE.md"
+    },
+    {
+      "id": "NX-COMP-02",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Transactional dialect legalizer across callable/nested region signatures",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_DIALECT_LEGALIZATION.md"
+    },
+    {
+      "id": "NX-COMP-03",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Automated global bufferization with conflict-sensitive in-place/out-of-place copies",
+      "status": "OPEN",
+      "evidence": "docs/W19_COMPILER_EXPANDED_GAPS.md"
+    },
+    {
+      "id": "NX-COMP-04",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Cycle-safe multi-block alternative strategy search with unresolved interior holes",
+      "status": "OPEN",
+      "evidence": "docs/W19_COMPILER_EXPANDED_GAPS.md"
+    },
+    {
+      "id": "NX-COMP-05",
+      "priority": "P2",
+      "relative_effort_points": 20,
+      "capability": "Interprocedural mutable effect summaries and call-context MemorySSA",
+      "status": "OPEN",
+      "evidence": "docs/W19_COMPILER_EXPANDED_GAPS.md"
+    },
+    {
+      "id": "W19-MEM01",
+      "priority": "P1",
+      "relative_effort_points": 3,
+      "capability": "Actual native transfer timestamp query (bounded transfer scope, not general compute profiling)",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W19_DEVICE_RESOURCES.md"
+    },
+    {
+      "id": "W19-MEM02",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Named allocation attribution and leak/release inventory",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_DEVICE.md"
+    },
+    {
+      "id": "W19-MEM03",
+      "priority": "P2",
+      "relative_effort_points": 8,
+      "capability": "Native driver allocation priority policy",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_DEVICE.md"
+    },
+    {
+      "id": "W19-MEM04",
+      "priority": "P1",
+      "relative_effort_points": 3,
+      "capability": "Standalone zero-backing virtual offset allocator",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W19_VIRTUAL_BLOCK.md"
+    },
+    {
+      "id": "W19-MEM05",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Persisted native driver pipeline-cache binary separate from generated kernel artifacts",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_DEVICE.md"
+    },
+    {
+      "id": "ABI-X01",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Retained writable foreign backing and dynamic rebind with alias versions",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_ABI_PORTS.md"
+    },
+    {
+      "id": "ABI-X02",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Native async port binding of managed inputs/preallocated outputs",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_ABI_PORTS.md"
+    },
+    {
+      "id": "ABI-X03",
+      "priority": "P2",
+      "relative_effort_points": 8,
+      "capability": "Typed mixed-argument native callable ABI",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_ABI_PORTS.md"
+    },
+    {
+      "id": "ABI-X04",
+      "priority": "P2",
+      "relative_effort_points": 8,
+      "capability": "Callback-scoped temporary read-only native descriptor loans",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_ABI_PORTS.md"
+    },
+    {
+      "id": "ABI-X05",
+      "priority": "P2",
+      "relative_effort_points": 3,
+      "capability": "Plugin instance unload/reload epoch and stale handle rejection",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_ABI_PORTS.md"
+    },
+    {
+      "id": "MX01",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Native multimodal prompt projector and media embeddings",
+      "status": "OPEN",
+      "evidence": "docs/W19_MODEL_GAPS.md"
+    },
+    {
+      "id": "MX02",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Hybrid recurrent and attention-sequence state ownership",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_HYBRID_STATE.md"
+    },
+    {
+      "id": "MX03",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Cross-layer architecture-declared KV alias/reuse",
+      "status": "OPEN",
+      "evidence": "docs/W19_MODEL_GAPS.md"
+    },
+    {
+      "id": "MX04",
+      "priority": "P2",
+      "relative_effort_points": 20,
+      "capability": "Learned next-N multi-token predictor trunk/heads",
+      "status": "OPEN",
+      "evidence": "docs/W19_MODEL_GAPS.md"
+    },
+    {
+      "id": "MX05",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Bounded native canonical chat-template formatting",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_NATIVE_CHAT.md"
+    },
+    {
+      "id": "MX06",
+      "priority": "P2",
+      "relative_effort_points": 20,
+      "capability": "Expert-local placement and native token route scatter/gather",
+      "status": "COMPLETE_BOUNDED",
+      "evidence": "docs/W20_EXPERT_RANKS.md"
+    },
+    {
+      "id": "GPU-X01",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Native request-scoped multi-adapter LRU and standard GGUF/PEFT import",
+      "status": "OPEN",
+      "evidence": "docs/W19_NATIVE_MODEL_TRAINING.md"
+    },
+    {
+      "id": "GPU-X02",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Accelerator mixed-precision optimizer and explicit state migration",
+      "status": "OPEN",
+      "evidence": "docs/W19_NATIVE_MODEL_TRAINING.md"
+    }
+  ],
+  "total_rows": 41,
+  "total_relative_effort_points": 553,
+  "completed_rows": 26,
+  "completed_relative_effort_points": 313,
+  "remaining_rows": 15,
+  "remaining_relative_effort_points": 240,
+  "previous": "docs/competitive-audit/expanded-qualification-w19.json"
+}

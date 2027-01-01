@@ -18,6 +18,7 @@ pub(crate) struct Allocation {
     pub(crate) allocation_bytes: vk::DeviceSize,
     flags: vk::MemoryPropertyFlags,
     backing: Backing,
+    attribution: Option<crate::ledger::ResourceToken>,
 }
 
 enum Backing {
@@ -93,7 +94,13 @@ impl Allocation {
                 }
             }
             let allocate_dedicated = || {
-                let reservation = ctx.ledger.reserve(category, requirements.size)?;
+                let reservation = ctx.ledger.reserve_at(
+                    category,
+                    requirements.size,
+                    "dedicated-buffer",
+                    memory_type_index,
+                    ctx.memory.memory_types[memory_type_index as usize].heap_index,
+                )?;
                 let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
                 let mut allocate_info = vk::MemoryAllocateInfo::default()
                     .allocation_size(requirements.size)
@@ -101,7 +108,7 @@ impl Allocation {
                 if requires_dedicated || prefers_dedicated {
                     allocate_info = allocate_info.push_next(&mut dedicated_info);
                 }
-                let memory = unsafe { ctx.device.allocate_memory(&allocate_info, None) }
+                let memory = unsafe { ctx.allocate_memory(&allocate_info, category) }
                     .map_err(|e| Error::vk("vkAllocateMemory", e))?;
                 Ok((memory, reservation))
             };
@@ -159,7 +166,7 @@ impl Allocation {
             Backing::Dedicated(_) => requirements.size,
             Backing::Shared(lease) => lease.reserved_bytes(),
         };
-        Ok(Self {
+        Self {
             ctx,
             buffer,
             memory,
@@ -167,9 +174,35 @@ impl Allocation {
             allocation_bytes,
             flags,
             backing,
-        })
+            attribution: None,
+        }
+        .register_resource("native-buffer")
     }
 
+    fn register_resource(mut self, name: &'static str) -> Result<Self> {
+        let (id, offset) = match &self.backing {
+            Backing::Dedicated(r) => (r.id(), 0),
+            Backing::Shared(r) => (r.backing_id(), r.offset()),
+        };
+        self.attribution = Some(self.ctx.ledger.register_resource(
+            id,
+            offset,
+            self.bytes,
+            self.allocation_bytes,
+            name,
+        )?);
+        Ok(self)
+    }
+    pub(crate) fn mark_checkout(&self, name: &'static str) {
+        if let Some(r) = &self.attribution {
+            r.checkout(name)
+        }
+    }
+    pub(crate) fn mark_cached(&self) {
+        if let Some(r) = &self.attribution {
+            r.cache()
+        }
+    }
     #[cfg(test)]
     pub(crate) fn memory_binding(&self) -> (vk::DeviceMemory, vk::DeviceSize) {
         match &self.backing {
@@ -409,6 +442,11 @@ impl Drop for Allocation {
         } else if let Backing::Dedicated(reservation) = &mut self.backing {
             reservation.retain();
         }
+        if let Some(mut r) = self.attribution.take() {
+            if !self.ctx.may_destroy() {
+                r.retain();
+            }
+        }
         // Backing::Shared drops the unique range lease after VkBuffer
         // destruction. The block remains alive while any other lease does.
     }
@@ -447,6 +485,22 @@ impl GpuBuffer {
     }
     /// Vulkan memory requirement size including driver padding. For shared
     /// suballocation this is the range size, not the backing block size.
+    pub fn allocation_attribution(&self) -> crate::ResourceAttribution {
+        self.allocation
+            .attribution
+            .as_ref()
+            .expect("registered native resource")
+            .info()
+    }
+    /// Rename current native checkout metadata, shared by aliases. Recycled
+    /// backing clears this label and advances its checkout generation.
+    pub fn name_allocation(&self, name: &str) -> Result<()> {
+        self.allocation
+            .attribution
+            .as_ref()
+            .expect("registered native resource")
+            .rename(name)
+    }
     pub fn allocation_bytes(&self) -> u64 {
         self.allocation.allocation_bytes
     }

@@ -74,6 +74,14 @@ impl Tokenizer {
         bytes: &[u8],
         work: &mut Work,
     ) -> Result<Option<(usize, TokenId)>> {
+        self.special_match_where(bytes, work, |_| true)
+    }
+    pub(crate) fn special_match_where(
+        &self,
+        bytes: &[u8],
+        work: &mut Work,
+        accepts: impl Fn(TokenId) -> bool,
+    ) -> Result<Option<(usize, TokenId)>> {
         let mut node = 0;
         let mut found = None;
         for (i, &b) in bytes.iter().enumerate() {
@@ -82,7 +90,7 @@ impl Tokenizer {
                 break;
             };
             node = next;
-            if let Some(id) = self.specials[node].terminal {
+            if let Some(id) = self.specials[node].terminal.filter(|&id| accepts(id)) {
                 found = Some((i + 1, id));
             }
             if self.specials[node].edges.is_empty() {

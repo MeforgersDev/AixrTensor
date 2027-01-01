@@ -104,6 +104,7 @@ struct Bindings {
     image: vk::Image,
     memory: vk::DeviceMemory,
     reservation: Option<Reservation>,
+    attribution: Vec<crate::ledger::ResourceToken>,
 }
 impl Bindings {
     fn new(ctx: Arc<Context>) -> Self {
@@ -114,6 +115,7 @@ impl Bindings {
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             reservation: None,
+            attribution: Vec::new(),
         }
     }
 }
@@ -122,6 +124,9 @@ impl Drop for Bindings {
         if !self.ctx.may_destroy() {
             if let Some(reservation) = self.reservation.as_mut() {
                 reservation.retain();
+            }
+            for r in &mut self.attribution {
+                r.retain();
             }
             return;
         }
@@ -139,6 +144,7 @@ impl Drop for Bindings {
                 self.ctx.device.free_memory(self.memory, None);
             }
         }
+        self.attribution.clear();
     }
 }
 
@@ -292,13 +298,19 @@ impl VulkanBackend {
                 maximum: actual_heap,
             });
         }
-        bindings.reservation = Some(ctx.ledger.reserve(Category::Tensor, allocation_bytes)?);
+        bindings.reservation = Some(ctx.ledger.reserve_at(
+            Category::Tensor,
+            allocation_bytes,
+            "mixed-image-buffer",
+            memory_index as u32,
+            memory_type.heap_index,
+        )?);
         bindings.memory = unsafe {
-            ctx.device.allocate_memory(
+            ctx.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(allocation_bytes)
                     .memory_type_index(memory_index as u32),
-                None,
+                Category::Tensor,
             )
         }
         .map_err(|e| Error::vk("vkAllocateMemory mixed resource", e))?;
@@ -318,6 +330,24 @@ impl VulkanBackend {
             .as_mut()
             .expect("reservation established")
             .commit();
+        let backing_id = bindings
+            .reservation
+            .as_ref()
+            .expect("reservation established")
+            .id();
+        for (idx, name) in ["mixed-source", "mixed-image", "mixed-destination"]
+            .into_iter()
+            .enumerate()
+        {
+            let r = ranges[idx];
+            bindings.attribution.push(ctx.ledger.register_resource(
+                backing_id,
+                r.offset,
+                r.requirement_bytes,
+                r.requirement_bytes,
+                name,
+            )?);
+        }
         let info = ImageArenaInfo {
             width,
             height,

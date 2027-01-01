@@ -189,3 +189,12 @@ jobs:
         run: |
           cargo test --locked -p aixr-compact-decoder --features vulkan-adapter-training --test vulkan_model -- --ignored --test-threads=1 --nocapture
           cargo test --locked -p aixr-training-runtime --features vulkan-training --test vulkan_training -- --ignored --test-threads=1 --nocapture
+      - name: Native compute timestamps, allocator ownership and foreign memory
+        run: |
+          cargo test --locked -p aixr-vulkan --test vulkan_profile_cache --test foreign_runtime -- --ignored --test-threads=1 --nocapture
+          bash crates/aixr-vulkan/tests/reference/run_transfer_probe.sh
+      - name: Native F32 typed graph bridges
+        env:
+          AIXR_VULKAN_TEST_DEVICE: "0"
+          AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
+        run: cargo test --locked -p aixr-typed-graph --features vulkan --test float_bridge -- --ignored --test-threads=1 --nocapture

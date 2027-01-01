@@ -338,3 +338,7 @@ packed activation precision differences, software adapter identity,
 finite differences, exact ownership and external source-only findings
 are retained. Physical GPU and actual Windows C qualification are not
 inferred from software or cross-target compilation.
+
+## W20 additional actual reference gates
+
+[W20 milestone](MILESTONE_20.md) records actual unmodified pretrained llama.cpp, real tokenizer/chat, seven new GGML IQ grids, actual GGML SSM, resident F32 typed Vulkan and same-file ORT, native independent external Vulkan runtime and C ABI. Source-only comparisons for JAX/IREE/Triton/TensorStore/MLIR/vLLM are separately labeled and independently verified; they do not constitute external runtime parity or generalized speedup.

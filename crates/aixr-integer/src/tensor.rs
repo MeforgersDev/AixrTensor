@@ -53,6 +53,15 @@ impl<T: Element> TypedTensor<T> {
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(Error::Overflow)
     }
+    /// Borrow the logical contiguous range without allocating. Non-contiguous
+    /// views require explicit materialization.
+    pub fn as_slice(&self) -> Option<&[T]> {
+        if !self.layout.is_contiguous() {
+            return None;
+        }
+        let start = self.layout.offset();
+        self.storage.get(start..start.checked_add(self.numel())?)
+    }
     pub fn to_vec(&self) -> Result<Vec<T>> {
         let mut v = reserved(self.numel())?;
         v.extend(self.layout.logical_offsets().map(|i| self.storage[i]));

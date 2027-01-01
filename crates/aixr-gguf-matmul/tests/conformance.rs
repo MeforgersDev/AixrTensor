@@ -84,7 +84,18 @@ fn generate(dtype: Type, rows: usize, cols: usize, rng: &mut Rng) -> (Vec<u8>, V
             Type::Q2K | Type::Q3K | Type::Q4K | Type::Q5K | Type::Q6K | Type::Q8K => {
                 unreachable!("K fixtures have separate tests")
             }
-            Type::Tq1_0 | Type::Tq2_0 | Type::Ptq1_0 | Type::Iq4Nl | Type::Iq4Xs => {
+            Type::Tq1_0
+            | Type::Tq2_0
+            | Type::Ptq1_0
+            | Type::Iq4Nl
+            | Type::Iq4Xs
+            | Type::Iq2Xxs
+            | Type::Iq2Xs
+            | Type::Iq3Xxs
+            | Type::Iq1S
+            | Type::Iq3S
+            | Type::Iq2S
+            | Type::Iq1M => {
                 unreachable!("lowbit fixture has separate native test")
             }
             Type::F32 => {

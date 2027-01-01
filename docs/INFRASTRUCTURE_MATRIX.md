@@ -122,3 +122,7 @@ within [W19's bounded acceptance](MILESTONE_19.md). The original remaining
 The [separate expanded audit](competitive-audit/expanded-qualification-w19.json)
 adds concrete broader engineering targets without retroactively claiming
 prior full-framework parity.
+
+## W20 verified native extensions
+
+[W20 milestone](MILESTONE_20.md) covers actual persistent measured tuning, transactional multidimensional storage, continuous native decoding with preemption/prefix COW, native expert ranks, hybrid sequence state, native compiler transforms and artifact relocation, actual pretrained and real tokenization/chat, device timestamps/cache and independent raw Vulkan exchange, retained native ABI ownership/ports. [W20 expanded qualification](competitive-audit/expanded-qualification-w20.json) retains 15 open expanded criteria; frozen first index retains 12. Physical qualification and Windows cross-ABI verification remain explicit.

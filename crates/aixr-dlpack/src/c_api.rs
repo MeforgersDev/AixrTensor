@@ -13,10 +13,7 @@ use std::{
     collections::BTreeMap,
     ffi::c_char,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::{atomic::AtomicU64, Mutex, OnceLock},
 };
 
 #[repr(C)]
@@ -37,7 +34,6 @@ struct Handles {
 // namespace guarantee for unrelated libraries. The monotonically
 // increasing generation is never reused, even after release.
 const HANDLE_NAMESPACE: u64 = 0xD1A0_0000_0000_0000;
-const HANDLE_GENERATION_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 fn registry() -> &'static Mutex<Handles> {
     static REG: OnceLock<Mutex<Handles>> = OnceLock::new();
@@ -50,22 +46,7 @@ pub(crate) fn insert(t: InteropTensor) -> Result<DlHandle> {
         drop(r); // Producer callback may re-enter the registry on rejection.
         return Err(err(K::Limit, "interop tensor registry quota exceeded"));
     }
-    let seq = loop {
-        let current = NEXT.load(Ordering::Relaxed);
-        if current > HANDLE_GENERATION_MASK {
-            return Err(err(K::Overflow, "interop handle generation exhausted"));
-        }
-        let next = current + 1;
-        if NEXT
-            .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            break current;
-        }
-    };
-    let id = DlHandle {
-        token: HANDLE_NAMESPACE | seq,
-    };
+    let id = crate::epoch::allocate(HANDLE_NAMESPACE, &NEXT)?;
     r.items.insert(id, t);
     r.logical_bytes += bytes;
     Ok(id)

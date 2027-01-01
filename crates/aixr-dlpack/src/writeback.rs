@@ -17,14 +17,14 @@ use std::{mem::size_of, ptr};
 /// most this many bytes; no per-element proof allocation during commit.
 const MAX_PROOF_BYTES: usize = 32 * 1024 * 1024;
 
-struct WritePlan {
+pub(crate) struct WritePlan {
     pairs: Vec<(usize, usize)>,
     elements: usize,
     width: usize,
     bytes: usize,
 }
 impl WritePlan {
-    fn new(view: &TypedViewPlan) -> Result<Self> {
+    pub(crate) fn new(view: &TypedViewPlan) -> Result<Self> {
         let proof_bytes = view
             .elements
             .checked_mul(size_of::<(usize, usize)>())
@@ -62,7 +62,7 @@ impl WritePlan {
             bytes: view.logical_bytes,
         })
     }
-    fn validate_bytes(&self, source: &[u8], dtype: DLPackDType) -> Result<()> {
+    pub(crate) fn validate_bytes(&self, source: &[u8], dtype: DLPackDType) -> Result<()> {
         if source.len() != self.bytes {
             return Err(err(
                 K::Bounds,
@@ -80,7 +80,7 @@ impl WritePlan {
     /// # Safety
     /// Destination is an actual writable range proven by the associated
     /// typed view. Source is disjoint initialized compact bytes of exact size.
-    unsafe fn write(&self, dest: *mut u8, source: &[u8]) {
+    pub(crate) unsafe fn write(&self, dest: *mut u8, source: &[u8]) {
         debug_assert_eq!(self.pairs.len(), self.elements);
         for &(offset, logical) in &self.pairs {
             // No new fallible calculation: these indices were checked by
@@ -157,7 +157,7 @@ impl<'a> CpuBackedMut<'a> {
     }
 }
 
-fn with_native_bytes<T>(
+pub(crate) fn with_native_bytes<T>(
     source: &NativeTensor,
     dtype: DLPackDType,
     shape: &[usize],

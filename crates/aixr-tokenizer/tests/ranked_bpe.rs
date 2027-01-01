@@ -51,7 +51,7 @@ fn strict_metadata_and_work_caps() {
     f.set("tokenizer.ggml.pre", Meta::s("unsupported"));
     invalid.push(f);
     let mut f = fixture::bpe_fixture("gpt-2", false);
-    f.set("tokenizer.ggml.clean_spaces", Meta::B(true));
+    f.set("tokenizer.ggml.clean_spaces", Meta::U(1));
     invalid.push(f);
     let mut f = fixture::bpe_fixture("llama3", false);
     if let Meta::Strings(r) = f.meta.get_mut("tokenizer.ggml.merges").unwrap() {
@@ -77,4 +77,54 @@ fn strict_metadata_and_work_caps() {
     )
     .unwrap();
     assert!(tokenizer.encode("abc", EncodeSpecial::Literal).is_err());
+}
+
+#[test]
+fn alternate_rank_dependencies_and_user_defined_opt_in_do_not_weaken_default_policy() {
+    use fixture::Meta;
+    let mut f = fixture::bpe_fixture("llama3", false);
+    if let Meta::Strings(rules) = f.meta.get_mut("tokenizer.ggml.merges").unwrap() {
+        // Real tiktoken artifacts list alternative decompositions in rank
+        // order, not a topological order of possible operand constructions.
+        rules.swap(0, 1);
+    }
+    if let Meta::Ints(types) = f.meta.get_mut("tokenizer.ggml.token_type").unwrap() {
+        types[259] = 4;
+    }
+    let bytes = f.encode();
+    let g = aixr_gguf::parse(&bytes, &Default::default()).unwrap();
+    let t = from_gpt2_gguf(&g, Limits::default()).unwrap();
+    assert_eq!(t.encode("abc", EncodeSpecial::Literal).unwrap().len(), 1);
+    assert_eq!(
+        t.encode_reference_bpe("<eot>", false, false).unwrap(),
+        [259]
+    );
+    assert_eq!(t.encode("<eot>", EncodeSpecial::Recognize).unwrap(), [259]);
+    assert_ne!(t.encode("<eot>", EncodeSpecial::Literal).unwrap(), [259]);
+    assert!(t.encode("<eot>", EncodeSpecial::Reject).is_err());
+    assert_ne!(
+        t.encode_reference_bpe("<eom>", false, false).unwrap(),
+        [260]
+    );
+    assert_eq!(t.encode_reference_bpe("<eom>", false, true).unwrap(), [260]);
+}
+
+#[test]
+fn explicit_bpe_cleanup_does_not_mutate_lossless_decode() {
+    let mut f = fixture::bpe_fixture("gpt-2", false);
+    f.set("tokenizer.ggml.clean_spaces", fixture::Meta::B(true));
+    let bytes = f.encode();
+    let g = aixr_gguf::parse(&bytes, &Default::default()).unwrap();
+    let t = from_gpt2_gguf(&g, Default::default()).unwrap();
+    let text = "x ? ! . , a ' b 's 'm 're 've 'll 't 'd";
+    let ids = t.encode(text, EncodeSpecial::Literal).unwrap();
+    assert_eq!(
+        t.decode_bytes(&ids, DecodeSpecial::Render).unwrap(),
+        text.as_bytes()
+    );
+    assert_eq!(
+        t.detokenize_reference_bpe(&ids, DecodeSpecial::Render)
+            .unwrap(),
+        b"x?!., a'b's'm're've 'll 't 'd"
+    );
 }

@@ -46,9 +46,12 @@ fn close(
     actual: &[Vec<f32>],
     reference: &[Vec<f32>],
     tolerance: f64,
+    pretrained: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut max_abs: f64 = 0.;
     let mut count = 0usize;
+    let mut err2 = 0f64;
+    let mut ref2 = 0f64;
     if actual.len() != reference.len() {
         return Err("row length mismatch".into());
     }
@@ -56,16 +59,37 @@ fn close(
         if a.len() != r.len() {
             return Err("vocab length mismatch".into());
         }
+        if pretrained {
+            let argmax = |values: &[f32]| {
+                values
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(i, _)| i)
+            };
+            if argmax(a) != argmax(r) {
+                return Err(format!("{name} row {i}: argmax mismatch").into());
+            }
+        }
         for (j, (&a, &r)) in a.iter().zip(r).enumerate() {
             let error = (f64::from(a) - f64::from(r)).abs();
             max_abs = max_abs.max(error);
+            err2 += error * error;
+            ref2 += f64::from(r).powi(2);
             if !error.is_finite() || error > tolerance + tolerance * f64::from(r).abs() {
                 return Err(format!("{name} row {i} token {j}: {a} vs {r}, error {error}").into());
             }
             count += 1;
         }
     }
-    println!("{name}: {count} values, max_abs={max_abs:.12e}");
+    let relative_l2 = (err2 / ref2.max(f64::MIN_POSITIVE)).sqrt();
+    if pretrained && relative_l2 > 2e-5 {
+        return Err(format!("{name}: relative L2 {relative_l2}").into());
+    }
+    println!(
+        "{name}: {count} values, max_abs={max_abs:.12e}, relative_l2={relative_l2:.12e}{}",
+        if pretrained { "; exact argmax" } else { "" }
+    );
     Ok(())
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -74,13 +98,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .ok_or("usage: compare_llama_reference REFERENCE_EXE MODEL TOKEN [TOKEN...]")?;
     let first = args.next().ok_or("model path")?;
+    let pretrained = first == "--pretrained";
     let qwen2 = first == "--qwen2";
     let qwen3 = first == "--qwen3";
     let gemma = first == "--gemma";
     let packed_k = first == "--k-packed";
     let packed_activation = first == "--packed-activation";
     let bf16_activation = first == "--bf16-activation";
-    let path = if qwen2 || qwen3 || gemma || packed_k || packed_activation || bf16_activation {
+    let path = if pretrained
+        || qwen2
+        || qwen3
+        || gemma
+        || packed_k
+        || packed_activation
+        || bf16_activation
+    {
         args.next().ok_or("model path")?
     } else {
         first
@@ -116,7 +148,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Keep this independent fixture checker bounded even though the native
     // loader can accept larger models. Upstream output is materialized below.
     let vocab = native.config().vocab;
-    if vocab > 4096 {
+    if vocab > 65536
+        || vocab
+            .checked_mul(tokens.len())
+            .is_none_or(|n| n > 4 * 1024 * 1024)
+    {
         return Err("reference comparison vocabulary bound".into());
     }
     let full = if let Some(dense) = dense {
@@ -158,7 +194,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // unlike Aixr's strict F32 activation path. Use a separate declared
     // mixed tolerance (0.5%/0.005 absolute) for same-file packed tests;
     // decoded F32 reference comparisons remain strict.
-    let external_tolerance = if packed_k || packed_activation || bf16_activation {
+    let external_tolerance = if pretrained {
+        2e-4
+    } else if packed_k || packed_activation || bf16_activation {
         5e-3
     } else {
         3e-6
@@ -175,6 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &ref_full,
         &ref_step,
         external_tolerance,
+        pretrained,
     )?;
     if let Some(full) = &full {
         close(
@@ -182,6 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             full,
             &ref_full,
             external_tolerance,
+            pretrained,
         )?;
     }
     close(
@@ -189,13 +229,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &step,
         &ref_step,
         external_tolerance,
+        pretrained,
     )?;
     if let Some(full) = &full {
         close(
             "Aixr dense full vs Aixr compact incremental",
             full,
             &step,
-            3e-6,
+            if pretrained { 2e-4 } else { 3e-6 },
+            pretrained,
         )?;
     }
     if qwen2 || qwen3 || gemma {
@@ -203,7 +245,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Aixr standard family compact incremental vs actual llama.cpp full",
             &step,
             &ref_full,
-            3e-6,
+            if pretrained { 2e-4 } else { 3e-6 },
+            pretrained,
         )?;
     }
     Ok(())

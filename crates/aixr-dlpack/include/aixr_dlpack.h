@@ -54,7 +54,7 @@ aixr_dlpack_status_t aixr_dlpack_import_versioned_copy(DLManagedTensorVersioned 
  * non-read-only imports and producer IS_COPIED tokens. Copy remains default.
  * Aliased export preserves data pointer, signed strides and byte_offset,
  * carries READ_ONLY and no new IS_COPIED flag. Consumer MUST NOT mutate.
- * Owned native tensors never expose raw storage; require-no-copy export fails. */
+ * Owned native tensors never expose managed raw storage; require-no-copy export fails. Scoped readonly loans are a separate synchronous API. */
 enum { AIXR_DL_COPY=0,AIXR_DL_PREFER_NO_COPY=1,AIXR_DL_REQUIRE_NO_COPY=2 };
 aixr_dlpack_status_t aixr_dlpack_import_versioned(DLManagedTensorVersioned **source,size_t backing_bytes,int32_t mode,aixr_dlpack_tensor_t *out);
 aixr_dlpack_status_t aixr_dlpack_export_versioned(aixr_dlpack_tensor_t tensor,int32_t mode,DLManagedTensorVersioned **out);
@@ -178,6 +178,70 @@ aixr_dlpack_status_t aixr_dlpack_official_copy_cpu(const DLPackExchangeAPIHeader
 aixr_dlpack_status_t aixr_dlpack_tensor_copy_into_versioned(aixr_dlpack_tensor_t source,
     DLManagedTensorVersioned *dest,size_t backing_bytes);
 
+
+/* Exclusive retained writable foreign backing. Adoption consumes the producer
+ * token, with the same slot rules as ordinary import. Producer and all aliases
+ * must relinquish access until original deleter runs. The version is an
+ * optimistic alias ticket: write/rebind advances it; stale requests fail.
+ * Snapshot returns an independent owned tensor. Concurrent/busy operations
+ * reject; no writable address is exposed. Rebind changes logical view only,
+ * and must fit actual original extent without aliasing element ranges. */
+aixr_dlpack_status_t aixr_dlpack_retained_adopt(DLManagedTensorVersioned **source,size_t extent,aixr_dlpack_tensor_t *out);
+aixr_dlpack_status_t aixr_dlpack_retained_version(aixr_dlpack_tensor_t h,uint64_t *out);
+aixr_dlpack_status_t aixr_dlpack_retained_snapshot(aixr_dlpack_tensor_t h,uint64_t version,aixr_dlpack_tensor_t *out);
+aixr_dlpack_status_t aixr_dlpack_retained_write(aixr_dlpack_tensor_t h,uint64_t version,aixr_dlpack_tensor_t source,uint64_t *next);
+aixr_dlpack_status_t aixr_dlpack_retained_rebind(aixr_dlpack_tensor_t h,uint64_t version,const size_t *shape,const int64_t *strides,size_t rank,uint64_t offset,uint64_t *next);
+/* Atomically replace actual producer allocation with same dtype, checked
+ * new geometry and true extent. Old deleter runs outside locks. Candidate
+ * is consumed after stable prefix acquisition even on later rejection. */
+aixr_dlpack_status_t aixr_dlpack_retained_replace(aixr_dlpack_tensor_t h,uint64_t expected,DLManagedTensorVersioned **source,size_t extent,uint64_t *next);
+aixr_dlpack_status_t aixr_dlpack_retained_release(aixr_dlpack_tensor_t h);
+/* Synchronous read-only descriptor loan; the descriptor, shape, strides and
+ * payload pointers cannot be retained or written. No managed ownership
+ * transfer and no deleter. Noncontiguous or foreign-backed handles reject.
+ * Same-handle recursive calls reject; concurrent release is safe. */
+typedef int32_t (*aixr_dlpack_loan_fn)(void *,const DLTensor *);
+aixr_dlpack_status_t aixr_dlpack_with_readonly_loan(aixr_dlpack_tensor_t h,void *ctx,aixr_dlpack_loan_fn callback);
+
+/* Versioned immutable registry of compiled native mixed-argument callables.
+ * TENSOR/I64/F64 use bits (opaque token or exact scalar representation).
+ * BYTES uses pointer and length, zero bits; all reserved fields zero.
+ * Signature result_dtype 1=I64, 2=F64.
+ * Masked affine: mask[i]==1 computes scale*x+bias, else preserves x.
+ * I64 widens the expression then checks range, F64 uses fused multiply-add.
+ * Input remains live, output is a new owned tensor. Failure leaves out intact. */
+enum {AIXR_DL_CALL_I64_MASKED_AFFINE=1,AIXR_DL_CALL_F64_MASKED_AFFINE=2};
+enum {AIXR_DL_ARG_TENSOR=1,AIXR_DL_ARG_I64=2,AIXR_DL_ARG_F64=3,AIXR_DL_ARG_BYTES=4};
+typedef struct {uint32_t tag,reserved;uint64_t bits;const uint8_t *bytes;size_t length;} aixr_dlpack_call_arg_t;
+typedef struct {uint32_t version,id,arity,result_dtype,tags[4];} aixr_dlpack_call_signature_t;
+aixr_dlpack_status_t aixr_dlpack_callable_signature(uint32_t id,aixr_dlpack_call_signature_t *out);
+aixr_dlpack_status_t aixr_dlpack_callable_invoke(uint32_t id,const aixr_dlpack_call_arg_t *args,size_t count,aixr_dlpack_tensor_t *out);
+
+/* Native managed-port request. Input port IDs 0=tensor,1=scale,2=bias,
+ * 3=byte mask; unique exactly once, any order. Prepare retains input owner
+ * and byte payload, validates output geometry and reserves exclusive output.
+ * Start executes actual native callable on a worker. Commit updates output
+ * bytes, view and version atomically against cancellation. Failed/cancelled
+ * requests leave destination unchanged. Release/write/rebind of output
+ * reject during reservation. Request release requires terminal phase.
+ * Wait reports current phase after timeout; error is native status on failure. */
+enum {AIXR_DL_REQ_PREPARED=1,AIXR_DL_REQ_RUNNING=2,AIXR_DL_REQ_SUCCEEDED=3,AIXR_DL_REQ_FAILED=4,AIXR_DL_REQ_CANCELLED=5};
+typedef struct {uint32_t port,reserved;aixr_dlpack_call_arg_t arg;} aixr_dlpack_port_arg_t;
+typedef struct {aixr_dlpack_tensor_t handle;uint64_t version;const size_t *shape;const int64_t *strides;size_t rank;uint64_t offset;} aixr_dlpack_output_port_t;
+typedef struct {uint32_t phase;int32_t error;uint64_t output_version;} aixr_dlpack_request_info_t;
+aixr_dlpack_status_t aixr_dlpack_request_prepare(uint32_t id,const aixr_dlpack_port_arg_t *ports,size_t count,const aixr_dlpack_output_port_t *output,aixr_dlpack_tensor_t *out);
+aixr_dlpack_status_t aixr_dlpack_request_start(aixr_dlpack_tensor_t h);
+aixr_dlpack_status_t aixr_dlpack_request_cancel(aixr_dlpack_tensor_t h);
+aixr_dlpack_status_t aixr_dlpack_request_wait(aixr_dlpack_tensor_t h,uint32_t timeout_ms,aixr_dlpack_request_info_t *out);
+aixr_dlpack_status_t aixr_dlpack_request_release(aixr_dlpack_tensor_t h);
+
+/* Native loader opt-in. Before the first handle allocation, supply a
+ * nonzero host-managed epoch <= 0xffffff, never reused across plugin loads.
+ * All DLPack tensor, retained and request tokens then include the epoch.
+ * Without initialization, tokens retain process-local legacy scope.
+ * Release all managed objects/jobs and callbacks before unloading; no
+ * function pointer or managed descriptor may survive module lifetime. */
+aixr_dlpack_status_t aixr_dlpack_initialize_epoch(uint32_t epoch);
 
 #ifdef __cplusplus
 }

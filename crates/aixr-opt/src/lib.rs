@@ -21,6 +21,7 @@ pub use pipeline::{
     optimize_pipeline, Pass, PipelineOptions, PipelineReport, PipelineResult, Stage, Stop,
 };
 
+pub mod dialect;
 pub mod effect_ir;
 pub mod typed;
 pub mod typed_cache;

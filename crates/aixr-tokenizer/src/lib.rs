@@ -180,14 +180,17 @@ impl Tokenizer {
             }
         };
         let mut ranks = BTreeMap::new();
-        // Every merge must be constructible from bytes or previously ranked
-        // results. A piece may have multiple valid producing pairs.
+        // Custom format admits only earlier-ranked operands. Standard GPT
+        // and tiktoken vocabularies can enumerate alternate decompositions
+        // whose operands' producing pairs occur later. Byte concatenation
+        // strictly increases length, so these rules cannot form a cycle.
         let mut reachable: BTreeSet<_> = raw.into_iter().collect();
         for (rank, m) in merges.iter().enumerate() {
             let a = get(m.left)?;
             let b = get(m.right)?;
             let c = get(m.result)?;
-            if !reachable.contains(&m.left) || !reachable.contains(&m.right) {
+            if require_reachable && (!reachable.contains(&m.left) || !reachable.contains(&m.right))
+            {
                 return Err(Error::Invalid("merge dependency order"));
             }
             if checked_add(a.len(), b.len())? != c.len() || !c.starts_with(a) || !c.ends_with(b) {
@@ -245,6 +248,46 @@ impl Tokenizer {
                 None => self.encode(text, policy),
             },
         }
+    }
+    /// Opt-in upstream BPE convention: user-defined tokens are recognized
+    /// even if control/unknown-token parsing is disabled. The default Literal
+    /// and Reject policies are not changed. Do not use this opt-in on
+    /// untrusted user text if user-defined token injection is undesirable.
+    pub fn encode_reference_bpe(
+        &self,
+        text: &str,
+        model_specials: bool,
+        parse_special: bool,
+    ) -> Result<Vec<TokenId>> {
+        let bpe = self
+            .ranked_bpe
+            .as_ref()
+            .ok_or(Error::Metadata("ranked BPE required"))?;
+        let policy = if parse_special {
+            EncodeSpecial::Recognize
+        } else {
+            EncodeSpecial::Literal
+        };
+        bpe.encode_inner(self, text.as_bytes(), policy, model_specials, true)
+    }
+    /// Explicit external BPE presentation convention; unlike decode_bytes
+    /// and detokenize this may clean selected ASCII whitespace according to
+    /// model metadata. No effect on input tokenization or raw piece output.
+    pub fn detokenize_reference_bpe(
+        &self,
+        tokens: &[TokenId],
+        policy: DecodeSpecial,
+    ) -> Result<Vec<u8>> {
+        let bpe = self
+            .ranked_bpe
+            .as_ref()
+            .ok_or(Error::Metadata("ranked BPE required"))?;
+        let raw = self.decode_bytes(tokens, policy)?;
+        Ok(if bpe.clean_spaces {
+            ranked_bpe::reference_cleanup(raw)
+        } else {
+            raw
+        })
     }
     pub fn special_ids(&self) -> Option<&SpecialIds> {
         self.spm
