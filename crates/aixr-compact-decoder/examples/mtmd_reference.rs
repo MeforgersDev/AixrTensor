@@ -67,14 +67,18 @@ fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     assert!(
         args.len() == 5 || args.len() == 6,
-        "usage: mtmd_reference text.gguf vision.gguf original.ppm external.bin [--full-vision|--vision-only|--vision-only-q8|--vision-only-q8-f16|--layer-major-q8|--layer-major-q8-fused|--layer-major-q8-fused-wide-rms|--vision-only-q8-fused-f16]"
+        "usage: mtmd_reference text.gguf vision.gguf original.ppm external.bin [--full-vision|--vision-only|--vision-only-q8|--vision-only-q8-f16|--layer-major-q8|--layer-major-q8-fused|--layer-major-q8-fused-wide-rms|--layer-major-reference-math|--layer-major-reference-math-exact|--vision-only-q8-fused-f16]"
     );
     let full = args.len() == 6 && args[5] == "--full-vision";
     let fused_vision = args.len() == 6 && args[5] == "--vision-only-q8-fused-f16";
     let f16_vision = args.len() == 6 && (args[5] == "--vision-only-q8-f16" || fused_vision);
     let q8_vision = args.len() == 6 && (args[5] == "--vision-only-q8" || f16_vision);
     let vision_only = args.len() == 6 && (args[5] == "--vision-only" || q8_vision);
-    let wide_rms = args.len() == 6 && args[5] == "--layer-major-q8-fused-wide-rms";
+    let exact_sequential = args.len() == 6 && args[5] == "--layer-major-reference-math-exact";
+    let reference_math =
+        args.len() == 6 && (args[5] == "--layer-major-reference-math" || exact_sequential);
+    let wide_rms =
+        args.len() == 6 && (args[5] == "--layer-major-q8-fused-wide-rms" || reference_math);
     let fused_text = args.len() == 6 && (args[5] == "--layer-major-q8-fused" || wide_rms);
     let layer_major = args.len() == 6 && (args[5] == "--layer-major-q8" || fused_text);
     assert!(args.len() == 5 || full || vision_only || layer_major);
@@ -184,6 +188,16 @@ fn main() {
                             } else {
                                 aixr_compact_decoder::RmsReduction::SequentialF32
                             },
+                            rotary_arithmetic: if reference_math {
+                                aixr_compact_decoder::RotaryArithmetic::RecurrentF32Fma
+                            } else {
+                                Default::default()
+                            },
+                            arithmetic: if reference_math {
+                                aixr_compact_decoder::PrefillArithmetic::FixedFma32
+                            } else {
+                                Default::default()
+                            },
                             ..Default::default()
                         },
                         || false,
@@ -210,6 +224,22 @@ fn main() {
         }
         assert_eq!(sess.position(), total);
         assert_eq!(last.len(), expected.len());
+        if exact_sequential {
+            let exact = last
+                .iter()
+                .zip(&expected)
+                .filter(|(a, b)| a.to_bits() == b.to_bits())
+                .count();
+            println!(
+                "Exact sequential reference logits: {exact}/{}",
+                expected.len()
+            );
+            assert_eq!(
+                exact,
+                expected.len(),
+                "sequential reference logits must match bits"
+            );
+        }
         // Quantized upstream activation kernels can differ from native Q8-weight
         // F32 input dot products; use explicit bounded, non-bitwise tolerance.
         metrics(

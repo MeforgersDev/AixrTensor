@@ -3,6 +3,10 @@
 pub mod advanced;
 pub mod bert;
 mod execution;
+mod fma_profile;
+pub use fma_profile::{
+    fixed_fma32_dot, fixed_fma32_softmax, fixed_fma32_swiglu, PrefillArithmetic,
+};
 pub mod hybrid;
 #[cfg(feature = "vulkan-model")]
 pub mod layer_offload;
@@ -19,8 +23,8 @@ pub mod vulkan_adapter;
 #[cfg(feature = "vulkan-model")]
 pub mod vulkan_model;
 pub use execution::{
-    rms_normalize, BatchLimits, BatchOutput, BatchStats, ContextShiftReport, LayerPrefillOptions,
-    LayerPrefillOutput, RmsReduction, Session,
+    rms_normalize, rotary_recurrent_f32, BatchLimits, BatchOutput, BatchStats, ContextShiftReport,
+    LayerPrefillOptions, LayerPrefillOutput, RmsReduction, RotaryArithmetic, Session,
 };
 pub use load::{
     load, load_allow_text_metadata, load_gemma, load_llama, load_llama_safetensors, load_qwen2,

@@ -5,10 +5,11 @@
 //! a private/COW KV page view.
 use super::{
     attention, bias, dot, gemma_gelu, head_norm, head_norm_with_reduction, norm, rms_normalize,
-    rotate, rotate_axes, Cache, RmsReduction, Session,
+    rotary_recurrent_f32, rotate, rotate_axes, Cache, RmsReduction, RotaryArithmetic, Session,
 };
 use crate::native_prompt::{Positioned, PromptItem};
 use crate::{add, finite, mul, zeros, Error, Model, Result};
+use crate::{fma_profile, PrefillArithmetic};
 use aixr_gguf_matmul::{Config as MatrixConfig, Matrix, Q8ActivationPolicy};
 
 #[derive(Debug, Clone, Copy)]
@@ -443,6 +444,10 @@ pub struct LayerPrefillOptions {
     pub q8_activation_policy: Option<Q8ActivationPolicy>,
     /// Explicit RMS reduction order for all normalization in this prefill.
     pub rms_reduction: RmsReduction,
+    /// Explicit rotary angle and fused arithmetic policy.
+    pub rotary_arithmetic: RotaryArithmetic,
+    /// Explicit attention and SwiGLU evaluation order.
+    pub arithmetic: PrefillArithmetic,
 }
 impl Default for LayerPrefillOptions {
     fn default() -> Self {
@@ -454,6 +459,8 @@ impl Default for LayerPrefillOptions {
             activation_tile: 8,
             q8_activation_policy: None,
             rms_reduction: RmsReduction::default(),
+            rotary_arithmetic: RotaryArithmetic::default(),
+            arithmetic: PrefillArithmetic::default(),
         }
     }
 }
@@ -486,11 +493,22 @@ impl Session<'_, '_> {
         let projection = mul(n, m.projection_terms)?;
         let qw = m.query_width()?;
         let kw = m.kv_width()?;
+        let fixed_math = options.arithmetic == PrefillArithmetic::FixedFma32;
+        if fixed_math && (m.gemma || !m.head_dim.is_multiple_of(32) || !c.hidden.is_multiple_of(8))
+        {
+            return Err(Error::Metadata("fixed FMA prefill geometry/family"));
+        }
         let mut expected_attention = 0;
         for pos in self.position..end {
+            let visible = pos + 1;
+            let value_terms = if fixed_math {
+                fma_profile::padded_positions(visible)?
+            } else {
+                visible
+            };
             expected_attention = add(
                 expected_attention,
-                mul(mul(mul(2, qw)?, c.layers)?, pos + 1)?,
+                mul(mul(qw, c.layers)?, add(visible, value_terms)?)?,
             )?;
         }
         if add(projection, expected_attention)? > m.max_dot_terms.min(options.max_dot_terms) {
@@ -502,7 +520,12 @@ impl Session<'_, '_> {
         for (coefficient, dim) in [(4, qw), (4, kw), (6, c.hidden), (2, c.vocab)] {
             per = add(per, mul(coefficient, dim)?)?;
         }
-        let workspace = add(mul(per, n)?, end)?;
+        let score_workspace = if fixed_math {
+            mul(3, fma_profile::padded_positions(end)?)?
+        } else {
+            end
+        };
+        let workspace = add(mul(per, n)?, score_workspace)?;
         if workspace > options.max_workspace_elements {
             return Err(Error::Limit("layer prefill workspace"));
         }
@@ -617,20 +640,24 @@ impl Session<'_, '_> {
                     eps,
                     options.rms_reduction,
                 )?;
-                rotate_axes(
-                    &mut q[row],
-                    m.head_dim,
-                    &m.frequencies,
-                    item.position,
-                    m.split_half_rope,
-                )?;
-                rotate_axes(
-                    &mut k[row],
-                    m.head_dim,
-                    &m.frequencies,
-                    item.position,
-                    m.split_half_rope,
-                )?;
+                for values in [&mut q[row], &mut k[row]] {
+                    match options.rotary_arithmetic {
+                        RotaryArithmetic::PrecomputedFrequencies => rotate_axes(
+                            values,
+                            m.head_dim,
+                            &m.frequencies,
+                            item.position,
+                            m.split_half_rope,
+                        )?,
+                        RotaryArithmetic::RecurrentF32Fma => rotary_recurrent_f32(
+                            values,
+                            m.head_dim,
+                            c.rope_base,
+                            item.position,
+                            m.split_half_rope,
+                        )?,
+                    }
+                }
                 cache.append(&k[row], &v[row], kw, c.max_sequence)?;
                 if m.gemma {
                     for value in &mut q[row] {
@@ -638,10 +665,22 @@ impl Session<'_, '_> {
                     }
                 }
                 let visible = cache.visible();
-                stats.peak_packed_score_elements = stats.peak_packed_score_elements.max(visible);
-                stats.actual_attention_dot_terms =
-                    add(stats.actual_attention_dot_terms, mul(mul(2, qw)?, visible)?)?;
-                attended.push(attention(c, m.head_dim, m.gemma, &q[row], cache)?);
+                let value_terms = if fixed_math {
+                    fma_profile::padded_positions(visible)?
+                } else {
+                    visible
+                };
+                stats.peak_packed_score_elements =
+                    stats.peak_packed_score_elements.max(value_terms);
+                stats.actual_attention_dot_terms = add(
+                    stats.actual_attention_dot_terms,
+                    mul(qw, add(visible, value_terms)?)?,
+                )?;
+                attended.push(if fixed_math {
+                    fma_profile::attention(c, m.head_dim, &q[row], cache)?
+                } else {
+                    attention(c, m.head_dim, m.gemma, &q[row], cache)?
+                });
             }
             drop(q);
             drop(k);
@@ -675,6 +714,10 @@ impl Session<'_, '_> {
             )?;
             drop(normalized);
             for (g, u) in gate.iter_mut().zip(up) {
+                if fixed_math {
+                    fma_profile::fixed_fma32_swiglu(g, &u)?;
+                    continue;
+                }
                 for (g, u) in g.iter_mut().zip(u) {
                     if m.gemma {
                         *g = gemma_gelu(*g, m.gemma_fp16_gelu) * u;

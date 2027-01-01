@@ -12,6 +12,7 @@ grant is revoked by the change to the combined project.
 Third-party components are not relicensed by this notice. Preserve the
 licenses and attribution supplied with each component, including:
 - DLPack ABI material: crates/aixr-dlpack/LICENSE-DLPACK and NOTICE-DLPACK.
+- Fixed compact decoder numerical compatibility coefficients: crates/aixr-compact-decoder/LICENSE-GGML-REFERENCE (pinned GGML, Arm optimized routine attribution in source).
 - GGUF wire format numerical constants: crates/aixr-gguf/src/wire/LICENSE
   and NOTICE.
 - Apache Sedona Zarr fixture: crates/aixr-memory/tests/fixtures/zarr3-sedona/LICENSE.

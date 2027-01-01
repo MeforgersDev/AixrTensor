@@ -397,6 +397,58 @@ fn rotate_axes(
     }
     finite(x)
 }
+/// Numerical evaluation order for the native rotary position transform.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RotaryArithmetic {
+    #[default]
+    PrecomputedFrequencies,
+    RecurrentF32Fma,
+}
+
+/// Rotate each head using a binary32 angle recurrence and one fused
+/// multiply-add per output. This preserves the reference arithmetic for
+/// equal-axis ordinary RoPE; separate axes use the same recurrence per axis.
+pub fn rotary_recurrent_f32(
+    x: &mut [f32],
+    head: usize,
+    base: f64,
+    axes: [usize; 3],
+    split_half: bool,
+) -> Result<()> {
+    let base = base as f32;
+    if head == 0
+        || !head.is_multiple_of(2)
+        || !x.len().is_multiple_of(head)
+        || !base.is_finite()
+        || base <= 0.0
+    {
+        return Err(Error::Metadata("recurrent rotary geometry/base"));
+    }
+    finite(x)?;
+    let step = base.powf(-2.0 / head as f32);
+    if !step.is_finite() || step <= 0.0 {
+        return Err(Error::Nonfinite);
+    }
+    for h in x.chunks_exact_mut(head) {
+        let mut theta = axes.map(|p| p as f32);
+        for i in 0..head / 2 {
+            let (s, c) = theta[i % 3].sin_cos();
+            let (p, q) = if split_half {
+                (i, i + head / 2)
+            } else {
+                (2 * i, 2 * i + 1)
+            };
+            let (a, b) = (h[p], h[q]);
+            h[p] = a.mul_add(c, -b * s);
+            h[q] = a.mul_add(s, b * c);
+            for angle in &mut theta {
+                *angle *= step;
+            }
+        }
+    }
+    finite(x)
+}
+
 fn attention(
     c: &aixr_decoder::Config,
     hd: usize,

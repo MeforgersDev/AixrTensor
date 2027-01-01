@@ -418,3 +418,58 @@ reproduced `WouldBlock` before this correction and passes afterwards.
 All eleven KV tests and twenty repetitions of actual HTTP cache
 coalescing passed on Linux; the Windows-target strict lint passed.
 Final hosted Windows completion remains a separate gate.
+
+### Fixed FMA reference profile and exact sequential multimodal decoder
+
+The compact decoder now offers explicit recurrent F32 angle arithmetic
+with fused rotary products and a bounded scalar Rust fixed-FMA CPU
+profile. It uses 32 independent FMA accumulation lanes with a defined
+reduction tree, 256-position padded causal probability rows, a binary32
+range-reduced exponential approximation, F64 summation of eight-lane
+probability groups, and native SwiGLU. The profile rejects incompatible
+head/feed-forward geometry and accounts for **padded** value dot work
+and temporary rows in its admission budgets; ordinary execution is
+unchanged. The Rust implementation does not link GGML or llama.cpp.
+The compatibility coefficients and source attribution retain the
+upstream MIT notice in `crates/aixr-compact-decoder/LICENSE-GGML-REFERENCE`.
+
+Independent reference tests at the same pinned llama.cpp revision use
+its actual CPU AVX2/FMA routines, not an AixrTensor-generated oracle:
+84 cases, 28 exact dot results, 10,496 exact softmax values, and 10,496
+exact SwiGLU values. The actual SmolVLM rotary trace and a separate
+synthetic GGML RoPE graph fixture each matched 105,984 F32 outputs
+bit for bit. The rotary and RMS profile can also be selected separately.
+Reference fixture command:
+`crates/aixr-compact-decoder/tests/reference/run_fma32_reference.sh`.
+
+On the earlier original 512×512 image fixture, the prepared external
+reference artifact (SHA-256
+`092364b59753f889218dc8a88f679c089481ab627ebaf18b90222c7385eeb917`)
+was reproduced byte for byte with the text callback instrumentation.
+The actual external sequential decoder reference preserves the same
+128 image vectors and 138 total positions; the regenerated sequential
+artifact SHA-256 is
+`41499435090126c3559f92517d24d16b8aa31ff5df734e7f34e62b7b8312baad`.
+The new native reference arithmetic yields all 49,280 logits with zero
+maximum absolute error and zero relative L2 error against the actual
+one-position-at-a-time external F32-KV/no-flash decoder. The strict
+sequential example also checks exact F32 bits, distinct from the
+existing tolerance-based batched comparison. Reproduce with
+`crates/aixr-compact-decoder/tests/reference/run_mtmd_sequential_reference.sh`.
+
+This result qualifies the original external **prepared embedding →
+native causal decoder** path against the explicit sequential reference.
+The external reference itself changes logits when executing the same
+prepared positions in its batched profile (max difference 1.01792789,
+relative L2 .07578875). The original batched reference gate and the
+independently native original-image vision projection gate remain open;
+neither is relabeled as a passing exact sequential comparison.
+
+Final exact native sequential gate: **49,280/49,280 binary32 logits**
+matched; the executable's dynamic linkage contains only the standard
+system libraries, not GGML or llama.cpp. The revised compact decoder
+all-feature test suite passed 74 regular tests, with independent
+reference-math gates passed separately. Strict Clippy passed on Linux
+and the Windows MSVC target; the fixed-profile prefill regression also
+checks exact one-position partition parity, cache snapshots, padded
+dot-term accounting and transactional quota rejection.
