@@ -4,8 +4,11 @@ pub mod advanced;
 mod execution;
 pub mod hybrid;
 mod load;
+pub mod native_prompt;
 mod pages;
 mod prefix;
+#[cfg(feature = "vulkan-model")]
+pub mod recorded_decoder;
 #[cfg(feature = "vulkan-model")]
 pub mod vulkan_adapter;
 #[cfg(feature = "vulkan-model")]

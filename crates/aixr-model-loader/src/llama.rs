@@ -113,6 +113,62 @@ const TOKEN_FLAGS: &[&str] = &[
     "tokenizer.ggml.clean_spaces",
 ];
 
+/// Informational GGUF model/dataset provenance is accepted only through
+/// bounded, typed, declared indexed records. Never interpret as architecture
+/// controls, resolve remote URLs or permit arbitrary general.* keys.
+fn provenance_key(g: &Gguf<'_>, key: &str) -> Result<bool> {
+    if matches!(key, "general.tags" | "general.languages") {
+        return match g.metadata.get(key) {
+            Some(Value::Array { kind: 8, items })
+                if items.len() <= 4096 && items.iter().all(|v| matches!(v, Value::String(_))) =>
+            {
+                Ok(true)
+            }
+            _ => Err(Error::InvalidMetadata("general provenance list")),
+        };
+    }
+    for (prefix, count_key) in [
+        ("general.base_model.", "general.base_model.count"),
+        ("general.dataset.", "general.dataset.count"),
+    ] {
+        let Some(rest) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        let count = match g.metadata.get(count_key) {
+            Some(Value::U32(n)) if *n <= 4096 => *n as usize,
+            _ => return Err(Error::InvalidMetadata("general provenance count")),
+        };
+        if rest == "count" {
+            return Ok(true);
+        }
+        let (index, field) = rest
+            .split_once('.')
+            .ok_or(Error::InvalidMetadata("general provenance record"))?;
+        let i = index
+            .parse::<usize>()
+            .map_err(|_| Error::InvalidMetadata("general provenance index"))?;
+        if i >= count
+            || i.to_string() != index
+            || !matches!(
+                field,
+                "name"
+                    | "organization"
+                    | "version"
+                    | "repo_url"
+                    | "url"
+                    | "author"
+                    | "description"
+                    | "doi"
+                    | "uuid"
+            )
+            || !matches!(g.metadata.get(key), Some(Value::String(_)))
+        {
+            return Err(Error::InvalidMetadata("general provenance record"));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
 fn validate_known_keys(g: &Gguf<'_>, architecture: &str) -> Result<()> {
     for &key in g.metadata.keys() {
         let geometry = key
@@ -120,6 +176,7 @@ fn validate_known_keys(g: &Gguf<'_>, architecture: &str) -> Result<()> {
             .and_then(|s| s.strip_prefix('.'))
             .is_some_and(|s| GEOMETRY.iter().any(|k| k.strip_prefix("llama.") == Some(s)));
         if !geometry
+            && !provenance_key(g, key)?
             && !INFO_STRINGS.contains(&key)
             && !TOKEN_IDS.contains(&key)
             && !TOKEN_FLAGS.contains(&key)

@@ -6,6 +6,8 @@
 //! readable backing extent and valid descriptor/data lifetimes.
 pub mod abi;
 mod backed;
+mod batch;
+pub use batch::*;
 mod borrowed;
 pub use backed::CpuBackedView;
 pub use borrowed::{

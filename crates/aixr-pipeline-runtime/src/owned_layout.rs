@@ -73,6 +73,15 @@ pub enum Axis {
         outer_stride: i64,
         inner_stride: i64,
     },
+    /// Repeated same-axis mixed-radix blocks, least-significant first.
+    /// Padded origin and extent are explicit; strides may be signed.
+    Nested {
+        blocks: Vec<usize>,
+        inner_strides: Vec<i64>,
+        outer_stride: i64,
+        origin: usize,
+        padded_extent: usize,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,7 +175,86 @@ fn wide_mul(count: usize, stride: i64) -> Result<i128> {
         .checked_mul(i128::from(stride))
         .ok_or_else(|| bad("owned layout stride overflow"))
 }
+// Exact range extrema for a mixed-radix digit interval. Peel the
+// most significant digit. At most two partial boundaries recurse; full
+// middle blocks use independent full digit bounds (no element enumeration).
+fn nested_period(blocks: &[usize]) -> Result<usize> {
+    if blocks.len() < 2 || blocks.len() > 8 || blocks.iter().any(|b| *b < 2) {
+        return Err(bad("nested block factors"));
+    }
+    blocks.iter().try_fold(1usize, |p, b| mul(p, *b))
+}
+fn full_digits(blocks: &[usize], strides: &[i64]) -> Result<(i128, i128)> {
+    blocks
+        .iter()
+        .zip(strides)
+        .try_fold((0, 0), |(lo, hi), (&b, &s)| {
+            let v = wide_mul(b - 1, s)?;
+            Ok((wide_add(lo, v.min(0))?, wide_add(hi, v.max(0))?))
+        })
+}
+fn digit_interval(
+    blocks: &[usize],
+    strides: &[i64],
+    outer: i64,
+    lo: usize,
+    hi: usize,
+) -> Result<(i128, i128)> {
+    if blocks.is_empty() {
+        let a = wide_mul(lo, outer)?;
+        let b = wide_mul(hi, outer)?;
+        return Ok((a.min(b), a.max(b)));
+    }
+    let period = blocks.iter().try_fold(1usize, |p, b| mul(p, *b))?;
+    let first = lo / period;
+    let last = hi / period;
+    let inner_blocks = &blocks[..blocks.len() - 1];
+    let inner_strides = &strides[..strides.len() - 1];
+    let next_outer = strides[strides.len() - 1];
+    let shifted = |q, a, b| -> Result<(i128, i128)> {
+        let (l, h) = digit_interval(inner_blocks, inner_strides, next_outer, a, b)?;
+        let v = wide_mul(q, outer)?;
+        Ok((wide_add(v, l)?, wide_add(v, h)?))
+    };
+    if first == last {
+        return shifted(first, lo % period, hi % period);
+    }
+    let (l1, h1) = shifted(first, lo % period, period - 1)?;
+    let (l2, h2) = shifted(last, 0, hi % period)?;
+    let mut low = l1.min(l2);
+    let mut high = h1.max(h2);
+    if last - first > 1 {
+        let (l, h) = full_digits(blocks, strides)?;
+        let a = wide_mul(first + 1, outer)?;
+        let b = wide_mul(last - 1, outer)?;
+        low = low.min(wide_add(l, a.min(b))?);
+        high = high.max(wide_add(h, a.max(b))?);
+    }
+    Ok((low, high))
+}
 impl Axis {
+    fn validate_extent(&self, n: usize) -> Result<()> {
+        match self {
+            Self::Blocked { block: 0, .. } => Err(bad("zero block")),
+            Self::Nested {
+                blocks,
+                inner_strides,
+                origin,
+                padded_extent,
+                ..
+            } => {
+                let p = nested_period(blocks)?;
+                if blocks.len() != inner_strides.len()
+                    || *padded_extent % p != 0
+                    || origin.checked_add(n).is_none_or(|end| end > *padded_extent)
+                {
+                    return Err(bad("nested padded extent"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
     fn coordinate(&self, c: usize) -> Result<i128> {
         match *self {
             Self::Linear { stride } => wide_mul(c, stride),
@@ -182,6 +270,23 @@ impl Axis {
                     wide_mul(c / block, outer_stride)?,
                     wide_mul(c % block, inner_stride)?,
                 )
+            }
+            Self::Nested {
+                ref blocks,
+                ref inner_strides,
+                outer_stride,
+                origin,
+                ..
+            } => {
+                let mut c = origin
+                    .checked_add(c)
+                    .ok_or_else(|| bad("nested coordinate overflow"))?;
+                let mut offset = 0;
+                for (&base, &stride) in blocks.iter().zip(inner_strides) {
+                    offset = wide_add(offset, wide_mul(c % base, stride)?)?;
+                    c /= base;
+                }
+                wide_add(offset, wide_mul(c, outer_stride)?)
             }
         }
     }
@@ -221,6 +326,21 @@ impl Axis {
                 }
                 Ok((lo, hi))
             }
+            Self::Nested {
+                ref blocks,
+                ref inner_strides,
+                outer_stride,
+                origin,
+                ..
+            } => digit_interval(
+                blocks,
+                inner_strides,
+                outer_stride,
+                origin,
+                origin
+                    .checked_add(n - 1)
+                    .ok_or_else(|| bad("nested extent overflow"))?,
+            ),
         }
     }
 }
@@ -242,13 +362,11 @@ impl CheckedLayout {
         limits: &LayoutLimits,
     ) -> Result<Self> {
         let n = checked_rank_count(&spec.shape, limits)?;
-        if spec.axes.len() != spec.shape.len()
-            || spec
-                .axes
-                .iter()
-                .any(|a| matches!(a, Axis::Blocked { block: 0, .. }))
-        {
+        if spec.axes.len() != spec.shape.len() {
             return Err(bad("owned layout axis rank or block mismatch"));
+        }
+        for (&n, a) in spec.shape.iter().zip(&spec.axes) {
+            a.validate_extent(n)?;
         }
         if mul(storage_elements, dtype.bytes())? > limits.max_backing_bytes
             || mul(n, dtype.bytes())? > limits.max_backing_bytes
@@ -652,6 +770,9 @@ mod device {
         let mut strides = vec![];
         let mut blk = None;
         for (i, axis) in spec.axes.iter().enumerate() {
+            if matches!(axis, Axis::Nested { .. }) {
+                return None;
+            }
             // Unused strides carry no address contribution. Normalize them
             // before admitting shader uint metadata.
             if spec.shape.contains(&0) || spec.shape[i] <= 1 {
@@ -672,7 +793,7 @@ mod device {
                         u32::try_from(inner_stride).ok()? as usize,
                     ));
                 }
-                Axis::Blocked { .. } => return None,
+                Axis::Blocked { .. } | Axis::Nested { .. } => return None,
             }
         }
         Some(match blk {

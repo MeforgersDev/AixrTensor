@@ -19,6 +19,11 @@ use aixr_vulkan::{
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+mod request_batch;
+pub use request_batch::{
+    append_grouped_requests, append_grouped_requests_device, GroupedBatchLimits, GroupedBatchReport,
+};
+
 #[derive(Debug)]
 pub enum Error {
     Native(aixr_vulkan::Error),
@@ -31,6 +36,7 @@ pub enum Error {
     NonFinite(&'static str),
     Overflow,
     Allocation,
+    Cancelled,
 }
 impl From<aixr_vulkan::Error> for Error {
     fn from(e: aixr_vulkan::Error) -> Self {
@@ -493,6 +499,169 @@ pub struct AdapterReport {
 /// A resident owned model independent of the source file lifetime.
 /// All matrix data and coefficients are immutable native allocations bound
 /// to exactly one selected Vulkan context.
+#[derive(Debug, Clone, Copy)]
+pub struct AdapterBankLimits {
+    pub max_entries: usize,
+    pub max_bytes: usize,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdapterBankReport {
+    pub resident_entries: usize,
+    pub resident_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+struct RequestProjection {
+    a: GpuBuffer,
+    b: GpuBuffer,
+    scale: GpuBuffer,
+    rank: usize,
+    output: usize,
+    input: usize,
+}
+struct RequestWeights {
+    identity: [u8; 32],
+    base: [u8; 32],
+    owner: u64,
+    projections: std::collections::BTreeMap<String, RequestProjection>,
+    bytes: usize,
+    terms: usize,
+}
+/// Request-owned immutable native leases survive cache eviction and fork.
+#[derive(Clone)]
+pub struct AdapterLease(Arc<RequestWeights>);
+impl AdapterLease {
+    pub fn identity(&self) -> [u8; 32] {
+        self.0.identity
+    }
+    pub fn resident_bytes(&self) -> usize {
+        self.0.bytes
+    }
+}
+pub struct AdapterBank {
+    limits: AdapterBankLimits,
+    entries: std::collections::VecDeque<Arc<RequestWeights>>,
+    report: AdapterBankReport,
+}
+impl AdapterBank {
+    pub fn new(limits: AdapterBankLimits) -> Result<Self> {
+        if limits.max_entries == 0 || limits.max_entries > 4096 || limits.max_bytes == 0 {
+            return Err(Error::Invalid("adapter bank limits"));
+        }
+        Ok(Self {
+            limits,
+            entries: Default::default(),
+            report: Default::default(),
+        })
+    }
+    pub fn report(&self) -> AdapterBankReport {
+        self.report
+    }
+    pub fn acquire(
+        &mut self,
+        model: &VulkanModel,
+        adapter: &crate::vulkan_adapter::ModelAdapter,
+    ) -> Result<AdapterLease> {
+        if model.identity != model.base_identity || adapter.base != model.base_identity {
+            return Err(Error::Invalid("request adapter base identity"));
+        }
+        let id = adapter.identity()?;
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.identity == id && e.owner == model.gpu.session_id())
+        {
+            if checked_add(self.entries[i].bytes, model.report.resident_logical_bytes)?
+                > model.limits.max_resident_bytes
+            {
+                return Err(Error::Limit("request adapter budget"));
+            }
+            let e = self
+                .entries
+                .remove(i)
+                .ok_or(Error::Invalid("adapter cache"))?;
+            self.entries.push_back(e.clone());
+            self.report.hits += 1;
+            return Ok(AdapterLease(e));
+        }
+        let mut bytes = 0;
+        let mut terms = 0;
+        for (name, p) in &adapter.projections {
+            let m = model
+                .projection(name)
+                .ok_or(Error::Unsupported("adapter projection target"))?;
+            if p.input != m.cols || p.output != m.rows {
+                return Err(Error::Invalid("adapter model dimensions"));
+            }
+            bytes = checked_add(bytes, p.bytes()?)?;
+            terms = checked_add(terms, checked_mul(p.rank, checked_add(p.input, p.output)?)?)?;
+        }
+        let cap = self.limits.max_bytes.min(
+            model
+                .limits
+                .max_resident_bytes
+                .saturating_sub(model.report.resident_logical_bytes),
+        );
+        if bytes > cap {
+            return Err(Error::Limit("request adapter budget"));
+        }
+        let mut victims = Vec::new();
+        let mut projected = checked_add(self.report.resident_bytes, bytes)?;
+        let mut count = self.entries.len() + 1;
+        for (i, e) in self.entries.iter().enumerate() {
+            if projected <= cap && count <= self.limits.max_entries {
+                break;
+            }
+            if Arc::strong_count(e) == 1 {
+                victims.push(i);
+                projected -= e.bytes;
+                count -= 1;
+            }
+        }
+        if projected > cap || count > self.limits.max_entries {
+            return Err(Error::Limit("pinned request adapters"));
+        }
+        // Candidate upload and validation precede any cache mutation.
+        let mut projections = std::collections::BTreeMap::new();
+        for (name, p) in &adapter.projections {
+            let a = model.gpu.upload(&p.a)?;
+            let b = model.gpu.upload(&p.b)?;
+            let scale = model
+                .gpu
+                .upload(&constant(p.output, p.alpha / p.rank as f32)?)?;
+            projections.insert(
+                name.clone(),
+                RequestProjection {
+                    a,
+                    b,
+                    scale,
+                    rank: p.rank,
+                    output: p.output,
+                    input: p.input,
+                },
+            );
+        }
+        let e = Arc::new(RequestWeights {
+            identity: id,
+            base: adapter.base,
+            owner: model.gpu.session_id(),
+            projections,
+            bytes,
+            terms,
+        });
+        for i in victims.into_iter().rev() {
+            self.entries.remove(i);
+            self.report.evictions += 1;
+        }
+        self.entries.push_back(e.clone());
+        self.report.resident_entries = count;
+        self.report.resident_bytes = projected;
+        self.report.misses += 1;
+        Ok(AdapterLease(e))
+    }
+}
+
 pub struct VulkanModel {
     gpu: VulkanBackend,
     config: Config,
@@ -837,6 +1006,40 @@ impl VulkanModel {
     pub fn report(&self) -> ResidentReport {
         self.report
     }
+    fn projection(&self, name: &str) -> Option<&DeviceMatrix> {
+        if name == "output" {
+            return Some(&self.output);
+        }
+        let tail = name.strip_prefix("blk.")?;
+        let (index, part) = tail.split_once('.')?;
+        let layer = self.layers.get(index.parse::<usize>().ok()?)?;
+        Some(match part {
+            "attn_q" => &layer.query,
+            "attn_k" => &layer.key,
+            "attn_v" => &layer.value,
+            "attn_output" => &layer.output,
+            "ffn_gate" => &layer.gate,
+            "ffn_up" => &layer.up,
+            "ffn_down" => &layer.down,
+            _ => return None,
+        })
+    }
+    pub fn session_with_adapter(&self, lease: AdapterLease) -> Result<Session<'_>> {
+        if lease.0.owner != self.gpu.session_id()
+            || lease.0.base != self.base_identity
+            || self.identity != self.base_identity
+        {
+            return Err(Error::Invalid("foreign request adapter"));
+        }
+        if checked_add(lease.0.bytes, self.report.resident_logical_bytes)?
+            > self.limits.max_resident_bytes
+        {
+            return Err(Error::Limit("request adapter budget"));
+        }
+        let mut s = self.session()?;
+        s.request_adapter = Some(lease);
+        Ok(s)
+    }
     pub fn session(&self) -> Result<Session<'_>> {
         let mut cache = reserve(self.layers.len())?;
         for _ in &self.layers {
@@ -846,6 +1049,7 @@ impl VulkanModel {
         }
         Ok(Session {
             model: self,
+            request_adapter: None,
             cache,
             position: 0,
             report: DecodeReport::default(),
@@ -871,6 +1075,7 @@ struct RunOutput {
 
 pub struct Session<'a> {
     model: &'a VulkanModel,
+    request_adapter: Option<AdapterLease>,
     cache: Cache,
     position: usize,
     report: DecodeReport,
@@ -897,10 +1102,29 @@ impl Session<'_> {
     pub fn fork(&self) -> Self {
         Self {
             model: self.model,
+            request_adapter: self.request_adapter.clone(),
             cache: self.cache.clone(),
             position: self.position,
             report: DecodeReport::default(),
         }
+    }
+    pub fn adapter_identity(&self) -> Option<[u8; 32]> {
+        self.request_adapter.as_ref().map(AdapterLease::identity)
+    }
+    /// Transfer only a compatible request-local cache generation; no
+    /// cross-adapter prefix sharing can occur. Candidate rewind is atomic.
+    pub fn reuse_prefix_from(&mut self, source: &Self, position: usize) -> Result<()> {
+        if !std::ptr::eq(self.model, source.model)
+            || self.adapter_identity() != source.adapter_identity()
+        {
+            return Err(Error::Invalid("adapter-keyed prefix identity"));
+        }
+        let mut candidate = source.fork();
+        candidate.rewind(position)?;
+        self.cache = candidate.cache;
+        self.position = candidate.position;
+        self.report = DecodeReport::default();
+        Ok(())
     }
     pub fn rewind(&mut self, position: usize) -> Result<()> {
         if position > self.position {
@@ -956,7 +1180,13 @@ impl Session<'_> {
         if let Some(&token) = tokens.iter().find(|&&t| t >= c.vocab) {
             return Err(Error::InvalidToken(token));
         }
-        let mut terms = checked_mul(tokens.len(), m.projection_terms)?;
+        let mut terms = checked_mul(
+            tokens.len(),
+            checked_add(
+                m.projection_terms,
+                self.request_adapter.as_ref().map_or(0, |a| a.0.terms),
+            )?,
+        )?;
         let per = checked_mul(checked_mul(checked_mul(c.query_heads, m.hd)?, 2)?, c.layers)?;
         for p in self.position..end {
             terms = checked_add(terms, checked_mul(p + 1, per)?)?;
@@ -1010,8 +1240,14 @@ impl Session<'_> {
         let mut prefix_copy = 0usize;
         for (offset, &token) in tokens.iter().enumerate() {
             let position = self.position + offset;
-            let (logits, hidden) =
-                native_step(m, &mut working, token, position, &mut scalar_validation)?;
+            let (logits, hidden) = native_step(
+                m,
+                &mut working,
+                token,
+                position,
+                &mut scalar_validation,
+                self.request_adapter.as_ref().map(|a| a.0.as_ref()),
+            )?;
             if keep_features {
                 features.push(hidden);
             }
@@ -1069,6 +1305,38 @@ impl Session<'_> {
             host_values: values,
         })
     }
+}
+/// Ragged request execution with independent native sessions and atomic
+/// publication of the batch. This schedules native per-session kernels;
+/// it does not claim a fused heterogeneous LoRA batched kernel.
+pub fn append_request_batch(
+    sessions: &mut [Session<'_>],
+    tokens: &[&[usize]],
+    max_tokens: usize,
+) -> Result<Vec<Vec<Vec<f32>>>> {
+    if sessions.len() != tokens.len() {
+        return Err(Error::Invalid("request batch arity"));
+    }
+    let total = tokens
+        .iter()
+        .try_fold(0usize, |s, t| checked_add(s, t.len()))?;
+    if total > max_tokens {
+        return Err(Error::Limit("request batch tokens"));
+    }
+    for (s, t) in sessions.iter().zip(tokens) {
+        s.preflight(t)?;
+    }
+    let mut candidates = sessions.iter().map(Session::fork).collect::<Vec<_>>();
+    let mut results = reserve(candidates.len())?;
+    for (s, t) in candidates.iter_mut().zip(tokens) {
+        results.push(s.append(t)?);
+    }
+    for (old, new) in sessions.iter_mut().zip(candidates) {
+        old.cache = new.cache;
+        old.position = new.position;
+        old.report = new.report;
+    }
+    Ok(results)
 }
 fn ensure_finite(
     gpu: &VulkanBackend,
@@ -1135,8 +1403,25 @@ fn native_step(
     token: usize,
     position: usize,
     validation: &mut u64,
+    adapter: Option<&RequestWeights>,
 ) -> Result<(GpuBuffer, GpuBuffer)> {
     let gpu = &model.gpu;
+    let adapted = |matrix: &DeviceMatrix,
+                   input: &GpuBuffer,
+                   bias: Option<&GpuBuffer>,
+                   validation: &mut u64,
+                   name: &str|
+     -> Result<GpuBuffer> {
+        let mut out = project(gpu, matrix, input, bias, validation)?;
+        if let Some(p) = adapter.and_then(|a| a.projections.get(name)) {
+            let hidden = gpu.matmul_buffers(&p.a, input, p.rank, p.input, 1)?;
+            let delta = gpu.matmul_buffers(&p.b, &hidden, p.output, p.rank, 1)?;
+            let delta = gpu.binary_buffers(BinaryOp::Mul, &delta, &p.scale)?;
+            out = gpu.binary_buffers(BinaryOp::Add, &out, &delta)?;
+            ensure_finite(gpu, &out, "request adapter projection", validation)?;
+        }
+        Ok(out)
+    };
     let c = &model.config;
     let hd = model.hd;
     let eps = c.epsilon as f32;
@@ -1146,11 +1431,29 @@ fn native_step(
         x = gpu.binary_buffers(BinaryOp::Mul, &x, &g.embedding_scale)?;
     }
     ensure_finite(gpu, &x, "embedding", validation)?;
-    for (layer, heads) in model.layers.iter().zip(cache.iter_mut()) {
+    for (index, (layer, heads)) in model.layers.iter().zip(cache.iter_mut()).enumerate() {
         let n = norm(gpu, &x, &layer.attention_norm, 1, c.width, eps, validation)?;
-        let mut q = project(gpu, &layer.query, &n, layer.query_bias.as_ref(), validation)?;
-        let mut k = project(gpu, &layer.key, &n, layer.key_bias.as_ref(), validation)?;
-        let v = project(gpu, &layer.value, &n, layer.value_bias.as_ref(), validation)?;
+        let mut q = adapted(
+            &layer.query,
+            &n,
+            layer.query_bias.as_ref(),
+            validation,
+            &format!("blk.{index}.attn_q"),
+        )?;
+        let mut k = adapted(
+            &layer.key,
+            &n,
+            layer.key_bias.as_ref(),
+            validation,
+            &format!("blk.{index}.attn_k"),
+        )?;
+        let v = adapted(
+            &layer.value,
+            &n,
+            layer.value_bias.as_ref(),
+            validation,
+            &format!("blk.{index}.attn_v"),
+        )?;
         if let Some(w) = &layer.query_norm {
             q = norm(gpu, &q, w, c.query_heads, hd, eps, validation)?;
         }
@@ -1219,25 +1522,49 @@ fn native_step(
         }
         let attended = combined.ok_or(Error::Invalid("empty attention heads"))?;
         ensure_finite(gpu, &attended, "attention", validation)?;
-        let a = project(gpu, &layer.output, &attended, None, validation)?;
+        let a = adapted(
+            &layer.output,
+            &attended,
+            None,
+            validation,
+            &format!("blk.{index}.attn_output"),
+        )?;
         x = gpu.binary_buffers(BinaryOp::Add, &x, &a)?;
         ensure_finite(gpu, &x, "attention residual", validation)?;
         let n = norm(gpu, &x, &layer.ffn_norm, 1, c.width, eps, validation)?;
-        let gate = project(gpu, &layer.gate, &n, None, validation)?;
-        let up = project(gpu, &layer.up, &n, None, validation)?;
+        let gate = adapted(
+            &layer.gate,
+            &n,
+            None,
+            validation,
+            &format!("blk.{index}.ffn_gate"),
+        )?;
+        let up = adapted(
+            &layer.up,
+            &n,
+            None,
+            validation,
+            &format!("blk.{index}.ffn_up"),
+        )?;
         let gate = match &model.gemma {
             None => gpu.unary_buffer(UnaryOp::Silu, &gate)?,
             Some(g) => g.gelu(gpu, &gate)?,
         };
         let ff = gpu.binary_buffers(BinaryOp::Mul, &gate, &up)?;
         ensure_finite(gpu, &ff, "FFN gated activation", validation)?;
-        let down = project(gpu, &layer.down, &ff, None, validation)?;
+        let down = adapted(
+            &layer.down,
+            &ff,
+            None,
+            validation,
+            &format!("blk.{index}.ffn_down"),
+        )?;
         x = gpu.binary_buffers(BinaryOp::Add, &x, &down)?;
         ensure_finite(gpu, &x, "FFN residual", validation)?;
     }
     let n = norm(gpu, &x, &model.final_norm, 1, c.width, eps, validation)?;
     let weight = model.merged_output.as_ref().unwrap_or(&model.output);
-    let mut logits = project(gpu, weight, &n, model.output_bias.as_ref(), validation)?;
+    let mut logits = adapted(weight, &n, model.output_bias.as_ref(), validation, "output")?;
     if let Some(adapter) = &model.adapter {
         let hidden = gpu.matmul_buffers(&n, &adapter.a, 1, c.width, adapter.rank)?;
         let delta = gpu.matmul_buffers(&hidden, &adapter.b, 1, adapter.rank, c.vocab)?;

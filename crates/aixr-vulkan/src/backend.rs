@@ -8,7 +8,12 @@ use crate::{
 };
 use ash::vk;
 mod address_native;
+mod generated_graph;
 mod recorded_address;
+pub use generated_graph::{
+    GeneratedCompiler, GeneratedCompilerStats, GeneratedGraph, GeneratedLimits, GeneratedNode,
+    GeneratedOp, GraphShape, RecordedGraph, RecordedGraphStats,
+};
 pub use recorded_address::{RecordedAddressStats, RecordedAddressXor};
 mod async_native;
 pub(crate) mod compute_profile;
@@ -17,9 +22,19 @@ pub use address_native::AddressXorKernel;
 pub use compute_profile::{ComputeObservation, ComputeProfile};
 pub use timestamp_native::{TimestampCapability, TimestampObservation};
 mod external_native;
+mod mapped_qualification;
+mod native_collective;
 pub use external_native::{AddressableBuffer, NativeExternalReport, NativeMemoryCapabilities};
 #[cfg(target_os = "linux")]
-pub use external_native::{ExternalMemoryTicket, ForeignVulkanImportReport, ForeignVulkanMemory};
+pub use external_native::{
+    ExternalMemoryTicket, ExternalStreamLimits, ExternalStreamOp, ExternalStreamPlanSummary,
+    ExternalStreamReport, ForeignVulkanImportReport, ForeignVulkanMemory, PendingExternalStream,
+    PendingResidentExternal, ResidentExternalReport, ResidentExternalStream,
+};
+pub use mapped_qualification::{
+    HostMemoryTypeInfo, NativeMappedQualification, NativeMappedRequirements,
+};
+pub use native_collective::*;
 mod resource_arena;
 pub use resource_arena::{ImageArenaInfo, ImageWords, NativeImageArena, ResourceRange};
 mod ggml_gpu;
@@ -694,6 +709,129 @@ impl VulkanBackend {
             self.session_id(),
         );
         Ok((output, report))
+    }
+
+    /// Pack immutable native allocations consecutively into one new buffer.
+    /// All source ranges are checked before allocation; one transfer command
+    /// submission owns all copies, with no shader dispatch or host staging.
+    pub fn stack_device_buffers(
+        &self,
+        inputs: &[&GpuBuffer],
+        budget: crate::TransferBudget,
+    ) -> Result<GpuBuffer> {
+        if inputs.is_empty() || inputs.len() > 4096 {
+            return Err(Error::InvalidShape("native stack input count".into()));
+        }
+        let mut count = 0usize;
+        for input in inputs {
+            self.check(input)?;
+            count = count.checked_add(input.len()).ok_or(Error::Overflow)?;
+        }
+        let bytes = u64::try_from(count)
+            .map_err(|_| Error::Overflow)?
+            .checked_mul(4)
+            .ok_or(Error::Overflow)?;
+        if bytes > budget.max_payload_bytes {
+            return Err(Error::Limit {
+                name: "native stack payload",
+                requested: bytes,
+                maximum: budget.max_payload_bytes,
+            });
+        }
+        let output = self.empty_or_output(count)?;
+        if bytes == 0 {
+            return Ok(output);
+        }
+        let duration = self.ctx.submit(|command| unsafe {
+            let mut dst_offset = 0;
+            for input in inputs {
+                let size = input.logical_bytes();
+                if size != 0 {
+                    self.ctx.device.cmd_copy_buffer(
+                        command,
+                        input.allocation.buffer,
+                        output.allocation.buffer,
+                        &[vk::BufferCopy::default().dst_offset(dst_offset).size(size)],
+                    );
+                    dst_offset += size;
+                }
+            }
+            barrier(
+                &self.ctx,
+                command,
+                output.allocation.buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+            );
+        })?;
+        self.stats.completed(duration);
+        add_counter(&self.stats.device_copy_bytes, bytes);
+        Ok(output)
+    }
+    /// Split equal rows into independent native immutable allocations. One
+    /// transfer fence covers every result; no row is published on failure.
+    pub fn split_device_rows(
+        &self,
+        input: &GpuBuffer,
+        rows: usize,
+        width: usize,
+        budget: crate::TransferBudget,
+    ) -> Result<Vec<GpuBuffer>> {
+        self.check(input)?;
+        if rows == 0
+            || rows > 4096
+            || rows.checked_mul(width).ok_or(Error::Overflow)? != input.len()
+        {
+            return Err(Error::InvalidShape("native split rows".into()));
+        }
+        let bytes = input.logical_bytes();
+        if bytes > budget.max_payload_bytes {
+            return Err(Error::Limit {
+                name: "native split payload",
+                requested: bytes,
+                maximum: budget.max_payload_bytes,
+            });
+        }
+        let mut outputs = Vec::new();
+        outputs
+            .try_reserve_exact(rows)
+            .map_err(|_| Error::Overflow)?;
+        for _ in 0..rows {
+            outputs.push(self.empty_or_output(width)?);
+        }
+        if bytes == 0 {
+            return Ok(outputs);
+        }
+        let row_bytes = u64::try_from(width)
+            .map_err(|_| Error::Overflow)?
+            .checked_mul(4)
+            .ok_or(Error::Overflow)?;
+        let duration = self.ctx.submit(|command| unsafe {
+            for (i, out) in outputs.iter().enumerate() {
+                self.ctx.device.cmd_copy_buffer(
+                    command,
+                    input.allocation.buffer,
+                    out.allocation.buffer,
+                    &[vk::BufferCopy::default()
+                        .src_offset(i as u64 * row_bytes)
+                        .size(row_bytes)],
+                );
+                barrier(
+                    &self.ctx,
+                    command,
+                    out.allocation.buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+                );
+            }
+        })?;
+        self.stats.completed(duration);
+        add_counter(&self.stats.device_copy_bytes, bytes);
+        Ok(outputs)
     }
 
     /// Explicit blocking copy between distinct logical contexts, through
@@ -1418,6 +1556,74 @@ impl VulkanBackend {
             elements: tensor.numel(),
             format: tensor.format(),
         })
+    }
+
+    /// Native pack of an F32 resident buffer. Reject rounded overflow and
+    /// unsupported BF16 subnormals using a native unpack/finite flag.
+    pub fn compact_from_f32(
+        &self,
+        input: &GpuBuffer,
+        shape: &[usize],
+        format: aixr_precision::FloatFormat,
+    ) -> Result<crate::GpuCompactTensor> {
+        self.check(input)?;
+        if !matches!(shape.len(), 1 | 2)
+            || shape
+                .iter()
+                .try_fold(1usize, |a, &b| a.checked_mul(b))
+                .ok_or(Error::Overflow)?
+                != input.len()
+        {
+            return Err(Error::InvalidShape("compact cast shape".into()));
+        }
+        self.require_finite(input, "compact cast source")?;
+        let n = u32::try_from(input.len()).map_err(|_| Error::Overflow)?;
+        let words = self.empty_or_output(input.len().div_ceil(2))?;
+        let tag = match format {
+            aixr_precision::FloatFormat::F16 => 1,
+            aixr_precision::FloatFormat::Bf16 => 2,
+        };
+        self.dispatch(
+            Kernel::CompactCast,
+            input,
+            input,
+            &words,
+            [n, tag, 0, 0],
+            [groups_for(n.div_ceil(2), 64), 1, 1],
+        )?;
+        let compact = crate::GpuCompactTensor {
+            allocation: words.allocation.clone(),
+            shape: shape.to_vec(),
+            elements: input.len(),
+            format,
+        };
+        self.f32_from_compact(&compact)?;
+        Ok(compact)
+    }
+    pub fn f32_from_compact(&self, input: &crate::GpuCompactTensor) -> Result<GpuBuffer> {
+        if !Arc::ptr_eq(&input.allocation.ctx, &self.ctx) {
+            return Err(Error::ForeignBuffer);
+        }
+        let n = u32::try_from(input.len()).map_err(|_| Error::Overflow)?;
+        let tag = match input.format() {
+            aixr_precision::FloatFormat::F16 => 1,
+            aixr_precision::FloatFormat::Bf16 => 2,
+        };
+        let words = GpuBuffer {
+            allocation: input.allocation.clone(),
+            elements: input.len().div_ceil(2),
+        };
+        let out = self.empty_or_output(input.len())?;
+        self.dispatch(
+            Kernel::CompactCast,
+            &words,
+            &words,
+            &out,
+            [n, tag, 1, 0],
+            [groups_for(n, 64), 1, 1],
+        )?;
+        self.require_finite(&out, "compact cast rounded value")?;
+        Ok(out)
     }
 
     /// Compact/mixed rank-2 matmul: A[M,K] × B[K,N] -> F32 [M,N].

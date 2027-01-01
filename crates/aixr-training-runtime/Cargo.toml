@@ -10,7 +10,8 @@ aixr-autograd = { path = "../aixr-autograd" }
 aixr-checkpoint-grad = { path = "../aixr-checkpoint-grad" }
 aixr-nn = { path = "../aixr-nn" }
 aixr-vulkan = { path = "../aixr-vulkan", optional = true }
+aixr-precision = { path = "../aixr-precision", optional = true }
 sha2 = { version = "0.10", optional = true }
 
 [features]
-vulkan-training = ["dep:aixr-vulkan", "dep:sha2"]
+vulkan-training = ["dep:aixr-vulkan", "dep:sha2", "dep:aixr-precision"]

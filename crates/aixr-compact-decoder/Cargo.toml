@@ -21,3 +21,7 @@ vulkan-adapter-training = ["vulkan-model", "dep:aixr-training-runtime"]
 [[example]]
 name = "compare_vulkan_llama"
 required-features = ["vulkan-model"]
+
+[[example]]
+name = "recorded_pretrained"
+required-features = ["vulkan-model"]

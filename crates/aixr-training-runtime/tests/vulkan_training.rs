@@ -457,3 +457,266 @@ fn verifier_rejects_invalid_shapes_rate_limits_and_disconnected_parameters() {
         .is_err()
     );
 }
+
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn compact_master_adamw_loss_scale_and_transactional_migration() {
+    use aixr_precision::FloatFormat;
+    let gpu = backend();
+    // mean squared elementwise linear loss with 5 trainable values.
+    let plan = Plan::compile(
+        vec![
+            Node::Input { shape: shape(1, 5) },
+            param("w", 1, 5, true),
+            binary(Binary::Mul, 0, 1),
+            binary(Binary::Mul, 2, 2),
+            Node::Mean { input: 3 },
+        ],
+        4,
+        Limits::default(),
+    )
+    .unwrap();
+    let initial = [0.4123f32, -0.2251, 0.7567, 0.2358, -0.5231];
+    let input = [0.75f32, 1.25, -0.5, 0.875, 1.5];
+    let opt = AdamW {
+        learning_rate: 0.02,
+        beta1: 0.8,
+        beta2: 0.95,
+        epsilon: 1e-6,
+        weight_decay: 0.01,
+    };
+    let mut count = 0;
+    let mut max = 0.;
+    for fmt in [FloatFormat::F16, FloatFormat::Bf16] {
+        let mut trainer = Trainer::new(
+            gpu.clone(),
+            plan.clone(),
+            &BTreeMap::from([("w".into(), initial.to_vec())]),
+            opt,
+        )
+        .unwrap();
+        trainer
+            .set_mixed_policy(Some(MixedPolicy {
+                format: fmt,
+                loss_scale: 128.,
+                round_activations: false,
+                compact_moments: false,
+            }))
+            .unwrap();
+        assert_eq!(trainer.compact_bytes(), 12);
+        let mut w = f64s(&initial);
+        let mut m = [0.; 5];
+        let mut v = [0.; 5];
+        for step in 1..=12 {
+            let q = w
+                .iter()
+                .map(|&w| f64::from(fmt.decode_f32(fmt.encode_f32(w as f32))))
+                .collect::<Vec<_>>();
+            let mut grad = [0.; 5];
+            let mut loss = 0.;
+            for i in 0..5 {
+                let x = f64::from(input[i]);
+                grad[i] = 2. * x * x * q[i] / 5.;
+                loss += (x * q[i]).powi(2) / 5.;
+                m[i] = f64::from(opt.beta1) * m[i] + (1. - f64::from(opt.beta1)) * grad[i];
+                v[i] =
+                    f64::from(opt.beta2) * v[i] + (1. - f64::from(opt.beta2)) * grad[i] * grad[i];
+                let mh = m[i] / (1. - f64::from(opt.beta1).powi(step));
+                let vh = v[i] / (1. - f64::from(opt.beta2).powi(step));
+                w[i] -= f64::from(opt.learning_rate)
+                    * (mh / (vh.sqrt() + f64::from(opt.epsilon))
+                        + f64::from(opt.weight_decay) * w[i]);
+            }
+            let device = trainer.upload_inputs(&[input.to_vec()]).unwrap();
+            let g = trainer.gradients_device(&device).unwrap();
+            count += near(
+                &trainer.backend().download(&g.trainable["w"]).unwrap(),
+                &grad,
+                2e-5,
+                &mut max,
+            );
+            let report = trainer.step_device(&device).unwrap();
+            count += near(&[report.loss], &[loss], 2e-5, &mut max);
+            count += near(&trainer.parameter("w").unwrap(), &w, 2e-5, &mut max);
+            let (dm, dv) = trainer.moments_device("w").unwrap().unwrap();
+            count += near(
+                &trainer.backend().download(&dm).unwrap(),
+                &m,
+                2e-5,
+                &mut max,
+            );
+            count += near(
+                &trainer.backend().download(&dv).unwrap(),
+                &v,
+                2e-5,
+                &mut max,
+            );
+            if step == 6 {
+                let old = trainer.checkpoint().unwrap();
+                let old_id = trainer.backend().session_id();
+                let dst = backend();
+                assert!(trainer.migrate(dst.clone(), 59).is_err());
+                assert_eq!(trainer.backend().session_id(), old_id);
+                assert_eq!(trainer.checkpoint().unwrap(), old);
+                let migration = trainer.migrate(dst, 60).unwrap();
+                assert_eq!(migration.host_staged_bytes, 120);
+                assert_eq!(migration.native_copy_bytes, 0);
+                assert_eq!(trainer.checkpoint().unwrap(), old);
+                assert_eq!(trainer.compact_bytes(), 12);
+                assert!(trainer.step_device(&device).is_err());
+            }
+        }
+        let checkpoint = trainer.checkpoint().unwrap();
+        trainer.restore_checkpoint(&checkpoint).unwrap();
+        assert_eq!(trainer.compact_bytes(), 12);
+    }
+    eprintln!(
+        "native mixed precision F16/BF16 24 updates {count} independent F64 comparisons max={max}"
+    );
+}
+
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn mixed_scaled_overflow_retries_without_partial_commit() {
+    let gpu = backend();
+    // Forward loss and final true gradient are finite; a large loss
+    // scale overflows the intermediate derivative of (w*tiny)*huge.
+    let s = Shape::SCALAR;
+    let plan = Plan::compile(
+        vec![
+            Node::Input { shape: s },
+            param("w", 1, 1, true),
+            binary(Binary::Mul, 0, 1),
+            Node::Constant {
+                shape: s,
+                values: vec![1e35],
+            },
+            binary(Binary::Mul, 2, 3),
+        ],
+        4,
+        Limits::default(),
+    )
+    .unwrap();
+    let mut trainer = Trainer::new(
+        gpu,
+        plan,
+        &BTreeMap::from([("w".into(), vec![1.])]),
+        AdamW::default(),
+    )
+    .unwrap();
+    let policy = MixedPolicy {
+        format: aixr_precision::FloatFormat::F16,
+        loss_scale: 65536.,
+        round_activations: false,
+        compact_moments: false,
+    };
+    trainer.set_mixed_policy(Some(policy)).unwrap();
+    let feed = trainer.upload_inputs(&[vec![1e-20]]).unwrap();
+    let checkpoint = trainer.checkpoint().unwrap();
+    assert!(trainer.step_mixed_with_backoff(&feed, 0).is_err());
+    assert_eq!(trainer.checkpoint().unwrap(), checkpoint);
+    assert_eq!(trainer.mixed_policy(), Some(policy));
+    let (report, retries) = trainer.step_mixed_with_backoff(&feed, 16).unwrap();
+    assert!(retries > 0);
+    assert_eq!(report.step, 1);
+    assert_eq!(trainer.step_count(), 1);
+    assert!(trainer.mixed_policy().unwrap().loss_scale < policy.loss_scale);
+    assert!(trainer.parameter("w").unwrap()[0] < 1.);
+    eprintln!(
+        "true native scaled gradient overflow replay: {retries} failed uncommitted candidates, successful scale={}",
+        trainer.mixed_policy().unwrap().loss_scale
+    );
+}
+
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn mixed_activation_and_compact_moment_choices_native() {
+    use aixr_precision::FloatFormat;
+    let gpu = backend();
+    let plan = Plan::compile(
+        vec![
+            Node::Input { shape: shape(1, 3) },
+            param("w", 1, 3, true),
+            binary(Binary::Mul, 0, 1),
+            binary(Binary::Mul, 2, 2),
+            Node::Mean { input: 3 },
+        ],
+        4,
+        Limits::default(),
+    )
+    .unwrap();
+    let initial = [0.53125, -0.3125, 0.71875];
+    let input = [0.73f32, 1.17, -0.61];
+    let opt = AdamW {
+        learning_rate: 0.015,
+        beta1: 0.75,
+        beta2: 0.9,
+        epsilon: 1e-5,
+        weight_decay: 0.01,
+    };
+    let mut compared = 0;
+    let mut max = 0.;
+    for fmt in [FloatFormat::F16, FloatFormat::Bf16] {
+        let round = |v: f64| f64::from(fmt.decode_f32(fmt.encode_f32(v as f32)));
+        let mut tr = Trainer::new(
+            gpu.clone(),
+            plan.clone(),
+            &BTreeMap::from([("w".into(), initial.to_vec())]),
+            opt,
+        )
+        .unwrap();
+        tr.set_mixed_policy(Some(MixedPolicy {
+            format: fmt,
+            loss_scale: 64.,
+            round_activations: true,
+            compact_moments: true,
+        }))
+        .unwrap();
+        let mut w = f64s(&initial);
+        let mut m = [0.; 3];
+        let mut v = [0.; 3];
+        for step in 1..=8 {
+            let mut grad = [0.; 3];
+            let mut loss = 0.;
+            for i in 0..3 {
+                let x = f64::from(input[i]);
+                let y = round(x * round(w[i]));
+                loss += round(y * y) / 3.;
+                grad[i] = 2. * y * x / 3.;
+                let nm = f64::from(opt.beta1) * m[i] + (1. - f64::from(opt.beta1)) * grad[i];
+                let nv =
+                    f64::from(opt.beta2) * v[i] + (1. - f64::from(opt.beta2)) * grad[i] * grad[i];
+                let mh = nm / (1. - f64::from(opt.beta1).powi(step));
+                let vh = nv / (1. - f64::from(opt.beta2).powi(step));
+                w[i] -= f64::from(opt.learning_rate)
+                    * (mh / (vh.sqrt() + f64::from(opt.epsilon))
+                        + f64::from(opt.weight_decay) * w[i]);
+                m[i] = round(nm);
+                v[i] = round(nv);
+            }
+            let feed = tr.upload_inputs(&[input.to_vec()]).unwrap();
+            let r = tr.step_device(&feed).unwrap();
+            assert_eq!(r.persistent_moment_bytes, 16);
+            compared += near(&[r.loss], &[loss], 3e-5, &mut max);
+            compared += near(&tr.parameter("w").unwrap(), &w, 3e-5, &mut max);
+            let (dm, dv) = tr.moments_device("w").unwrap().unwrap();
+            compared += near(&tr.backend().download(&dm).unwrap(), &m, 3e-5, &mut max);
+            compared += near(&tr.backend().download(&dv).unwrap(), &v, 3e-5, &mut max);
+        }
+        let ck = tr.checkpoint().unwrap();
+        let mixed = tr.mixed_checkpoint().unwrap();
+        let policy = tr.mixed_policy();
+        tr.set_mixed_policy(None).unwrap();
+        tr.restore_mixed_checkpoint(&mixed).unwrap();
+        assert_eq!(tr.mixed_policy(), policy);
+        let mut damaged = mixed.clone();
+        damaged[12] ^= 1;
+        assert!(tr.restore_mixed_checkpoint(&damaged).is_err());
+        assert_eq!(tr.mixed_checkpoint().unwrap(), mixed);
+        tr.set_mixed_policy(None).unwrap();
+        assert_eq!(tr.checkpoint().unwrap(), ck);
+    }
+    eprintln!(
+        "native compact activation/moment choices: {compared} F64 checks max={max}, moment 16B vs 24B F32"
+    );
+}

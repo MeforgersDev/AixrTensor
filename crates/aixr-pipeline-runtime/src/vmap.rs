@@ -822,3 +822,51 @@ pub fn lower_jvp(source: &tg::Graph, spec: &VmapSpec, limits: &tg::Limits) -> Re
 
 mod reverse;
 pub use reverse::{lower_vjp, VmapVjpPlan, VmapVjpSpec};
+
+/// Explicit checked lane-value transformation. This path uses the same
+/// input-axis convention as native vmap but returns one output TensorSet
+/// or structured error per lane (rather than inventing missing output
+/// payloads). It is intentionally isolated CPU-native execution, not the
+/// single-dispatch vectorized fast path. Default `lower` is unchanged.
+pub fn lower_error_values(
+    source: &tg::Graph,
+    spec: &VmapSpec,
+    check_nan: bool,
+    check_float_division: bool,
+    limits: tg::functional::BatchLimits,
+) -> Result<tg::functional::BatchPlan> {
+    let v = tg::validate(source, &limits.graph).map_err(ext)?;
+    let mut axes = BTreeMap::new();
+    for input in source.inputs.iter().filter(|i| i.constant.is_none()) {
+        let mapped = spec
+            .input_axes
+            .get(&input.id)
+            .ok_or_else(|| bad("functional vmap missing input axis"))?;
+        let mapped = mapped.map(|a| axis(a, input.shape.len() + 1)).transpose()?;
+        axes.insert(input.id.clone(), mapped);
+    }
+    if axes.len() != spec.input_axes.len() || spec.output_axes.len() != source.outputs.len() {
+        return Err(bad("functional vmap axes signature"));
+    }
+    // The output axes are validated but lane reports contain the original
+    // shape by contract. There is no fabricated output for a failed lane.
+    for id in &source.outputs {
+        let a = *spec
+            .output_axes
+            .get(id)
+            .ok_or_else(|| bad("functional vmap missing output axis"))?;
+        axis(a, v.values()[id].shape.len() + 1)?;
+    }
+    tg::functional::compile(
+        &tg::functional::Region::Graph(source.clone()),
+        tg::functional::BatchSpec {
+            lanes: spec.batch,
+            axes,
+            check_nan,
+            check_float_division,
+        },
+        limits,
+    )
+    .map_err(ext)
+}
+pub mod error_masks;

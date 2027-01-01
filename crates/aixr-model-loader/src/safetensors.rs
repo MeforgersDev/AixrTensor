@@ -625,3 +625,64 @@ impl<'a> LlamaSafeModel<'a> {
         })
     }
 }
+
+/// Bounded standard PEFT LoRA inference configuration. Explicitly reject
+/// semantics that are not ordinary A/B low-rank projection scaling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeftLoraConfig {
+    pub rank: usize,
+    pub alpha: f32,
+}
+impl PeftLoraConfig {
+    pub fn parse(raw: &[u8], max_bytes: usize) -> Result<Self> {
+        let value = json(raw, max_bytes)?;
+        let fields = object(&value)?;
+        if field(fields, "peft_type")?.as_str() != Some("LORA") {
+            return Err(bad("PEFT type"));
+        }
+        let rank = number(field(fields, "r")?)?;
+        let alpha = field(fields, "lora_alpha")?
+            .as_f64()
+            .ok_or(bad("PEFT alpha"))? as f32;
+        if rank == 0 || rank > 65536 || !alpha.is_finite() || alpha <= 0. {
+            return Err(bad("PEFT rank/alpha"));
+        }
+        for key in [
+            "use_rslora",
+            "use_dora",
+            "fan_in_fan_out",
+            "lora_bias",
+            "use_qalora",
+        ] {
+            if let Some(v) = fields.get(key) {
+                if v.as_bool() != Some(false) {
+                    return Err(bad("unsupported PEFT variant"));
+                }
+            }
+        }
+        if fields
+            .get("bias")
+            .is_some_and(|v| v.as_str() != Some("none"))
+        {
+            return Err(bad("unsupported PEFT bias"));
+        }
+        for key in [
+            "rank_pattern",
+            "alpha_pattern",
+            "modules_to_save",
+            "layer_replication",
+            "target_parameters",
+            "trainable_token_indices",
+        ] {
+            if let Some(v) = fields.get(key) {
+                if !(v.is_null()
+                    || v.as_object().is_some_and(|x| x.is_empty())
+                    || v.as_array().is_some_and(|x| x.is_empty()))
+                {
+                    return Err(bad("unsupported PEFT pattern/module"));
+                }
+            }
+        }
+        Ok(Self { rank, alpha })
+    }
+}

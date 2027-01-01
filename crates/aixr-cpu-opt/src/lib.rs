@@ -8,6 +8,7 @@
 
 mod affine;
 mod caps;
+mod dot_isa;
 mod error;
 mod gemm;
 mod host_primitive;
@@ -33,6 +34,11 @@ mod weight_view;
 
 pub use affine::{AffineCalibration, AffineWeights};
 pub use caps::{CpuCapabilities, KernelPolicy, ResolvedKernel};
+pub use dot_isa::{
+    AffineDotOutcome, AffineDotRhs, Bf16DotRhs, BlockDotLimits, BlockDotOutcome, BlockDotReport,
+    BlockDotRhs, ByteDotLhs, CompactDotCapabilities, CompactDotKernel, CompactDotLimits,
+    CompactDotOutcome, CompactDotReport, VnniDotRhs,
+};
 pub use error::{CpuError, Result};
 pub use gemm::{
     matmul, matmul_with_report, Activation, Epilogue, GemmConfig, GemmOutcome, GemmReport,

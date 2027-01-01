@@ -33,7 +33,7 @@ $lib=Join-Path $bin "aixr_dlpack.dll.lib"
 $dll=Join-Path $bin "aixr_dlpack.dll"
 if (!(Test-Path $lib) -or !(Test-Path $dll)) { throw "Rust DLL or generated import lib not found" }
 $env:PATH="$bin;$env:PATH"
-foreach ($source in @("dlpack_harness","w18_harness","w19_exchange_harness","w20_retained_harness")) {
+foreach ($source in @("dlpack_harness","w18_harness","w19_exchange_harness","w20_retained_harness","w21_batch_harness")) {
     $sourcePath=Join-Path $PSScriptRoot "$source.c"
     $exe=Join-Path $env:CARGO_TARGET_DIR "$source-$Profile.exe"
     & $clang "--target=x86_64-pc-windows-msvc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-I$(Join-Path $root 'include')" "-isystem" $env:DLPACK_INCLUDE $sourcePath $lib "-o" $exe
@@ -115,7 +115,7 @@ if ((Test-Path $sanDll) -and (Test-Path $sanImport)) {
     $env:PATH="$(Split-Path -Parent $sanDll);$env:PATH"
     $env:ASAN_OPTIONS="detect_leaks=0:halt_on_error=1"
     $san=@("--target=x86_64-pc-windows-msvc","-std=c11","-Wall","-Wextra","-Werror","-Wpedantic","-fsanitize=address","-fno-omit-frame-pointer","-g")
-    foreach ($source in @("dlpack_harness","w18_harness","w19_exchange_harness","w20_retained_harness")) {
+    foreach ($source in @("dlpack_harness","w18_harness","w19_exchange_harness","w20_retained_harness","w21_batch_harness")) {
         $sourcePath=Join-Path $PSScriptRoot "$source.c"
         $sanExe=Join-Path $env:CARGO_TARGET_DIR "$source-win-asan-$Profile.exe"
         & $clang @san "-I$(Join-Path $root 'include')" "-isystem" $env:DLPACK_INCLUDE $sourcePath $lib "-o" $sanExe

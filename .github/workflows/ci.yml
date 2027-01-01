@@ -56,6 +56,8 @@ jobs:
           echo "61d04d0898d4eda1b7fca6a63d8076892c24d04d2dd44aca16452b13acef0ef2  $REF/include/dlpack/dlpack.h" | sha256sum -c
           DLPACK_INCLUDE="$REF/include" sh crates/aixr-dlpack/tests/run_c_harness.sh release
           DLPACK_INCLUDE="$REF/include" bash crates/aixr-dlpack/tests/run_cross_abi.sh release
+          cargo test --locked -p aixr-native-provider -- --ignored --nocapture
+          cargo test --locked -p aixr-pipeline-runtime --test provider_w21 dynamic_provider_graph_entrypoint -- --ignored --nocapture
 
       - name: Native DLPack ABI (Windows)
         if: runner.os == 'Windows'
@@ -72,6 +74,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "reference checkout failed" }
           $env:DLPACK_INCLUDE = (Resolve-Path (Join-Path $ref "include")).Path
           ./crates/aixr-dlpack/tests/run_c_harness.ps1 release
+          $env:CC = "clang.exe"
+          cargo test --locked -p aixr-native-provider -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Native external provider DLL test failed" }
+          cargo test --locked -p aixr-pipeline-runtime --test provider_w21 dynamic_provider_graph_entrypoint -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Native provider graph entry point failed" }
 
   vulkan-build:
     runs-on: ubuntu-latest
@@ -87,13 +94,15 @@ jobs:
       - name: Install Mesa software Vulkan and validation
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers spirv-tools
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers spirv-tools glslang-tools
           ICD="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$ICD"
           echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
           echo "VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation" >> "$GITHUB_ENV"
           echo "AIXR_TEST_REQUIRE_SOFTWARE=1" >> "$GITHUB_ENV"
           echo "MESA_SHADER_CACHE_DISABLE=true" >> "$GITHUB_ENV"
+          echo "AIXR_GLSLANG=$(command -v glslangValidator)" >> "$GITHUB_ENV"
+          echo "AIXR_SPIRV_VAL=$(command -v spirv-val)" >> "$GITHUB_ENV"
       - name: Validate committed shaders
         working-directory: crates/aixr-vulkan/shaders
         run: |
@@ -198,3 +207,9 @@ jobs:
           AIXR_VULKAN_TEST_DEVICE: "0"
           AIXR_VULKAN_TEST_ALLOW_SOFTWARE: "1"
         run: cargo test --locked -p aixr-typed-graph --features vulkan --test float_bridge -- --ignored --test-threads=1 --nocapture
+      - name: Native resident external streams and rank collectives
+        run: cargo test --locked -p aixr-vulkan --test resident_external --test mapped_qualification --test native_collective --test compact_cast -- --ignored --test-threads=1 --nocapture
+      - name: Native generated compute artifacts and recorded decoder
+        run: |
+          cargo test --locked -p aixr-vulkan --test generated_graph -- --ignored --test-threads=1 --nocapture
+          cargo test --locked -p aixr-compact-decoder --features vulkan-model --test recorded_decoder -- --ignored --test-threads=1 --nocapture

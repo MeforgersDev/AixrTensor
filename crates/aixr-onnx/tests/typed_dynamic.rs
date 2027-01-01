@@ -2294,7 +2294,18 @@ mod typed_gpu_coverage {
                 tg::DType::U8 => &["Equal", "Greater", "ReduceMin", "ReduceMax"],
                 tg::DType::Bool => &["And", "Or", "Xor", "Not", "Equal"],
                 tg::DType::F32 => &["Add", "Mul", "Neg", "MatMul"],
-                tg::DType::F64 => &["Add", "Mul", "Neg"],
+                tg::DType::F64 => &[
+                    "Add",
+                    "Sub",
+                    "Mul",
+                    "Div",
+                    "Neg",
+                    "Abs",
+                    "ReduceSum",
+                    "ReduceMin",
+                    "ReduceMax",
+                    "MatMul",
+                ],
             };
             for shape in [[2, 3], [3, 7], [1, 17]] {
                 let (m, k) = (shape[0], shape[1]);
@@ -2316,7 +2327,11 @@ mod typed_gpu_coverage {
                     let bshape = if mat { vec![k, 4] } else { vec![k] };
                     let b = (0..bshape.iter().product::<usize>())
                         .map(|i| {
-                            let v = [-3, -2, 1, 2, 3][i % 5];
+                            let v = if dt == tg::DType::F64 {
+                                [-4, -2, 1, 2, 4][i % 5]
+                            } else {
+                                [-3, -2, 1, 2, 3][i % 5]
+                            };
                             match dt {
                                 tg::DType::U8 => i as i64 % 13 + 5,
                                 tg::DType::Bool => i64::from(i % 3 == 0),
@@ -2416,7 +2431,7 @@ mod typed_gpu_coverage {
                             })
                             .collect()
                     };
-                    let want = if dt.is_float() && mat {
+                    let want = if dt.is_float() && (mat || reduction) {
                         let values = expected.iter().map(|x| *x as f64).collect::<Vec<_>>();
                         let mut lit = native_float_literal(dt, &values);
                         lit.shape = result_shape.clone();
@@ -2433,8 +2448,11 @@ mod typed_gpu_coverage {
                                 let y = b[i % k] as f64;
                                 match op {
                                     "Add" => x + y,
+                                    "Sub" => x - y,
                                     "Mul" => x * y,
+                                    "Div" => x / y,
                                     "Neg" => -x,
+                                    "Abs" => x.abs(),
                                     _ => unreachable!(),
                                 }
                             })
@@ -2453,7 +2471,7 @@ mod typed_gpu_coverage {
                     assert_eq!(ort["Y"], want, "ORT independent oracle {dt:?} {op}");
                     let before = gpu.stats();
                     let result = tg::execute_vulkan(&graph, &input, &limits, &gpu, 1 << 20);
-                    if dt == tg::DType::F64 {
+                    if dt == tg::DType::F64 && !info.shader_float64 {
                         assert!(
                             result.is_err(),
                             "unsupported Float arithmetic was not rejected"
@@ -2477,6 +2495,30 @@ mod typed_gpu_coverage {
                 }
             }
         }
+        // An actual ORT-supported F64 transcendental remains explicitly
+        // unsupported by the native generated double arithmetic kernel.
+        // Exact zero input is a deterministic same-file reference and
+        // checks pretraffic rejection even when shaderFloat64 is available.
+        for shape in [[2, 3], [3, 7], [1, 17]] {
+            let count = shape.iter().product::<usize>();
+            let v = vec![0i64; count];
+            let dt = tg::DType::F64;
+            let fixture = operator_fixture(dt, "Sin", &shape, None, dt, &shape, vec![]);
+            let input = tg::TensorSet::from([("A".into(), literal(dt, &shape, &v))]);
+            let binaries = input
+                .iter()
+                .map(|(id, v)| (id.clone(), binary(v)))
+                .collect::<tg::BinaryTensorSet>();
+            let model = import_typed(&fixture, &limits).unwrap();
+            let graph = model.specialize(&input, &BTreeMap::new()).unwrap();
+            let cpu = tg::execute_binary(&graph, &binaries, &limits).unwrap();
+            let ort = reference_case(&driver, &fixture, &binaries);
+            assert_eq!(cpu["Y"], ort["Y"]);
+            let before = gpu.stats();
+            assert!(tg::execute_vulkan(&graph, &input, &limits, &gpu, 1 << 20).is_err());
+            assert_eq!(before, gpu.stats());
+            rows.push(json!({"dtype":dt,"operation":"Sin","shape":shape,"native":"unsupported_before_traffic","reference":"actual_ORT_1.22_pass","expected_scalars":count}));
+        }
         // Checked invalid input distinct from the valid wrapping fixtures.
         let graph:tg::Graph=serde_json::from_value(json!({"version":1,"inputs":[
             {"id":"A","shape":[2],"dtype":"i32"},{"id":"B","shape":[2],"dtype":"i32"}],
@@ -2499,8 +2541,15 @@ mod typed_gpu_coverage {
             .iter()
             .filter(|r| r["native"] == "unsupported_before_traffic")
             .count();
-        assert_eq!((pass, rejects), (111, 9));
-        let report = json!({"adapter_name":info.name,"adapter_kind":format!("{:?}",info.kind),"uuid":info.uuid,"driver_version":info.driver_version,"api_version":info.api_version,"shader_int64":info.shader_int64,
+        assert_eq!(
+            (pass, rejects),
+            if info.shader_float64 {
+                (141, 3)
+            } else {
+                (111, 33)
+            }
+        );
+        let report = json!({"adapter_name":info.name,"adapter_kind":format!("{:?}",info.kind),"uuid":info.uuid,"driver_version":info.driver_version,"api_version":info.api_version,"shader_int64":info.shader_int64,"shader_float64":info.shader_float64,
             "physical_gpu":"NOT_RUN","external_reference":"actual ONNX Runtime 1.22.0 CPU / same serialized files","timing":"not compared: separate reference processes",
             "software_passes":pass,"unsupported_before_traffic":rejects,"checked_overflow_reject":true,"exact_scalars":exact,"rows":rows});
         println!("TYPED_GPU_COVERAGE {}", report);

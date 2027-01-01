@@ -47,6 +47,21 @@ aixr_dlpack_status_t aixr_dlpack_last_error_code(void);
 aixr_dlpack_status_t aixr_dlpack_last_error_message(char *dst,size_t capacity,size_t *required);
 aixr_dlpack_status_t aixr_dlpack_import_legacy_copy(DLManagedTensor **source,size_t backing_bytes,aixr_dlpack_tensor_t *out);
 aixr_dlpack_status_t aixr_dlpack_import_versioned_copy(DLManagedTensorVersioned **source,size_t backing_bytes,aixr_dlpack_tensor_t *out);
+/* Transactional managed batch (1..256, aggregate 128 MiB logical limit).
+ * Distinct live source tokens and disjoint arrays/backings are required.
+ * Pre-acquisition duplicate/array/prefix errors leave slots unchanged.
+ * After acquisition all source slots are cleared and all deleters called
+ * once; any later failure leaves all output slots unchanged. */
+aixr_dlpack_status_t aixr_dlpack_import_versioned_batch(DLManagedTensorVersioned **sources,const size_t *backing_bytes,size_t count,aixr_dlpack_tensor_t *output);
+/* Pointer-free, non-consuming validated metadata snapshot, no payload read. */
+typedef struct {
+    uint32_t major,minor; uint64_t flags; DLDataType dtype; uint32_t rank;
+    int64_t shape[64],strides[64];
+    uint64_t elements,logical_bytes,backing_bytes,byte_offset,min_byte,max_end;
+} aixr_dlpack_descriptor_info_t;
+aixr_dlpack_status_t aixr_dlpack_inspect_versioned_batch(DLManagedTensorVersioned *const *sources,const size_t *backing_bytes,size_t count,aixr_dlpack_descriptor_info_t *output);
+/* Atomic release: stale/foreign/duplicate token means none released. */
+aixr_dlpack_status_t aixr_dlpack_release_batch(const aixr_dlpack_tensor_t *handles,size_t count);
 /* Opt-in negotiation, versioned only. Modes 1/2 require caller-guaranteed
  * immutable readable producer backing and thread-safe deleter callable on
  * ANY thread through final native handle or exported read-only alias.

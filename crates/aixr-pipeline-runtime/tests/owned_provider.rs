@@ -55,6 +55,21 @@ fn independent_raw(
                     ((i / block) as i128) * outer_stride as i128
                         + ((i % block) as i128) * inner_stride as i128
                 }
+                Axis::Nested {
+                    ref blocks,
+                    ref inner_strides,
+                    outer_stride,
+                    origin,
+                    ..
+                } => {
+                    let mut x = i + origin;
+                    let mut total = 0i128;
+                    for (b, s) in blocks.iter().zip(inner_strides) {
+                        total += (x % b) as i128 * (*s as i128);
+                        x /= b;
+                    }
+                    total + x as i128 * outer_stride as i128
+                }
             };
         }
         positions.push(usize::try_from(p).unwrap() * dtype.bytes());
@@ -199,6 +214,21 @@ fn signed_block_extrema_independent_random_occupancy() {
                                 + ((c % block) as i128) * inner_stride as i128
                         }
                         Axis::Linear { stride } => c as i128 * stride as i128,
+                        Axis::Nested {
+                            ref blocks,
+                            ref inner_strides,
+                            outer_stride,
+                            origin,
+                            ..
+                        } => {
+                            let mut x = c + origin;
+                            let mut total = 0i128;
+                            for (b, s) in blocks.iter().zip(inner_strides) {
+                                total += (x % b) as i128 * (*s as i128);
+                                x /= b;
+                            }
+                            total + x as i128 * outer_stride as i128
+                        }
                     };
                 }
                 coords.push(p);
@@ -270,12 +300,6 @@ fn graph() -> tg::Graph {
                 constant: Some(tg::Data::I32(vec![2])),
             },
             tg::Input {
-                id: "scale".into(),
-                shape: vec![],
-                dtype: tg::DType::F64,
-                constant: Some(tg::Data::F64(vec![tg::FloatScalar::Number(2.0)])),
-            },
-            tg::Input {
                 id: "one".into(),
                 shape: vec![],
                 dtype: tg::DType::I32,
@@ -301,10 +325,10 @@ fn graph() -> tg::Graph {
             ),
             node(
                 "scaled",
-                &["as_f", "scale"],
-                tg::Op::FloatBinary {
-                    op: tg::Binary::Mul,
-                },
+                &["as_f"],
+                // A deliberately unsupported native F64 rule, rather
+                // than using Mul now that it has actual native coverage.
+                tg::Op::FloatPowI { exponent: 2 },
             ),
             node(
                 "as_f",
@@ -372,7 +396,9 @@ fn oracle(feed: &Feeds, result: &tg::BinaryTensorSet) {
     );
     assert_eq!(
         nums(&result["last"]),
-        x.iter().map(|a| (a + 2) * 4 + 1).collect::<Vec<_>>()
+        x.iter()
+            .map(|a| ((a + 2) * 2).pow(2) + 1)
+            .collect::<Vec<_>>()
     );
     assert_eq!(result["x"], original);
     assert_eq!(nums(&result["bias"]), [2]);
@@ -780,7 +806,7 @@ mod ort_reference {
             g.node("Add", &["x", "bias"], "sum", None);
             g.node("Mul", &["sum", "bias"], "twice", None);
             g.node("Cast", &["twice"], "as_f", Some(11));
-            g.node("Mul", &["as_f", "scale"], "scaled", None);
+            g.node("Pow", &["as_f", "scale"], "scaled", None);
             g.node("Cast", &["scaled"], "back", Some(6));
             g.node("Add", &["back", "one"], "last", None);
             for name in ["last", "sum", "x"] {

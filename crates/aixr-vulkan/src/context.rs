@@ -179,8 +179,9 @@ impl Context {
         if external_memory_fd {
             enabled_extensions.push(ash::khr::external_memory_fd::NAME.as_ptr());
         }
-        let enabled_features =
-            vk::PhysicalDeviceFeatures::default().shader_int64(info.shader_int64);
+        let enabled_features = vk::PhysicalDeviceFeatures::default()
+            .shader_int64(info.shader_int64)
+            .shader_float64(info.shader_float64);
         let mut address_enabled = vk::PhysicalDeviceBufferDeviceAddressFeatures::default()
             .buffer_device_address(buffer_address_extension);
         let mut create_info = vk::DeviceCreateInfo::default()

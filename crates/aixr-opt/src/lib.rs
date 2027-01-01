@@ -27,4 +27,6 @@ pub mod typed;
 pub mod typed_cache;
 pub mod typed_fusion;
 
+pub mod block_search;
 pub mod parameter_stage;
+pub mod region_memory;

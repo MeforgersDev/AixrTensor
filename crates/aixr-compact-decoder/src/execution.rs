@@ -130,89 +130,123 @@ impl<'model, 'data> Session<'model, 'data> {
         Ok(out)
     }
     fn step(&mut self, token: usize) -> Result<Vec<f32>> {
-        let model = self.model;
-        let c = &model.config;
-        let mut x = model.embed(token)?;
-        if model.gemma {
-            for value in &mut x {
-                *value *= (c.width as f32).sqrt();
-            }
-            finite(&x)?;
+        let x = self.model.embed(token)?;
+        self.step_input(x, [self.position; 3])
+            .map(|(logits, _)| logits)
+    }
+    pub(crate) fn step_input(
+        &mut self,
+        x: Vec<f32>,
+        axes: [usize; 3],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let result = run_input(self.model, &mut self.cache, x, axes, None)?;
+        self.position += 1;
+        Ok(result)
+    }
+}
+/// Common projection path for token embeddings, media embeddings and
+/// architecture-owned shared KV. Cache slots are never aliased mutably.
+pub(crate) fn run_input(
+    model: &Model<'_>,
+    caches: &mut [Cache],
+    mut x: Vec<f32>,
+    axes: [usize; 3],
+    mapping: Option<&[usize]>,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let c = &model.config;
+    if mapping
+        .is_some_and(|m| m.len() != model.layers.len() || m.iter().any(|s| *s >= caches.len()))
+        || mapping.is_none() && caches.len() != model.layers.len()
+    {
+        return Err(Error::Metadata("decoder KV cache map"));
+    }
+    if x.len() != c.width {
+        return Err(Error::Metadata("decoder embedding size"));
+    }
+    finite(&x)?;
+    if model.gemma {
+        for value in &mut x {
+            *value *= (c.width as f32).sqrt();
         }
-        for (layer, cache) in model.layers.iter().zip(&mut self.cache) {
-            let n = norm(&x, &layer.attention_norm, c.epsilon as f32)?;
-            let mut q = model.project(&layer.query, &n)?;
+        finite(&x)?;
+    }
+    for (index, layer) in model.layers.iter().enumerate() {
+        let slot = mapping.map_or(index, |m| m[index]);
+        let owns = mapping.is_none_or(|m| m[..index].iter().all(|&s| s != slot));
+        let cache = &mut caches[slot];
+        let n = norm(&x, &layer.attention_norm, c.epsilon as f32)?;
+        let mut q = model.project(&layer.query, &n)?;
+        bias(&mut q, layer.query_bias.as_deref())?;
+        head_norm(
+            &mut q,
+            layer.query_norm.as_deref(),
+            model.head_dim,
+            c.epsilon as f32,
+        )?;
+        rotate_axes(
+            &mut q,
+            model.head_dim,
+            &model.frequencies,
+            axes,
+            model.split_half_rope,
+        )?;
+        if owns {
             let mut k = model.project(&layer.key, &n)?;
             let mut v = model.project(&layer.value, &n)?;
-            bias(&mut q, layer.query_bias.as_deref())?;
             bias(&mut k, layer.key_bias.as_deref())?;
             bias(&mut v, layer.value_bias.as_deref())?;
-            head_norm(
-                &mut q,
-                layer.query_norm.as_deref(),
-                model.head_dim,
-                c.epsilon as f32,
-            )?;
             head_norm(
                 &mut k,
                 layer.key_norm.as_deref(),
                 model.head_dim,
                 c.epsilon as f32,
             )?;
-            rotate(
-                &mut q,
-                model.head_dim,
-                &model.frequencies,
-                self.position,
-                model.split_half_rope,
-            )?;
-            rotate(
+            rotate_axes(
                 &mut k,
                 model.head_dim,
                 &model.frequencies,
-                self.position,
+                axes,
                 model.split_half_rope,
             )?;
             cache.append(&k, &v, model.kv_width()?, c.max_sequence)?;
-            if model.gemma {
-                for value in &mut q {
-                    *value *= 1. / (model.head_dim as f32).sqrt();
-                }
-            }
-            let a = attention(c, model.head_dim, model.gemma, &q, cache)?;
-            let a = model.project(&layer.output, &a)?;
-            for (x, a) in x.iter_mut().zip(a) {
-                *x += a;
-            }
-            finite(&x)?;
-            let n = norm(&x, &layer.ffn_norm, c.epsilon as f32)?;
-            let mut gate = model.project(&layer.gate, &n)?;
-            let up = model.project(&layer.up, &n)?;
-            for (g, u) in gate.iter_mut().zip(up) {
-                if model.gemma {
-                    *g = gemma_gelu(*g, model.gemma_fp16_gelu) * u;
-                    continue;
-                }
-                let s = if *g >= 0. {
-                    1. / (1. + (-*g).exp())
-                } else {
-                    let e = g.exp();
-                    e / (1. + e)
-                };
-                *g = *g * s * u;
-            }
-            let down = model.project(&layer.down, &gate)?;
-            for (x, d) in x.iter_mut().zip(down) {
-                *x += d;
-            }
-            finite(&x)?;
         }
-        let n = norm(&x, &model.final_norm, c.epsilon as f32)?;
-        let mut logits = model.project(&model.output, &n)?;
-        bias(&mut logits, model.output_bias.as_deref())?;
-        self.position += 1;
-        Ok(logits)
+        if model.gemma {
+            for value in &mut q {
+                *value *= 1. / (model.head_dim as f32).sqrt();
+            }
+        }
+        let a = attention(c, model.head_dim, model.gemma, &q, cache)?;
+        let a = model.project(&layer.output, &a)?;
+        for (x, a) in x.iter_mut().zip(a) {
+            *x += a;
+        }
+        finite(&x)?;
+        let n = norm(&x, &layer.ffn_norm, c.epsilon as f32)?;
+        let mut gate = model.project(&layer.gate, &n)?;
+        let up = model.project(&layer.up, &n)?;
+        for (g, u) in gate.iter_mut().zip(up) {
+            if model.gemma {
+                *g = gemma_gelu(*g, model.gemma_fp16_gelu) * u;
+                continue;
+            }
+            let s = if *g >= 0. {
+                1. / (1. + (-*g).exp())
+            } else {
+                let e = g.exp();
+                e / (1. + e)
+            };
+            *g = *g * s * u;
+        }
+        let down = model.project(&layer.down, &gate)?;
+        for (x, d) in x.iter_mut().zip(down) {
+            *x += d;
+        }
+        finite(&x)?;
     }
+    let n = norm(&x, &model.final_norm, c.epsilon as f32)?;
+    let mut logits = model.project(&model.output, &n)?;
+    bias(&mut logits, model.output_bias.as_deref())?;
+    Ok((logits, n))
 }
 fn gemma_gelu(input: f32, binary16: bool) -> f32 {
     // GEMMA standard GEGLU with tanh approximation. The optional CPU
@@ -288,19 +322,28 @@ fn rotate(
     position: usize,
     split_half: bool,
 ) -> Result<()> {
+    rotate_axes(x, head, freq, [position; 3], split_half)
+}
+fn rotate_axes(
+    x: &mut [f32],
+    head: usize,
+    freq: &[f32],
+    axes: [usize; 3],
+    split_half: bool,
+) -> Result<()> {
     for h in x.chunks_exact_mut(head) {
         if split_half {
             let (first, second) = h.split_at_mut(head / 2);
-            for ((a, b), &f) in first.iter_mut().zip(second).zip(freq) {
-                let (s, c) = (position as f32 * f).sin_cos();
+            for (i, ((a, b), &f)) in first.iter_mut().zip(second).zip(freq).enumerate() {
+                let (s, c) = (axes[i % 3] as f32 * f).sin_cos();
                 let (x, y) = (*a, *b);
                 *a = x * c - y * s;
                 *b = x * s + y * c;
             }
             continue;
         }
-        for (pair, &f) in h.as_chunks_mut::<2>().0.iter_mut().zip(freq) {
-            let (s, c) = (position as f32 * f).sin_cos();
+        for (i, (pair, &f)) in h.as_chunks_mut::<2>().0.iter_mut().zip(freq).enumerate() {
+            let (s, c) = (axes[i % 3] as f32 * f).sin_cos();
             let (a, b) = (pair[0], pair[1]);
             pair[0] = a * c - b * s;
             pair[1] = a * s + b * c;

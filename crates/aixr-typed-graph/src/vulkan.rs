@@ -274,7 +274,7 @@ pub fn validate_vulkan(
             )));
         }
         let input = &g.values[&node.inputs[0]];
-        let native_f32 = input.dtype == DType::F32
+        let native_float = input.dtype.is_float()
             && matches!(
                 node.op,
                 Op::FloatBinary { .. }
@@ -284,7 +284,7 @@ pub fn validate_vulkan(
                     | Op::FloatMatmul
             );
         if input.dtype.is_float()
-            && !native_f32
+            && !native_float
             && !matches!(
                 node.op,
                 Op::Cast { .. }
@@ -304,13 +304,23 @@ pub fn validate_vulkan(
             )));
         }
         if let Some((axes, keepdim, op)) = float_reduction(&node.op, input.shape.len()) {
-            let shape = vk(gpu.validate_typed_f32_reduction(
-                &input.shape,
-                &axes,
-                keepdim,
-                op,
-                TypedReductionLimits::default(),
-            ))?;
+            let shape = if input.dtype == DType::F64 {
+                vk(gpu.validate_typed_f64_reduction(
+                    &input.shape,
+                    &axes,
+                    keepdim,
+                    op,
+                    TypedReductionLimits::default(),
+                ))?
+            } else {
+                vk(gpu.validate_typed_f32_reduction(
+                    &input.shape,
+                    &axes,
+                    keepdim,
+                    op,
+                    TypedReductionLimits::default(),
+                ))?
+            };
             if shape != g.values[&node.id].shape {
                 return Err(bad("native F32 reduction preflight metadata mismatch"));
             }
@@ -318,10 +328,11 @@ pub fn validate_vulkan(
             // reduced axes are not already a contiguous trailing suffix.
             let mut sorted = axes.clone();
             sorted.sort_unstable();
-            if !sorted
-                .iter()
-                .copied()
-                .eq(input.shape.len() - sorted.len()..input.shape.len())
+            if input.dtype == DType::F32
+                && !sorted
+                    .iter()
+                    .copied()
+                    .eq(input.shape.len() - sorted.len()..input.shape.len())
             {
                 bridge_extra = bridge_extra
                     .checked_add(vk(
@@ -333,22 +344,37 @@ pub fn validate_vulkan(
         let layout_shape = match &node.op {
             Op::FloatBinary { op } => {
                 let rhs = &g.values[&node.inputs[1]];
-                let shape =
-                    vk(gpu.validate_typed_f32_binary(&input.shape, &rhs.shape, f32_binary(*op)))?;
-                let bytes =
-                    vk(TypedDType::F32.resident_bytes_for(g.values[&node.id].elements.max(1)))?;
-                for source in [input, rhs] {
-                    if source.shape != shape {
-                        bridge_extra = bridge_extra
-                            .checked_add(bytes)
-                            .ok_or_else(|| bad("F32 bridge resident estimate overflow"))?;
+                if input.dtype == DType::F64 {
+                    Some(vk(gpu.validate_typed_f64_binary(
+                        &input.shape,
+                        &rhs.shape,
+                        f32_binary(*op),
+                    ))?)
+                } else {
+                    let shape = vk(gpu.validate_typed_f32_binary(
+                        &input.shape,
+                        &rhs.shape,
+                        f32_binary(*op),
+                    ))?;
+                    let bytes =
+                        vk(TypedDType::F32.resident_bytes_for(g.values[&node.id].elements.max(1)))?;
+                    for source in [input, rhs] {
+                        if source.shape != shape {
+                            bridge_extra = bridge_extra
+                                .checked_add(bytes)
+                                .ok_or_else(|| bad("F32 bridge resident estimate overflow"))?;
+                        }
                     }
+                    Some(shape)
                 }
-                Some(shape)
             }
             Op::FloatUnary { op } => {
-                f32_unary(*op)?;
-                vk(gpu.validate_typed_f32_unary(&input.shape))?;
+                let op = f32_unary(*op)?;
+                if input.dtype == DType::F64 {
+                    vk(gpu.validate_typed_f64_unary(&input.shape, op))?;
+                } else {
+                    vk(gpu.validate_typed_f32_unary(&input.shape))?;
+                }
                 Some(input.shape.clone())
             }
             Op::Permute { axes } => Some(vk(gpu.validate_typed_permute(
@@ -465,11 +491,22 @@ pub fn validate_vulkan(
         }
         if let Op::FloatMatmul = node.op {
             let rhs = &g.values[&node.inputs[1]];
-            let (shape, temp) = vk(gpu.validate_typed_f32_matmul(
-                &input.shape,
-                &rhs.shape,
-                TypedReductionLimits::default(),
-            ))?;
+            let (shape, temp) = if input.dtype == DType::F64 {
+                (
+                    vk(gpu.validate_typed_f64_matmul(
+                        &input.shape,
+                        &rhs.shape,
+                        TypedReductionLimits::default(),
+                    ))?,
+                    0,
+                )
+            } else {
+                vk(gpu.validate_typed_f32_matmul(
+                    &input.shape,
+                    &rhs.shape,
+                    TypedReductionLimits::default(),
+                ))?
+            };
             if shape != g.values[&node.id].shape {
                 return Err(bad("native F32 matmul preflight metadata mismatch"));
             }
@@ -619,12 +656,34 @@ pub(crate) fn dispatch(
         ));
     }
     if let Some((axes, keepdim, op)) = float_reduction(op, a.shape().len()) {
-        return vk(gpu.typed_f32_reduce(a, &axes, keepdim, op, TypedReductionLimits::default()));
+        return if a.dtype() == TypedDType::F64 {
+            vk(gpu.typed_f64_reduce(a, &axes, keepdim, op, TypedReductionLimits::default()))
+        } else {
+            vk(gpu.typed_f32_reduce(a, &axes, keepdim, op, TypedReductionLimits::default()))
+        };
     }
     let r = match *op {
-        Op::FloatBinary { op } => gpu.typed_f32_binary(f32_binary(op), a, args[1]),
-        Op::FloatUnary { op } => gpu.typed_f32_unary(f32_unary(op)?, a),
-        Op::FloatMatmul => gpu.typed_f32_matmul(a, args[1], TypedReductionLimits::default()),
+        Op::FloatBinary { op } => {
+            if a.dtype() == TypedDType::F64 {
+                gpu.typed_f64_binary(f32_binary(op), a, args[1])
+            } else {
+                gpu.typed_f32_binary(f32_binary(op), a, args[1])
+            }
+        }
+        Op::FloatUnary { op } => {
+            if a.dtype() == TypedDType::F64 {
+                gpu.typed_f64_unary(f32_unary(op)?, a)
+            } else {
+                gpu.typed_f32_unary(f32_unary(op)?, a)
+            }
+        }
+        Op::FloatMatmul => {
+            if a.dtype() == TypedDType::F64 {
+                gpu.typed_f64_matmul(a, args[1], TypedReductionLimits::default())
+            } else {
+                gpu.typed_f32_matmul(a, args[1], TypedReductionLimits::default())
+            }
+        }
         Op::IntegerMatmul { overflow: ov } => {
             gpu.typed_matmul(a, args[1], overflow(ov), TypedReductionLimits::default())
         }

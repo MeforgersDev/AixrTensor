@@ -16,6 +16,7 @@ pub(crate) enum Kernel {
     QuantizedMatmul,
     CheckFinite,
     CompactMatmul,
+    CompactCast,
     CheckIndices,
     Indexing,
     ScatterAdd,
@@ -24,6 +25,7 @@ pub(crate) enum Kernel {
     NormRowsAffine,
     TypedWords,
     TypedI64,
+    TypedF64,
     TypedReduce,
     TypedScatter,
     TypedParallelReduce,
@@ -48,6 +50,7 @@ impl Kernel {
             Self::QuantizedMatmul => "QuantizedMatmul",
             Self::CheckFinite => "CheckFinite",
             Self::CompactMatmul => "CompactMatmul",
+            Self::CompactCast => "CompactCast",
             Self::CheckIndices => "CheckIndices",
             Self::Indexing => "Indexing",
             Self::ScatterAdd => "ScatterAdd",
@@ -56,6 +59,7 @@ impl Kernel {
             Self::NormRowsAffine => "NormRowsAffine",
             Self::TypedWords => "TypedWords",
             Self::TypedI64 => "TypedI64",
+            Self::TypedF64 => "TypedF64",
             Self::TypedReduce => "TypedReduce",
             Self::TypedScatter => "TypedScatter",
             Self::TypedParallelReduce => "TypedParallelReduce",
@@ -81,6 +85,7 @@ impl Kernel {
             Self::QuantizedMatmul,
             Self::CheckFinite,
             Self::CompactMatmul,
+            Self::CompactCast,
             Self::CheckIndices,
             Self::Indexing,
             Self::ScatterAdd,
@@ -89,6 +94,7 @@ impl Kernel {
             Self::NormRowsAffine,
             Self::TypedWords,
             Self::TypedI64,
+            Self::TypedF64,
             Self::TypedReduce,
             Self::TypedScatter,
             Self::TypedParallelReduce,
@@ -119,6 +125,7 @@ impl Kernel {
             Self::QuantizedMatmul => include_bytes!("../shaders/spv/quantized_matmul.comp.spv"),
             Self::CheckFinite => include_bytes!("../shaders/spv/check_finite.comp.spv"),
             Self::CompactMatmul => include_bytes!("../shaders/spv/compact_matmul.comp.spv"),
+            Self::CompactCast => include_bytes!("../shaders/spv/compact_cast.comp.spv"),
             Self::CheckIndices => include_bytes!("../shaders/spv/check_indices.comp.spv"),
             Self::Indexing => include_bytes!("../shaders/spv/indexing.comp.spv"),
             Self::ScatterAdd => include_bytes!("../shaders/spv/scatter_add.comp.spv"),
@@ -127,6 +134,7 @@ impl Kernel {
             Self::NormRowsAffine => include_bytes!("../shaders/spv/norm_rows_affine.comp.spv"),
             Self::TypedWords => include_bytes!("../shaders/spv/typed_words.comp.spv"),
             Self::TypedI64 => include_bytes!("../shaders/spv/typed_i64.comp.spv"),
+            Self::TypedF64 => include_bytes!("../shaders/spv/typed_f64.comp.spv"),
             Self::TypedReduce => include_bytes!("../shaders/spv/typed_reduce.comp.spv"),
             Self::TypedScatter => include_bytes!("../shaders/spv/typed_scatter.comp.spv"),
             Self::TypedParallelReduce => {
@@ -153,6 +161,7 @@ impl Kernel {
             | Self::TypedWords
             | Self::TypedReduce
             | Self::TypedI64
+            | Self::TypedF64
             | Self::TypedParallelReduce
             | Self::TypedParallelReduce64
             | Self::TypedTiledMatmul64 => 5,
@@ -214,7 +223,36 @@ impl Pipeline {
         ctx.check_health()?;
         kernel.check_descriptor_limits(&ctx)?;
         let binding_count = kernel.binding_count();
-        let words = parse_spirv(kernel.code())?;
+        Self::new_generated(ctx, kernel.code(), binding_count)
+    }
+
+    /// Create a pipeline from internally generated, verified SPIR-V.
+    /// A generated graph fixes the storage-buffer ABI at compile time.
+    pub(crate) fn new_generated(
+        ctx: Arc<Context>,
+        code: &[u8],
+        binding_count: u32,
+    ) -> Result<Self> {
+        ctx.check_health()?;
+        for (name, maximum) in [
+            (
+                "maxPerStageDescriptorStorageBuffers",
+                ctx.info.max_per_stage_descriptor_storage_buffers,
+            ),
+            (
+                "maxDescriptorSetStorageBuffers",
+                ctx.info.max_descriptor_set_storage_buffers,
+            ),
+        ] {
+            if binding_count == 0 || binding_count > maximum {
+                return Err(Error::Limit {
+                    name,
+                    requested: binding_count.into(),
+                    maximum: maximum.into(),
+                });
+            }
+        }
+        let words = parse_spirv(code)?;
         let bindings: Vec<_> = (0..binding_count)
             .map(|binding| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -421,6 +459,7 @@ mod tests {
             Kernel::QuantizedMatmul,
             Kernel::CheckFinite,
             Kernel::CompactMatmul,
+            Kernel::CompactCast,
             Kernel::CheckIndices,
             Kernel::Indexing,
             Kernel::ScatterAdd,

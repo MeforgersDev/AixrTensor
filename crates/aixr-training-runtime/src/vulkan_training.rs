@@ -419,7 +419,41 @@ impl AdamW {
 #[derive(Clone)]
 struct Param {
     value: GpuBuffer,
-    moments: Option<(GpuBuffer, GpuBuffer)>,
+    moments: Option<Moments>,
+}
+#[derive(Clone)]
+enum Moments {
+    F32(GpuBuffer, GpuBuffer),
+    Compact(aixr_vulkan::GpuCompactTensor, aixr_vulkan::GpuCompactTensor),
+}
+impl Moments {
+    fn dense(&self, gpu: &VulkanBackend) -> Result<(GpuBuffer, GpuBuffer)> {
+        Ok(match self {
+            Self::F32(m, v) => (m.clone(), v.clone()),
+            Self::Compact(m, v) => (gpu.f32_from_compact(m)?, gpu.f32_from_compact(v)?),
+        })
+    }
+    fn store(
+        gpu: &VulkanBackend,
+        m: GpuBuffer,
+        v: GpuBuffer,
+        shape: Shape,
+        policy: Option<MixedPolicy>,
+    ) -> Result<Self> {
+        Ok(match policy {
+            Some(p) if p.compact_moments => Self::Compact(
+                gpu.compact_from_f32(&m, &[shape.rows, shape.cols], p.format)?,
+                gpu.compact_from_f32(&v, &[shape.rows, shape.cols], p.format)?,
+            ),
+            _ => Self::F32(m, v),
+        })
+    }
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::F32(m, v) => m.logical_bytes() + v.logical_bytes(),
+            Self::Compact(m, v) => m.packed_word_bytes() + v.packed_word_bytes(),
+        }
+    }
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Report {
@@ -435,6 +469,30 @@ pub struct Report {
     pub persistent_value_bytes: usize,
     pub persistent_moment_bytes: usize,
 }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixedPolicy {
+    pub format: aixr_precision::FloatFormat,
+    pub loss_scale: f32,
+    pub round_activations: bool,
+    pub compact_moments: bool,
+}
+impl MixedPolicy {
+    fn validate(self) -> Result<()> {
+        if !self.loss_scale.is_finite() || self.loss_scale < 1. || self.loss_scale > 65536. {
+            return Err(Error::Invalid("mixed loss scale"));
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub parameter_bytes: usize,
+    pub moment_bytes: usize,
+    pub constant_bytes: usize,
+    pub native_copy_bytes: u64,
+    pub host_staged_bytes: u64,
+}
+#[derive(Clone)]
 pub struct Trainer {
     gpu: VulkanBackend,
     plan: Plan,
@@ -442,6 +500,8 @@ pub struct Trainer {
     frozen_identity: [u8; 32],
     constant: Vec<Option<GpuBuffer>>,
     parameters: BTreeMap<NodeId, Param>,
+    mixed: Option<MixedPolicy>,
+    compact: BTreeMap<NodeId, aixr_vulkan::GpuCompactTensor>,
     step: u64,
     report: Report,
 }
@@ -580,7 +640,7 @@ impl Trainer {
                     let value = gpu.upload(&initial[name])?;
                     let moments = if *trainable {
                         let zeros = filled(shape.elements()?, 0.)?;
-                        Some((gpu.upload(&zeros)?, gpu.upload(&zeros)?))
+                        Some(Moments::F32(gpu.upload(&zeros)?, gpu.upload(&zeros)?))
                     } else {
                         None
                     };
@@ -596,9 +656,159 @@ impl Trainer {
             frozen_identity,
             constant,
             parameters,
+            mixed: None,
+            compact: BTreeMap::new(),
             step: 0,
             report: Report::default(),
         })
+    }
+    /// The master values remain F32; moments have explicit storage policy. Native compact
+    /// storage is constructed atomically from all trainable masters.
+    pub fn set_mixed_policy(&mut self, policy: Option<MixedPolicy>) -> Result<()> {
+        let mut packed = BTreeMap::new();
+        if let Some(p) = policy {
+            p.validate()?;
+            let extra = self
+                .parameters
+                .values()
+                .filter(|x| x.moments.is_some())
+                .try_fold(0usize, |sum, x| {
+                    add(sum, mul(x.value.len().div_ceil(2), 4)?)
+                })?;
+            if add(self.plan.logical_bytes, extra)? > self.plan.limits.max_logical_bytes {
+                return Err(Error::Limit("mixed storage bytes"));
+            }
+            for (&id, state) in &self.parameters {
+                if state.moments.is_some() {
+                    let shape = self.plan.shapes[id];
+                    packed.insert(
+                        id,
+                        self.gpu.compact_from_f32(
+                            &state.value,
+                            &[shape.rows, shape.cols],
+                            p.format,
+                        )?,
+                    );
+                }
+            }
+        }
+        let mut new_moments = BTreeMap::new();
+        for (&id, state) in &self.parameters {
+            if let Some(mom) = &state.moments {
+                let (m, v) = mom.dense(&self.gpu)?;
+                new_moments.insert(
+                    id,
+                    Moments::store(&self.gpu, m, v, self.plan.shapes[id], policy)?,
+                );
+            }
+        }
+        for (id, mom) in new_moments {
+            self.parameters
+                .get_mut(&id)
+                .ok_or(Error::Invalid("parameter generation"))?
+                .moments = Some(mom);
+        }
+        self.compact = packed;
+        self.mixed = policy;
+        Ok(())
+    }
+    pub fn mixed_policy(&self) -> Option<MixedPolicy> {
+        self.mixed
+    }
+    pub fn compact_bytes(&self) -> u64 {
+        self.compact.values().map(|x| x.packed_word_bytes()).sum()
+    }
+    pub fn compact_parameter_device(
+        &self,
+        name: &str,
+    ) -> Result<Option<aixr_vulkan::GpuCompactTensor>> {
+        let id = self
+            .plan
+            .parameter_nodes
+            .get(name)
+            .ok_or(Error::Invalid("unknown parameter"))?;
+        Ok(self.compact.get(id).cloned())
+    }
+    /// Entire candidate generation is built on destination before swapping
+    /// context, including constants, frozen weight, master, moments and
+    /// compact mirrors. Distinct contexts explicitly use host staging.
+    pub fn migrate(&mut self, dest: VulkanBackend, max_bytes: usize) -> Result<MigrationReport> {
+        let mut report = MigrationReport::default();
+        for p in self.parameters.values() {
+            report.parameter_bytes = add(report.parameter_bytes, mul(p.value.len(), 4)?)?;
+            if p.moments.is_some() {
+                report.moment_bytes = add(report.moment_bytes, mul(p.value.len(), 8)?)?;
+            }
+        }
+        for c in self.constant.iter().flatten() {
+            report.constant_bytes = add(report.constant_bytes, mul(c.len(), 4)?)?;
+        }
+        let total = add(
+            add(report.parameter_bytes, report.moment_bytes)?,
+            report.constant_bytes,
+        )?;
+        if total > max_bytes {
+            return Err(Error::Limit("migration bytes"));
+        }
+        let mut move_one = |buf: &GpuBuffer| -> Result<GpuBuffer> {
+            let cap = aixr_vulkan::TransferBudget {
+                max_payload_bytes: buf.logical_bytes(),
+            };
+            let (out, r) = if dest.session_id() == self.gpu.session_id() {
+                dest.copy_device_buffer(buf, 0..buf.len(), cap)?
+            } else {
+                dest.copy_host_staged_from(&self.gpu, buf, 0..buf.len(), cap)?
+            };
+            report.native_copy_bytes = report
+                .native_copy_bytes
+                .checked_add(r.native_device_copy_bytes)
+                .ok_or(Error::Overflow)?;
+            report.host_staged_bytes = report
+                .host_staged_bytes
+                .checked_add(r.host_download_bytes)
+                .and_then(|x| x.checked_add(r.host_upload_bytes))
+                .ok_or(Error::Overflow)?;
+            Ok(out)
+        };
+        let mut constants = reserve(self.constant.len())?;
+        for c in &self.constant {
+            constants.push(c.as_ref().map(&mut move_one).transpose()?);
+        }
+        let mut parameters = BTreeMap::new();
+        let mut packed = BTreeMap::new();
+        for (&id, p) in &self.parameters {
+            let value = move_one(&p.value)?;
+            let moments = p
+                .moments
+                .as_ref()
+                .map(|mom| {
+                    let (m, v) = mom.dense(&self.gpu)?;
+                    Moments::store(
+                        &dest,
+                        move_one(&m)?,
+                        move_one(&v)?,
+                        self.plan.shapes[id],
+                        self.mixed,
+                    )
+                })
+                .transpose()?;
+            if moments.is_some()
+                && let Some(policy) = self.mixed
+            {
+                let sh = self.plan.shapes[id];
+                packed.insert(
+                    id,
+                    dest.compact_from_f32(&value, &[sh.rows, sh.cols], policy.format)?,
+                );
+            }
+            parameters.insert(id, Param { value, moments });
+        }
+        self.gpu = dest;
+        self.constant = constants;
+        self.parameters = parameters;
+        self.compact = packed;
+        self.report = Report::default();
+        Ok(report)
     }
     pub fn plan(&self) -> &Plan {
         &self.plan
@@ -629,7 +839,11 @@ impl Trainer {
             .parameter_nodes
             .get(name)
             .ok_or(Error::Invalid("unknown parameter"))?;
-        Ok(self.parameters[id].moments.clone())
+        self.parameters[id]
+            .moments
+            .as_ref()
+            .map(|m| m.dense(&self.gpu))
+            .transpose()
     }
     fn preflight_inputs(&self, inputs: &[GpuBuffer]) -> Result<()> {
         if inputs.len() != self.plan.inputs.len() {
@@ -653,7 +867,10 @@ impl Trainer {
                     .as_ref()
                     .ok_or(Error::Invalid("missing constant"))?
                     .clone(),
-                Node::Parameter { .. } => self.parameters[&id].value.clone(),
+                Node::Parameter { .. } => match self.compact.get(&id) {
+                    Some(v) => self.gpu.f32_from_compact(v)?,
+                    None => self.parameters[&id].value.clone(),
+                },
                 Node::Unary { op, input } => {
                     let v = &tensor[*input];
                     if matches!(op, Unary::Log | Unary::Sqrt) {
@@ -709,6 +926,25 @@ impl Trainer {
                 )?,
             };
             math.finite(&x, "forward tensor")?;
+            let x = if let Some(policy) = self.mixed {
+                if policy.round_activations
+                    && id != self.plan.loss
+                    && !matches!(
+                        node,
+                        Node::Input { .. } | Node::Constant { .. } | Node::Parameter { .. }
+                    )
+                {
+                    let shape = self.plan.shapes[id];
+                    let packed =
+                        self.gpu
+                            .compact_from_f32(&x, &[shape.rows, shape.cols], policy.format)?;
+                    self.gpu.f32_from_compact(&packed)?
+                } else {
+                    x
+                }
+            } else {
+                x
+            };
             tensor.push(x);
         }
         Ok(tensor)
@@ -731,7 +967,7 @@ impl Trainer {
         let tape = self.forward(inputs, &mut math)?;
         let mut grads = reserve(tape.len())?;
         grads.resize_with(tape.len(), || None);
-        grads[self.plan.loss] = Some(math.constant(1, 1.)?);
+        grads[self.plan.loss] = Some(math.constant(1, self.mixed.map_or(1., |p| p.loss_scale))?);
         for id in (0..tape.len()).rev() {
             if matches!(
                 self.plan.nodes[id],
@@ -862,12 +1098,16 @@ impl Trainer {
         let mut out = BTreeMap::new();
         for (name, &id) in &self.plan.parameter_nodes {
             if self.parameters[&id].moments.is_some() {
-                out.insert(
-                    name.clone(),
-                    grads[id]
-                        .take()
-                        .ok_or(Error::Invalid("missing parameter gradient"))?,
-                );
+                let scaled = grads[id]
+                    .take()
+                    .ok_or(Error::Invalid("missing parameter gradient"))?;
+                math.finite(&scaled, "scaled gradient")?;
+                let gradient = match self.mixed {
+                    Some(p) => math.scale(&scaled, 1. / p.loss_scale)?,
+                    None => scaled,
+                };
+                math.finite(&gradient, "unscaled gradient")?;
+                out.insert(name.clone(), gradient);
             }
         }
         Ok(Gradients {
@@ -900,18 +1140,19 @@ impl Trainer {
         let mut next = BTreeMap::new();
         for (name, &id) in &self.plan.parameter_nodes {
             let old = &self.parameters[&id];
-            let Some((mom, variance)) = old.moments.as_ref() else {
+            let Some(state) = old.moments.as_ref() else {
                 continue;
             };
+            let (mom, variance) = state.dense(&self.gpu)?;
             let grad = g
                 .trainable
                 .get(name)
                 .ok_or(Error::Invalid("missing gradient"))?;
-            let m1 = math.scale(mom, opt.beta1)?;
+            let m1 = math.scale(&mom, opt.beta1)?;
             let m2 = math.scale(grad, 1. - opt.beta1)?;
             let new_m = math.binary(BinaryOp::Add, &m1, &m2)?;
             let square = math.binary(BinaryOp::Mul, grad, grad)?;
-            let v1 = math.scale(variance, opt.beta2)?;
+            let v1 = math.scale(&variance, opt.beta2)?;
             let v2 = math.scale(&square, 1. - opt.beta2)?;
             let new_v = math.binary(BinaryOp::Add, &v1, &v2)?;
             math.finite(&new_m, "AdamW first moment")?;
@@ -930,9 +1171,29 @@ impl Trainer {
                 id,
                 Param {
                     value: new_weight,
-                    moments: Some((new_m, new_v)),
+                    moments: Some(Moments::store(
+                        &self.gpu,
+                        new_m,
+                        new_v,
+                        self.plan.shapes[id],
+                        self.mixed,
+                    )?),
                 },
             );
+        }
+        let mut packed = BTreeMap::new();
+        if let Some(policy) = self.mixed {
+            for (&id, state) in &next {
+                let shape = self.plan.shapes[id];
+                packed.insert(
+                    id,
+                    self.gpu.compact_from_f32(
+                        &state.value,
+                        &[shape.rows, shape.cols],
+                        policy.format,
+                    )?,
+                );
+            }
         }
         // All native commands above have completed and candidate tensors
         // passed scalar finite checks. Only now replace persistent state.
@@ -941,8 +1202,11 @@ impl Trainer {
         let mut moment_bytes = 0usize;
         for p in self.parameters.values() {
             value_bytes = add(value_bytes, mul(p.value.len(), 4)?)?;
-            if p.moments.is_some() {
-                moment_bytes = add(moment_bytes, mul(p.value.len(), 8)?)?;
+            if let Some(mom) = &p.moments {
+                moment_bytes = add(
+                    moment_bytes,
+                    usize::try_from(mom.bytes()).map_err(|_| Error::Overflow)?,
+                )?;
             }
         }
         let report = Report {
@@ -965,9 +1229,47 @@ impl Trainer {
         for (id, state) in next {
             self.parameters.insert(id, state);
         }
+        self.compact = packed;
         self.step = next_step;
         self.report = report;
         Ok(report)
+    }
+    /// Retry a genuinely overflowed scaled reverse pass with a smaller
+    /// loss scale. Failed candidates never publish parameter/moment/step
+    /// state or loss-scale metadata. Non-numerical failures are not retried.
+    pub fn step_mixed_with_backoff(
+        &mut self,
+        inputs: &[GpuBuffer],
+        max_retries: usize,
+    ) -> Result<(Report, usize)> {
+        let old = self
+            .mixed
+            .ok_or(Error::Invalid("mixed training not enabled"))?;
+        if max_retries > 16 {
+            return Err(Error::Limit("mixed retry budget"));
+        }
+        let mut retries = 0;
+        loop {
+            match self.step_device(inputs) {
+                Ok(r) => return Ok((r, retries)),
+                Err(e) => {
+                    let numerical = matches!(
+                        &e,
+                        Error::NonFinite(_) | Error::Native(aixr_vulkan::Error::NonFinite { .. })
+                    );
+                    let scale = self.mixed.expect("set policy").loss_scale;
+                    if !numerical || retries == max_retries || scale <= 1. {
+                        self.mixed = Some(old);
+                        return Err(e);
+                    }
+                    self.mixed = Some(MixedPolicy {
+                        loss_scale: (scale * 0.5).max(1.),
+                        ..old
+                    });
+                    retries += 1;
+                }
+            }
+        }
     }
     pub fn upload_inputs(&self, inputs: &[Vec<f32>]) -> Result<Vec<GpuBuffer>> {
         if inputs.len() != self.plan.inputs.len() {
@@ -1061,10 +1363,11 @@ impl Trainer {
                 .count() as u64,
         );
         for (&id, p) in &self.parameters {
-            if let Some((m, v)) = &p.moments {
+            if let Some(mom) = &p.moments {
+                let (m, v) = mom.dense(&self.gpu)?;
                 bytes_u64(&mut out, id as u64);
                 bytes_u64(&mut out, p.value.len() as u64);
-                for buffer in [&p.value, m, v] {
+                for buffer in [&p.value, &m, &v] {
                     let value = self.gpu.download(buffer)?;
                     bytes_f32(&mut out, &value);
                 }
@@ -1076,6 +1379,71 @@ impl Trainer {
             return Err(Error::Checkpoint("internal length"));
         }
         Ok(out)
+    }
+    /// Versioned mixed artifact preserves loss scale and storage policy.
+    /// The embedded portable F32 master/moment checkpoint keeps its own
+    /// identity/digest, and the outer hash binds the policy.
+    pub fn mixed_checkpoint(&self) -> Result<Vec<u8>> {
+        let inner = self.checkpoint()?;
+        let size = add(8 + 1 + 1 + 1 + 4 + 32, inner.len())?;
+        if size > self.plan.limits.max_checkpoint_bytes {
+            return Err(Error::Limit("mixed checkpoint bytes"));
+        }
+        let mut out = reserve(size)?;
+        out.extend_from_slice(b"AXMIX001");
+        match self.mixed {
+            None => out.extend([0, 0, 0]),
+            Some(p) => out.extend([
+                match p.format {
+                    aixr_precision::FloatFormat::F16 => 1,
+                    aixr_precision::FloatFormat::Bf16 => 2,
+                },
+                u8::from(p.round_activations),
+                u8::from(p.compact_moments),
+            ]),
+        }
+        out.extend_from_slice(&self.mixed.map_or(1., |p| p.loss_scale).to_le_bytes());
+        out.extend_from_slice(&inner);
+        let hash = Sha256::digest(&out);
+        out.extend_from_slice(&hash);
+        Ok(out)
+    }
+    pub fn restore_mixed_checkpoint(&mut self, wire: &[u8]) -> Result<()> {
+        if wire.len() < 47 || wire.len() > self.plan.limits.max_checkpoint_bytes {
+            return Err(Error::Checkpoint("mixed length"));
+        }
+        let (payload, hash) = wire.split_at(wire.len() - 32);
+        if Sha256::digest(payload).as_slice() != hash || &payload[..8] != b"AXMIX001" {
+            return Err(Error::Checkpoint("mixed hash/magic"));
+        }
+        let scale = f32::from_le_bytes(
+            payload[11..15]
+                .try_into()
+                .map_err(|_| Error::Checkpoint("mixed scale"))?,
+        );
+        let policy = match payload[8] {
+            0 if payload[9] == 0 && payload[10] == 0 && scale == 1. => None,
+            tag @ (1 | 2) if payload[9] <= 1 && payload[10] <= 1 => Some(MixedPolicy {
+                format: if tag == 1 {
+                    aixr_precision::FloatFormat::F16
+                } else {
+                    aixr_precision::FloatFormat::Bf16
+                },
+                loss_scale: scale,
+                round_activations: payload[9] != 0,
+                compact_moments: payload[10] != 0,
+            }),
+            _ => return Err(Error::Checkpoint("mixed policy")),
+        };
+        // Restore dense checkpoint first in a fresh isolated generation so
+        // current weights that cannot be represented in the target policy
+        // cannot prevent restoring valid checkpoint weights.
+        let mut candidate = self.clone();
+        candidate.set_mixed_policy(None)?;
+        candidate.restore_checkpoint(&payload[15..])?;
+        candidate.set_mixed_policy(policy)?;
+        *self = candidate;
+        Ok(())
     }
     /// Fully validate checksum, plan/optimizer/frozen-base identity and
     /// every exact tensor element before uploading any candidate state.
@@ -1132,13 +1500,34 @@ impl Trainer {
                 id,
                 Param {
                     value: self.gpu.upload(&w)?,
-                    moments: Some((self.gpu.upload(&m)?, self.gpu.upload(&v)?)),
+                    moments: Some(Moments::store(
+                        &self.gpu,
+                        self.gpu.upload(&m)?,
+                        self.gpu.upload(&v)?,
+                        self.plan.shapes[id],
+                        self.mixed,
+                    )?),
                 },
             );
+        }
+        let mut packed = BTreeMap::new();
+        if let Some(policy) = self.mixed {
+            for (&id, state) in &ready {
+                let shape = self.plan.shapes[id];
+                packed.insert(
+                    id,
+                    self.gpu.compact_from_f32(
+                        &state.value,
+                        &[shape.rows, shape.cols],
+                        policy.format,
+                    )?,
+                );
+            }
         }
         for (id, state) in ready {
             self.parameters.insert(id, state);
         }
+        self.compact = packed;
         self.step = step;
         self.report = Report::default();
         Ok(())

@@ -4,7 +4,9 @@
 //! baseline, not a fused convolution or optimized recurrent kernel.
 
 mod recurrent;
+mod resample;
 mod spatial;
+pub use resample::*;
 mod training;
 mod util;
 

@@ -51,6 +51,67 @@ pub(crate) fn insert(t: InteropTensor) -> Result<DlHandle> {
     r.logical_bytes += bytes;
     Ok(id)
 }
+/// Publish all native handles under a single registry lock.
+pub(crate) fn insert_batch(tensors: Vec<InteropTensor>) -> Result<Vec<DlHandle>> {
+    let mut bytes = 0usize;
+    for t in &tensors {
+        let charge = t.charge_bytes()?;
+        bytes = bytes
+            .checked_add(charge)
+            .ok_or_else(|| err(K::Overflow, "batch registry charge"))?;
+    }
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(tensors.len())
+        .map_err(|_| err(K::Allocation, "batch handle table"))?;
+    let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if tensors.len() > MAX_HANDLES - r.items.len() || bytes > MAX_BYTES - r.logical_bytes {
+        drop(r);
+        return Err(err(K::Limit, "batch registry quota exceeded"));
+    }
+    // Preallocate all generations; a failed generation cannot publish a
+    // proper subset. Generations are never recycled.
+    for _ in &tensors {
+        ids.push(crate::epoch::allocate(HANDLE_NAMESPACE, &NEXT)?);
+    }
+    for (id, t) in ids.iter().copied().zip(tensors) {
+        r.items.insert(id, t);
+    }
+    r.logical_bytes += bytes;
+    Ok(ids)
+}
+/// Remove an entire verified batch before any producer callback can run.
+pub(crate) fn release_batch(ids: &[DlHandle]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut removed = Vec::new();
+    removed
+        .try_reserve_exact(ids.len())
+        .map_err(|_| err(K::Allocation, "batch release table"))?;
+    let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut bytes = 0usize;
+    for id in ids {
+        if !seen.insert(*id) {
+            return Err(err(K::InvalidHandle, "duplicate batch release handle"));
+        }
+        let t = r
+            .items
+            .get(id)
+            .ok_or_else(|| err(K::InvalidHandle, "stale batch release handle"))?;
+        bytes = bytes
+            .checked_add(t.charge_bytes()?)
+            .ok_or_else(|| err(K::Overflow, "batch release charge"))?;
+    }
+    let new_bytes = r
+        .logical_bytes
+        .checked_sub(bytes)
+        .ok_or_else(|| err(K::Native, "batch release charge underflow"))?;
+    for id in ids {
+        removed.push(r.items.remove(id).expect("validated batch token"));
+    }
+    r.logical_bytes = new_bytes;
+    drop(r);
+    drop(removed);
+    Ok(())
+}
 pub(crate) fn tensor(id: DlHandle) -> Result<InteropTensor> {
     registry()
         .lock()

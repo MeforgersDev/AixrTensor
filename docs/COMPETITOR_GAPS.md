@@ -245,3 +245,7 @@ an exhaustive competitor equivalence score. See [W19](MILESTONE_19.md).
 ## W20 verified acceptance
 
 [W20 milestone](MILESTONE_20.md) adds M01/M09/M11/G22 and 23 separately bounded expanded entries. The frozen [W15 qualification](competitive-audit/qualification.json) is 119/131 and 1184/1,354, with 12 open; [W20 expanded qualification](competitive-audit/expanded-qualification-w20.json) is 26/41, with 15 open. These are selected acceptance gates, not an exhaustive equivalence claim. Actual independent Vulkan exchange is software-qualified only; physical DL07 remains open.
+
+## W21 verified acceptance and newly inspected ONNX scope
+
+[W21 milestone](MILESTONE_21.md) closes two prior Windows ABI gates and 13 expanded gates. Frozen first index 121/131 and1195/1354; expanded 39/41 and525/553, two partial gates remain. [Third ONNX index](competitive-audit/onnx-extension-w21.json) identifies ten distinct operator/importer acceptance gates, including two verified partial native CPU spatial slices, no retroactive denominator change.

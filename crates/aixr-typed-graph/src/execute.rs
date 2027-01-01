@@ -995,3 +995,5 @@ fn write_binary(x: &Value) -> Result<crate::BinaryLiteral> {
         bytes,
     })
 }
+
+pub mod functional;

@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+static struct llama_adapter_lora * reference_adapter = NULL;
+
 static int append_token(struct llama_batch_ext *batch, llama_token tok, int32_t pos) {
     int32_t i = llama_batch_ext_add_token(batch, 0, tok);
     if (i < 0) return 1;
@@ -49,6 +51,13 @@ static int run(struct llama_model *model, const llama_token *tokens, int32_t n,
 
     struct llama_context *ctx = llama_init_from_model(model, p);
     if (!ctx) return 1;
+    if (reference_adapter) {
+        float scale = 1.0f;
+        if (llama_set_adapters_lora(ctx, &reference_adapter, 1, &scale) != 0) {
+            llama_free(ctx);
+            return 1;
+        }
+    }
     struct llama_batch_ext *batch = llama_batch_ext_init(ctx);
     if (!batch) {
         llama_free(ctx);
@@ -100,12 +109,17 @@ int main(int argc, char **argv) {
         llama_backend_free();
         return 1;
     }
+    const char * adapter_path = getenv("AIXR_REFERENCE_LORA");
+    if (adapter_path && !(reference_adapter = llama_adapter_lora_init(model, adapter_path))) {
+        llama_model_free(model); llama_backend_free(); return 1;
+    }
     int32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     int status = vocab <= 0;
     for (int32_t i = 0; i < n && !status; ++i)
         if (tokens[i] >= vocab) status = 1;
     if (!status) status = run(model, tokens, n, vocab, true);
     if (!status) status = run(model, tokens, n, vocab, false);
+    if (reference_adapter) llama_adapter_lora_free(reference_adapter);
     llama_model_free(model);
     llama_backend_free();
     if (status) fprintf(stderr, "native llama.cpp comparison failed\n");

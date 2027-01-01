@@ -56,12 +56,17 @@ fn actual_driver_pipeline_cache_fresh_reopen() {
     drop(b);
     let b = open();
     let mut corrupt = packet.clone();
-    corrupt[80] ^= 1;
+    corrupt[48] ^= 1; // check digest even if driver returns no bytes
     assert!(b.enable_pipeline_cache(Some(&corrupt), limit).is_err());
     assert!(b.load_pipeline_cache(&file, 31).is_err());
     let restored = b.load_pipeline_cache(&file, limit).unwrap();
     assert_eq!(info.key, restored.key);
     assert_eq!(restored.initial_native_bytes, packet.len() - 80);
+    if restored.initial_native_bytes == 0 {
+        println!(
+            "driver exported no cache payload; reopened native empty cache, no warm-cache claim"
+        );
+    }
     assert_eq!(restored.pipeline_cache_uuid, info.pipeline_cache_uuid);
     assert_eq!(b.info().uuid, uuid);
     assert_ne!(b.session_id(), first);
@@ -413,4 +418,41 @@ fn actual_allocation_names_aliases_backing_offsets_cache_generations() {
         assert!(b.allocation_inventory().entries.is_empty());
     }
     println!("W20 native allocation inventory exact: 512 two-buffer/alias lifecycle rounds, zero live resources after purge");
+}
+
+#[test]
+#[ignore = "real Vulkan ICD required"]
+fn actual_empty_native_cache_import_does_not_fabricate_header() {
+    use sha2::{Digest, Sha256};
+    let b = open();
+    let limit = 16 * 1024 * 1024;
+    let info = b.enable_pipeline_cache(None, limit).unwrap();
+    // Explicit test fixture for an empty export envelope, not claim that
+    // the current software driver actually returned an empty payload.
+    let envelope = |payload: &[u8]| {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(b"AXVKPC01");
+        packet.extend_from_slice(&info.key);
+        packet.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        packet.extend_from_slice(&Sha256::digest(payload));
+        packet.extend_from_slice(payload);
+        packet
+    };
+    let original = execute(&b);
+    drop(b);
+    let b = open();
+    for len in 1..32 {
+        assert!(b
+            .enable_pipeline_cache(Some(&envelope(&vec![0; len])), limit)
+            .is_err());
+    }
+    let empty = envelope(&[]);
+    assert_eq!(empty.len(), 80);
+    let restored = b.enable_pipeline_cache(Some(&empty), limit).unwrap();
+    assert_eq!(restored.key, info.key);
+    assert_eq!(restored.initial_native_bytes, 0);
+    let reopened = execute(&b);
+    assert_eq!(original, reopened);
+    let actual = b.pipeline_cache_bytes().unwrap();
+    println!("explicit empty-envelope native import: {} exact scalars, initial 0 bytes, current driver exported {} bytes after execution; 31 nonzero short envelopes rejected",original+reopened,actual.len()-80);
 }

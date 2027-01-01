@@ -258,6 +258,10 @@ physical hardware and broader competitor scope remain independent.
 
 W20 verifies actual pretrained model files, seven additional IQ formats, real vocabulary and chat framing, hybrid recurrent/attention state, continuous ragged inference, native expert placement, native typed F32 Vulkan and reverse-mode transformations, durable chunked storage and tuning, device profiling and independent Vulkan/ABI ownership. See [W20 milestone](docs/MILESTONE_20.md) and [expanded qualification](docs/competitive-audit/expanded-qualification-w20.json). Original initial-open weighted index: 1184/1,354 (87.4%); physical qualification remains separate.
 
+## W21 broader native execution
+
+[W21 milestone](docs/MILESTONE_21.md) includes native external provider ABI and mixed execution, native generated/recorded whole-model inference, real pretrained vision/prompt and learned predictor, grouped resident adapters, native F64 Vulkan, actual AVX512 compact dots, region bufferization and masked batching, native rank-group collectives and differentiable spatial resampling. First frozen index 1195/1,354 (88.3%), expanded 39/41; actual physical and remaining platform gates separate. [Additional ONNX audit](docs/competitive-audit/onnx-extension-w21.json).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

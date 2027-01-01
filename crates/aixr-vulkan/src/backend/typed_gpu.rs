@@ -3,6 +3,7 @@
 //! use packed bytes in aligned u32 words; the last padding lanes are zero. I64 uses two u32 words and optional shaderInt64.
 use super::*;
 
+mod float64;
 mod float_bridge;
 mod float_matmul;
 mod gather;
@@ -1017,6 +1018,11 @@ impl VulkanBackend {
         {
             return Err(Error::Unsupported(
                 "native I64 requires advertised shaderInt64".into(),
+            ));
+        }
+        if plan.kernel == Kernel::TypedF64 && !self.info().shader_float64 {
+            return Err(Error::Unsupported(
+                "native F64 requires advertised shaderFloat64".into(),
             ));
         }
         let is_word_owned = plan.is_word_owned();

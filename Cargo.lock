@@ -233,6 +233,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-native-provider"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "aixr-nn"
 version = "0.1.0"
 dependencies = [
@@ -288,6 +295,7 @@ name = "aixr-pipeline-runtime"
 version = "0.1.0"
 dependencies = [
  "aixr-graph",
+ "aixr-native-provider",
  "aixr-typed-graph",
  "aixr-vulkan",
  "serde",
@@ -409,6 +417,7 @@ dependencies = [
  "aixr-checkpoint-grad",
  "aixr-core",
  "aixr-nn",
+ "aixr-precision",
  "aixr-vulkan",
  "sha2",
 ]

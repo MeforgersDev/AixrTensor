@@ -23,6 +23,7 @@ pub use native_fence::{
     WindowedFencePlan,
 };
 mod work;
+pub use execute::functional;
 pub use execute::{
     execute, execute_binary, execute_binary_validated, execute_observed, execute_validated,
     ExecutionProgress, ExecutionReport, NodeEvent, ObservedExecution,

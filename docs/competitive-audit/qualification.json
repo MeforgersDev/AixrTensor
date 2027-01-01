@@ -746,12 +746,24 @@
       "relative_effort_points": 20,
       "qualification": "W20 bounded native acceptance",
       "evidence": "docs/W20_FOREIGN_VULKAN.md"
+    },
+    {
+      "id": "G28",
+      "relative_effort_points": 8,
+      "qualification": "W21 qualification of actual W20 hosted Windows native bounded gate",
+      "evidence": "docs/W21_PLATFORM_QUALIFICATION.md"
+    },
+    {
+      "id": "DL04",
+      "relative_effort_points": 3,
+      "qualification": "W21 qualification of actual W20 hosted Windows native bounded gate",
+      "evidence": "docs/W21_PLATFORM_QUALIFICATION.md"
     }
   ],
-  "qualified_points": 1184,
-  "qualified_rows": 119,
-  "remaining_after_qualified_points": 170,
-  "remaining_after_qualified_rows": 12,
+  "qualified_points": 1195,
+  "qualified_rows": 121,
+  "remaining_after_qualified_points": 159,
+  "remaining_after_qualified_rows": 10,
   "to_half_points": 0,
   "related_remaining_gates": [
     {
@@ -761,30 +773,22 @@
         "G27",
         "D17"
       ],
-      "evidence": "docs/W20_TRANSFER_PROBE.md",
-      "status": "Native UUID/driver and PCI-extension/sysfs readout where observed, real software directed transfer buckets; distinct physical providers/links/collectives/transfer queue remain open."
+      "evidence": "docs/W21_NATIVE_RANK_COLLECTIVES.md",
+      "status": "Actual native software multiple-context rank sums/scatter/broadcast, explicit native FD/staged routes and measured directed bytes. Distinct physical providers, link topology, collective and transfer queue remain open."
     },
     {
       "ids": [
         "DL07"
       ],
-      "evidence": "docs/W20_FOREIGN_VULKAN.md",
-      "status": "Actual independent raw Vulkan FD/fence ownership G22 bounded software proof; physical backend-specific and stream qualification remains."
-    },
-    {
-      "ids": [
-        "G28",
-        "DL04"
-      ],
-      "evidence": "docs/W20_NATIVE_ABI_PORTS.md",
-      "status": "W19 Windows hosted Rust and official DLPack C passed, all-eight C failed due MSVC fopen deprecation; W20 portable fix and new retained request/loader C tests, Linux ASan and cross-target Windows lint passed. Actual W20 Windows C/PE/sanitizer still pending."
+      "evidence": "docs/W21_NATIVE_ABI_STREAM_MEMORY.md",
+      "status": "Actual independent native FD resident stream/ownership, cancellation and multiple compatible logical contexts, no payload staging. Physical backend/device/stream qualification remains."
     },
     {
       "ids": [
         "C07"
       ],
-      "evidence": "docs/W19_DEVICE_RESOURCES.md",
-      "status": "Actual host AVX512F/FMA, portable/AVX2 and AArch64 cross-compile native NEON; AMX/SVE and actual other architecture hardware not qualified."
+      "evidence": "docs/W21_COMPACT_ISA.md",
+      "status": "Actual host AVX512 VNNI/BF16, affine and block quant native loops and actual oneDNN same input; previous AVX512F/FMA/portable/AVX2. AArch64 cross-target strict lint only; actual AMX/NEON/SVE hardware not qualified."
     },
     {
       "ids": [
@@ -792,15 +796,15 @@
         "D10",
         "D12"
       ],
-      "evidence": "docs/W20_NATIVE_DEVICE.md",
-      "status": "Actual named/priority/driver cache and prior ranked allocation/coherent mapping. Driver required/preferred cases, multiple eligible types under pressure, and noncoherent ranges remain unobserved."
+      "evidence": "docs/W21_NATIVE_ABI_STREAM_MEMORY.md",
+      "status": "Actual forced atom-isolated two-resource persistent mapping 70,996 exact bytes, prior ranked/priority and named allocation, no driver required/preferred or noncoherent cases observed; physical multiple eligible heap/type pressure remains."
     },
     {
       "ids": [
         "GF14"
       ],
-      "evidence": "docs/W20_NATIVE_TRANSFORMS_AND_ARTIFACTS.md",
-      "status": "Actual additional resident F32 float binaries/unary/reduction/matmul and VJP. Broader physical backend type/layout/shape and unsupported F64 native coverage remain."
+      "evidence": "docs/W21_NATIVE_F64.md",
+      "status": "Actual strict native F64 shader capability, arithmetic/reduction/matmul, 30 new F64 actual ORT cases; unsupported transcendental explicit. Further full type/shape/code generation and physical hardware remain."
     }
   ],
   "integrated_W16_qualification": {
@@ -904,7 +908,7 @@
     "workspace_native_test_file_lines": 75268,
     "additional_C_header_lines": 5382
   },
-  "expanded_source_audit": "docs/competitive-audit/expanded-qualification-w20.json",
+  "expanded_source_audit": "docs/competitive-audit/expanded-qualification-w21.json",
   "integrated_W20_qualification": {
     "default_regular": 1109,
     "all_feature_regular": 1160,
@@ -922,7 +926,7 @@
     "full_release": "pass",
     "strict_default_and_all_feature_clippy": "pass",
     "windows_gnu_cross_target_strict_clippy": "pass",
-    "actual_windows_hosted_C": "PENDING_HOSTED_CI",
+    "actual_windows_hosted_C": "PASS_RUN_53077460490_NATIVE_C_PE_AND_C_ASAN",
     "native_C_and_external_reference": "pass",
     "integrated_distinct_gates_passed": 63,
     "native_Rust_ASan_tests": 70,
@@ -942,6 +946,53 @@
     "workspace_approx_nonblank_noncomment_lines": 222850,
     "workspace_native_non_test_file_lines": 152047,
     "workspace_native_test_file_lines": 81794,
-    "additional_C_header_lines": 5918
+    "additional_C_header_lines": 5918,
+    "hosted_ci": "3/4 PASS; native Windows CPU/C/PE/C ASan verified; Mesa26.2.4 pipeline-cache header failure"
+  },
+  "additional_onnx_audit": "docs/competitive-audit/onnx-extension-w21.json",
+  "integrated_W21_qualification": {
+    "default_regular": 1151,
+    "all_feature_regular": 1204,
+    "software_vulkan": 268,
+    "software_vulkan_breakdown": {
+      "backend": 168,
+      "graph": 28,
+      "typed_graph": 21,
+      "runtime": 17,
+      "pipeline": 23,
+      "model": 5,
+      "recorded_model": 1,
+      "training": 5
+    },
+    "shader_modules": 31,
+    "full_release": "pass",
+    "strict_default_and_all_feature_clippy": "pass",
+    "windows_gnu_cross_target_strict_clippy": "pass",
+    "aarch64_cpu_cross_target_strict_clippy": "pass",
+    "actual_windows_hosted_C_W20": "PASS_RUN_53077460490_NATIVE_PE_AND_C_ASAN",
+    "actual_windows_hosted_C_W21": "PENDING_HOSTED_CI",
+    "native_C_and_external_reference": "pass",
+    "integrated_distinct_gates_passed": 77,
+    "native_Rust_ASan_tests": 72,
+    "native_C_ASan_UBSan": "pass",
+    "LeakSanitizer": "NOT_RUN_PTRACE_RESTRICTED",
+    "actual_pretrained_vision_language_logits": 147840,
+    "actual_SmolVLM_vision_connector_values": 12864,
+    "actual_captured_pretrained_llama_logits": 6144,
+    "actual_new_F64_ORT_cases": 30,
+    "actual_new_F64_ORT_values": 306,
+    "actual_typed_GPU_ORT_cases": 141,
+    "actual_typed_GPU_ORT_values": 1570,
+    "actual_functional_mask_ORT_values": 1935,
+    "actual_oneDNN_int_BF16_affine_block_values": 5593,
+    "actual_native_rank_collective_values": 31872,
+    "actual_resample_ORT_cases": 52,
+    "actual_resample_ORT_values": 3600,
+    "physical_gpu": "NOT_RUN",
+    "workspace_native_raw_lines": 260177,
+    "workspace_approx_nonblank_noncomment_lines": 248397,
+    "workspace_native_non_test_file_lines": 169897,
+    "workspace_native_test_file_lines": 90280,
+    "additional_C_header_lines": 6562
   }
 }

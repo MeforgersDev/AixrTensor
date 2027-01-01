@@ -43,13 +43,26 @@ pub use backend::{
 };
 pub use backend::{ComputeObservation, ComputeProfile, TimestampCapability, TimestampObservation};
 #[cfg(target_os = "linux")]
-pub use backend::{ExternalMemoryTicket, ForeignVulkanImportReport, ForeignVulkanMemory};
+pub use backend::{
+    ExternalMemoryTicket, ExternalStreamLimits, ExternalStreamOp, ExternalStreamPlanSummary,
+    ExternalStreamReport, ForeignVulkanImportReport, ForeignVulkanMemory, PendingExternalStream,
+    PendingResidentExternal, ResidentExternalReport, ResidentExternalStream,
+};
+pub use backend::{
+    GeneratedCompiler, GeneratedCompilerStats, GeneratedGraph, GeneratedLimits, GeneratedNode,
+    GeneratedOp, GraphShape, RecordedGraph, RecordedGraphStats,
+};
 pub use backend::{GgmlWorkLimit, GpuGgmlMatrix};
 pub use backend::{
     GpuSparseMatrix, GpuSparseSequence, SparseFormat, SparseMatrixSpec, SparsePayload,
     SparseSequenceLimits, SparseSequencePreflight, SparseWorkLimits,
 };
+pub use backend::{HostMemoryTypeInfo, NativeMappedQualification, NativeMappedRequirements};
 pub use backend::{ImageArenaInfo, ImageWords, NativeImageArena, ResourceRange};
+pub use backend::{
+    NativeCollectiveKind, NativeCollectiveLimits, NativeCollectiveOutcome, NativeCollectiveReport,
+    NativeCollectiveRoute, NativeRankGroup, NativeRankTransfer,
+};
 pub use backend::{
     SignedFenceDType, SignedFenceEvent, SignedFenceEventInfo, SignedFenceExecution,
     SignedFenceStatus, SignedFenceValues,

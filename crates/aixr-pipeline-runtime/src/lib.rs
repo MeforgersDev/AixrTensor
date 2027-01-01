@@ -1111,6 +1111,11 @@ pub mod asynchronous;
 pub mod partition;
 
 pub mod custom_primitive;
+pub mod external_provider;
+pub mod layout_negotiation;
+pub mod mixed_native;
 pub mod owned_layout;
+pub mod provider_lifecycle;
+pub mod quant_ancillary;
 pub mod typed_provider;
 pub mod vmap;

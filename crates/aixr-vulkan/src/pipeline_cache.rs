@@ -47,7 +47,7 @@ fn decode<'a>(bytes: &'a [u8], key: &[u8; 32], max: usize) -> Result<&'a [u8]> {
     }
     let len = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().unwrap()))
         .map_err(|_| Error::Overflow)?;
-    if len > max || len < NATIVE_HEADER || bytes.len() - HEADER != len {
+    if len > max || (len != 0 && len < NATIVE_HEADER) || bytes.len() - HEADER != len {
         return Err(invalid("invalid payload length"));
     }
     let payload = &bytes[HEADER..];
@@ -58,7 +58,7 @@ fn decode<'a>(bytes: &'a [u8], key: &[u8; 32], max: usize) -> Result<&'a [u8]> {
 }
 fn encode(payload: &[u8], key: &[u8; 32], max: usize) -> Result<Vec<u8>> {
     checked_limit(max)?;
-    if !(NATIVE_HEADER..=max).contains(&payload.len()) {
+    if payload.len() > max || (!payload.is_empty() && payload.len() < NATIVE_HEADER) {
         return Err(invalid(
             "driver payload exceeds size ceiling or lacks header",
         ));
@@ -72,8 +72,14 @@ fn encode(payload: &[u8], key: &[u8; 32], max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn native_header(payload: &[u8], vendor: u32, device: u32, uuid: &[u8; 16]) -> Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
     if payload.len() < NATIVE_HEADER {
-        return Err(invalid("truncated driver header"));
+        return Err(invalid(&format!(
+            "truncated driver header ({} nonzero bytes)",
+            payload.len()
+        )));
     }
     let word = |i| u32::from_le_bytes(payload[i..i + 4].try_into().unwrap());
     if word(0) != 32
@@ -112,6 +118,7 @@ impl NativePipelineCache {
         }
         h.update([
             u8::from(ctx.info.shader_int64),
+            u8::from(ctx.info.shader_float64),
             u8::from(ctx.buffer_address_extension),
             u8::from(ctx.external_memory_fd),
             u8::from(ctx.memory_budget_extension),
@@ -167,8 +174,17 @@ impl NativePipelineCache {
         if status != vk::Result::SUCCESS {
             return Err(Error::vk("vkGetPipelineCacheData size", status));
         }
-        if !(NATIVE_HEADER..=self.info.max_native_bytes).contains(&size) {
-            return Err(invalid("driver size exceeds cache ceiling"));
+        if size > self.info.max_native_bytes || (size != 0 && size < NATIVE_HEADER) {
+            return Err(invalid(&format!(
+                "driver size {size} outside header or cache ceiling {}",
+                self.info.max_native_bytes
+            )));
+        }
+        // The driver may report an empty binary cache. Persist a checked
+        // empty envelope; initialDataSize=0 is a valid fresh native cache.
+        // Never fabricate header bytes; malformed nonempty data still rejects.
+        if size == 0 {
+            return encode(&[], &self.info.key, self.info.max_native_bytes);
         }
         let mut data = vec![0u8; size];
         let status = unsafe {
@@ -245,6 +261,21 @@ pub(crate) fn write_new(path: &Path, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_native_payload_has_checked_envelope_but_no_fabricated_header() {
+        let key = [5; 32];
+        let packet = encode(&[], &key, 128).unwrap();
+        assert_eq!(packet.len(), HEADER);
+        assert!(decode(&packet, &key, 128).unwrap().is_empty());
+        assert!(native_header(&[], 1, 2, &[0; 16]).is_ok());
+        for len in 1..NATIVE_HEADER {
+            assert!(encode(&vec![0; len], &key, 128).is_err());
+            assert!(native_header(&vec![0; len], 1, 2, &[0; 16]).is_err());
+        }
+        let mut corrupt = packet;
+        corrupt[48] ^= 1;
+        assert!(decode(&corrupt, &key, 128).is_err());
+    }
     #[test]
     fn bounded_envelope_detects_every_single_bit_flip() {
         let key = [7; 32];

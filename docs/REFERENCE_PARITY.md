@@ -342,3 +342,7 @@ inferred from software or cross-target compilation.
 ## W20 additional actual reference gates
 
 [W20 milestone](MILESTONE_20.md) records actual unmodified pretrained llama.cpp, real tokenizer/chat, seven new GGML IQ grids, actual GGML SSM, resident F32 typed Vulkan and same-file ORT, native independent external Vulkan runtime and C ABI. Source-only comparisons for JAX/IREE/Triton/TensorStore/MLIR/vLLM are separately labeled and independently verified; they do not constitute external runtime parity or generalized speedup.
+
+## W21 actual external reference additions
+
+[W21 milestone](MILESTONE_21.md) adds actual native oneDNN 3.7.2 compact integer/BF16/affine/block dots, real SmolVLM vision/language logical decoded reference, captured pretrained TinyStories, real native GGUF adapter reference, real F64 typed ONNX, native functional transformed mask same-file reference and actual GridSample/Resize ORT, native C/plugin/Windows ABI evidence. Strict logical decoded versus same-packed activation results are separately labeled. No physical hardware or universal speed equivalence is inferred.
