@@ -287,12 +287,44 @@ fn bias(values: &mut [f32], bias: Option<&[f32]>) -> Result<()> {
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).fold(0., |s, (&x, &y)| s + x * y)
 }
-fn norm(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>> {
-    let adjusted = dot(x, x) / x.len() as f32 + eps;
-    if !adjusted.is_finite() {
+/// Arithmetic order for native F32 RMS normalization. The wide policy
+/// retains F32-rounded products, sums them in F64, and rounds the mean
+/// back to F32 before epsilon, square root, and affine scaling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RmsReduction {
+    #[default]
+    SequentialF32,
+    RoundedSquaresF64,
+}
+
+fn rms_inverse(x: &[f32], eps: f32, reduction: RmsReduction) -> Result<f32> {
+    if x.is_empty() || !eps.is_finite() || eps < 0.0 {
+        return Err(Error::Metadata("RMS normalization geometry/epsilon"));
+    }
+    let mean = match reduction {
+        RmsReduction::SequentialF32 => dot(x, x) / x.len() as f32,
+        RmsReduction::RoundedSquaresF64 => {
+            (x.iter().map(|&v| f64::from(v * v)).sum::<f64>() / x.len() as f64) as f32
+        }
+    };
+    let adjusted = mean + eps;
+    if !adjusted.is_finite() || adjusted <= 0.0 {
         return Err(Error::Nonfinite);
     }
-    let inv = 1. / adjusted.sqrt();
+    let inv = 1.0 / adjusted.sqrt();
+    if !inv.is_finite() {
+        return Err(Error::Nonfinite);
+    }
+    Ok(inv)
+}
+
+/// Native affine RMS normalization with explicit reduction arithmetic.
+/// Both modes use F32 input, scale, weight and output storage.
+pub fn rms_normalize(x: &[f32], w: &[f32], eps: f32, reduction: RmsReduction) -> Result<Vec<f32>> {
+    if x.len() != w.len() {
+        return Err(Error::Metadata("RMS normalization weight shape"));
+    }
+    let inv = rms_inverse(x, eps, reduction)?;
     let mut out = zeros(x.len())?;
     for ((y, &x), &w) in out.iter_mut().zip(x).zip(w) {
         *y = x * inv * w;
@@ -300,17 +332,28 @@ fn norm(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>> {
     finite(&out)?;
     Ok(out)
 }
+
+fn norm(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>> {
+    rms_normalize(x, w, eps, RmsReduction::SequentialF32)
+}
+
 fn head_norm(x: &mut [f32], weight: Option<&[f32]>, hd: usize, eps: f32) -> Result<()> {
+    head_norm_with_reduction(x, weight, hd, eps, RmsReduction::SequentialF32)
+}
+
+fn head_norm_with_reduction(
+    x: &mut [f32],
+    weight: Option<&[f32]>,
+    hd: usize,
+    eps: f32,
+    reduction: RmsReduction,
+) -> Result<()> {
     if let Some(w) = weight {
-        if w.len() != hd || !x.len().is_multiple_of(hd) {
+        if hd == 0 || w.len() != hd || !x.len().is_multiple_of(hd) {
             return Err(Error::Metadata("head norm shape"));
         }
         for chunk in x.chunks_exact_mut(hd) {
-            let ms = dot(chunk, chunk) / hd as f32 + eps;
-            if !ms.is_finite() {
-                return Err(Error::Nonfinite);
-            }
-            let inv = 1. / ms.sqrt();
+            let inv = rms_inverse(chunk, eps, reduction)?;
             for (value, &scale) in chunk.iter_mut().zip(w) {
                 *value = *value * inv * scale;
             }

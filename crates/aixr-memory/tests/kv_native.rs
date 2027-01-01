@@ -138,6 +138,9 @@ fn respond(
     Ok(())
 }
 fn serve(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
+    // Accepted sockets can inherit the listener's nonblocking mode on
+    // Windows. This fixture deliberately uses timeout-bounded blocking I/O.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(&mut stream);
@@ -716,6 +719,36 @@ fn malformed_and_timeout_responses_are_errors() {
         HttpStore::new("192.0.2.1:80".parse().unwrap(), limits()),
         Err(KvError::Invalid(_))
     ));
+}
+
+#[test]
+fn http_fixture_accepts_inherited_nonblocking_socket_and_waits_for_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shared = Shared::default();
+    let (accepted, ready) = std::sync::mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        // Reproduce the inherited socket mode even on platforms where accept
+        // normally returns a blocking stream.
+        stream.set_nonblocking(true).unwrap();
+        accepted.send(()).unwrap();
+        serve(stream, &shared).unwrap();
+    });
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    // The accepted socket must wait for a header rather than fail WouldBlock.
+    thread::sleep(Duration::from_millis(25));
+    client
+        .write_all(b"HEAD /v1/objects/missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 404"));
+    worker.join().unwrap();
 }
 
 struct DelayedRead {

@@ -1,7 +1,9 @@
 #[path = "../../aixr-model-loader/tests/support/llama.rs"]
 mod fixture;
 use aixr_compact_decoder::native_prompt::{MediaEmbedding, Positioned, PromptItem};
-use aixr_compact_decoder::{load_gemma, load_qwen3, Error, LayerPrefillOptions, Limits};
+use aixr_compact_decoder::{
+    load_gemma, load_qwen3, Error, LayerPrefillOptions, Limits, RmsReduction,
+};
 use fixture::*;
 #[test]
 fn layer_major_causal_text_media_matches_sequential_cache_and_logits() {
@@ -68,6 +70,31 @@ fn layer_major_causal_text_media_matches_sequential_cache_and_logits() {
                 );
                 checked += items.len() * V;
             }
+            // The explicit wide policy must be invariant under partitioning
+            // a causal prefill; it must not leak into default inference.
+            let options = LayerPrefillOptions {
+                rms_reduction: RmsReduction::RoundedSquaresF64,
+                ..Default::default()
+            };
+            let mut wide = s.fork().unwrap();
+            let out = wide
+                .append_positioned_layer_major(&items, options, || false)
+                .unwrap();
+            let mut partitioned = s.fork().unwrap();
+            let mut logits = Vec::new();
+            for chunk in items.chunks(3) {
+                logits.extend(
+                    partitioned
+                        .append_positioned_layer_major(chunk, options, || false)
+                        .unwrap()
+                        .logits,
+                );
+            }
+            assert_eq!(out.logits, logits);
+            assert_eq!(
+                wide.snapshot(1 << 20).unwrap(),
+                partitioned.snapshot(1 << 20).unwrap()
+            );
             let before = s.snapshot(1 << 20).unwrap();
             let mut polls = 0;
             assert!(matches!(

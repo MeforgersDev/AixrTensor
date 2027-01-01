@@ -19,8 +19,8 @@ pub mod vulkan_adapter;
 #[cfg(feature = "vulkan-model")]
 pub mod vulkan_model;
 pub use execution::{
-    BatchLimits, BatchOutput, BatchStats, ContextShiftReport, LayerPrefillOptions,
-    LayerPrefillOutput, Session,
+    rms_normalize, BatchLimits, BatchOutput, BatchStats, ContextShiftReport, LayerPrefillOptions,
+    LayerPrefillOutput, RmsReduction, Session,
 };
 pub use load::{
     load, load_allow_text_metadata, load_gemma, load_llama, load_llama_safetensors, load_qwen2,

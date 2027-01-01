@@ -4,7 +4,8 @@
 //! lengths (no cross-sequence or padded positions), and each sequence owns
 //! a private/COW KV page view.
 use super::{
-    attention, bias, dot, gemma_gelu, head_norm, norm, rotate, rotate_axes, Cache, Session,
+    attention, bias, dot, gemma_gelu, head_norm, head_norm_with_reduction, norm, rms_normalize,
+    rotate, rotate_axes, Cache, RmsReduction, Session,
 };
 use crate::native_prompt::{Positioned, PromptItem};
 use crate::{add, finite, mul, zeros, Error, Model, Result};
@@ -440,6 +441,8 @@ pub struct LayerPrefillOptions {
     /// Explicitly quantize Q8_0 matrix activations; other weight formats
     /// retain their ordinary native activation product.
     pub q8_activation_policy: Option<Q8ActivationPolicy>,
+    /// Explicit RMS reduction order for all normalization in this prefill.
+    pub rms_reduction: RmsReduction,
 }
 impl Default for LayerPrefillOptions {
     fn default() -> Self {
@@ -450,6 +453,7 @@ impl Default for LayerPrefillOptions {
             max_dot_terms: 2_000_000_000,
             activation_tile: 8,
             q8_activation_policy: None,
+            rms_reduction: RmsReduction::default(),
         }
     }
 }
@@ -563,7 +567,7 @@ impl Session<'_, '_> {
             }
             let normalized = x
                 .iter()
-                .map(|r| norm(r, &layer.attention_norm, eps))
+                .map(|r| rms_normalize(r, &layer.attention_norm, eps, options.rms_reduction))
                 .collect::<Result<Vec<_>>>()?;
             let mut q = m.project_rows(
                 &layer.query,
@@ -599,8 +603,20 @@ impl Session<'_, '_> {
                 bias(&mut q[row], layer.query_bias.as_deref())?;
                 bias(&mut k[row], layer.key_bias.as_deref())?;
                 bias(&mut v[row], layer.value_bias.as_deref())?;
-                head_norm(&mut q[row], layer.query_norm.as_deref(), m.head_dim, eps)?;
-                head_norm(&mut k[row], layer.key_norm.as_deref(), m.head_dim, eps)?;
+                head_norm_with_reduction(
+                    &mut q[row],
+                    layer.query_norm.as_deref(),
+                    m.head_dim,
+                    eps,
+                    options.rms_reduction,
+                )?;
+                head_norm_with_reduction(
+                    &mut k[row],
+                    layer.key_norm.as_deref(),
+                    m.head_dim,
+                    eps,
+                    options.rms_reduction,
+                )?;
                 rotate_axes(
                     &mut q[row],
                     m.head_dim,
@@ -641,7 +657,7 @@ impl Session<'_, '_> {
             residual(&mut x, output)?;
             let normalized = x
                 .iter()
-                .map(|r| norm(r, &layer.ffn_norm, eps))
+                .map(|r| rms_normalize(r, &layer.ffn_norm, eps, options.rms_reduction))
                 .collect::<Result<Vec<_>>>()?;
             let mut gate = m.project_rows(
                 &layer.gate,
@@ -684,7 +700,7 @@ impl Session<'_, '_> {
         }
         let normalized = x
             .iter()
-            .map(|r| norm(r, &m.final_norm, eps))
+            .map(|r| rms_normalize(r, &m.final_norm, eps, options.rms_reduction))
             .collect::<Result<Vec<_>>>()?;
         let mut logits = m.project_rows(
             &m.output,

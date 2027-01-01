@@ -370,3 +370,51 @@ pretrained multimodal threshold remains unmet as documented above.
 
 The separately executed pinned ONNX Runtime 1.22.0 provider comparison
 also passed: twelve mixed-provider runs, 228 exact scalar outputs.
+
+### Explicit RMS reduction arithmetic
+
+The compact decoder now exposes `RmsReduction::RoundedSquaresF64` for
+native affine RMS normalization and layer-major prefill. F32 products
+are rounded before summation in F64; the mean is rounded to F32 before
+epsilon, square root, and the affine multiplication. The existing
+sequential F32 policy remains the default. Input geometry, epsilon,
+nonfinite intermediates and output are checked.
+
+The independent GGML CPU graph runner at pinned llama.cpp
+`7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1` uses actual
+`ggml_rms_norm` and `ggml_mul`. Across 168 cases (14 widths, three
+epsilon values, four input distributions), all 29,100 wide-mode F32
+outputs match bit for bit; the sequential policy matches 7,716 of
+these bits. The independent runner and exact comparison test are in
+`crates/aixr-compact-decoder/tests/reference/run_rms_reference.sh`.
+The native layer-major test additionally checks wide-policy causal
+partition invariance and exact cache snapshots without changing the
+existing default-policy golden results.
+
+The full original pretrained text comparison is still not qualified:
+a wide-sum diagnostic with the fused Q8 policy gave max error
+1.14932919 and relative L2 .07586166 (unchanged caps .75/.04).
+An external callback trace reproduced the original reference artifact
+byte for byte. In its first two text positions, two of 1,152 initial
+normalized activation quantization codes differed before projection;
+the first 64 media positions had zero changed codes and exact first
+Q/K/V projection bits. Later normalized and projected values diverged.
+Using the actual external dot/softmax/SwiGLU routines in an isolated
+diagnostic, with a rotary recurrence and wide RMS, still yielded max
+.95704818 and relative L2 .06351971. No external runtime dependency or
+threshold adjustment was introduced.
+
+### Platform conformance
+
+A hosted Windows run passed 1,351 regular CPU tests before encountering
+platform-specific lint. The separate Unix/non-Unix checkpoint directory
+sync and activation-directory creation paths retain their original
+semantics and pass strict Windows-target workspace lint. Non-Unix
+durable directory sync remains explicitly unqualified. A subsequent
+Windows run exposed an intermittent HTTP test-fixture socket mode:
+the accepted connection must be explicitly blocking before installing
+blocking read/write timeouts. A forced-inherited-nonblocking regression
+reproduced `WouldBlock` before this correction and passes afterwards.
+All eleven KV tests and twenty repetitions of actual HTTP cache
+coalescing passed on Linux; the Windows-target strict lint passed.
+Final hosted Windows completion remains a separate gate.

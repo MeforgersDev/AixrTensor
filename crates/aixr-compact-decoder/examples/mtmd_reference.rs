@@ -67,14 +67,15 @@ fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     assert!(
         args.len() == 5 || args.len() == 6,
-        "usage: mtmd_reference text.gguf vision.gguf original.ppm external.bin [--full-vision|--vision-only|--vision-only-q8|--vision-only-q8-f16|--layer-major-q8|--layer-major-q8-fused|--vision-only-q8-fused-f16]"
+        "usage: mtmd_reference text.gguf vision.gguf original.ppm external.bin [--full-vision|--vision-only|--vision-only-q8|--vision-only-q8-f16|--layer-major-q8|--layer-major-q8-fused|--layer-major-q8-fused-wide-rms|--vision-only-q8-fused-f16]"
     );
     let full = args.len() == 6 && args[5] == "--full-vision";
     let fused_vision = args.len() == 6 && args[5] == "--vision-only-q8-fused-f16";
     let f16_vision = args.len() == 6 && (args[5] == "--vision-only-q8-f16" || fused_vision);
     let q8_vision = args.len() == 6 && (args[5] == "--vision-only-q8" || f16_vision);
     let vision_only = args.len() == 6 && (args[5] == "--vision-only" || q8_vision);
-    let fused_text = args.len() == 6 && args[5] == "--layer-major-q8-fused";
+    let wide_rms = args.len() == 6 && args[5] == "--layer-major-q8-fused-wide-rms";
+    let fused_text = args.len() == 6 && (args[5] == "--layer-major-q8-fused" || wide_rms);
     let layer_major = args.len() == 6 && (args[5] == "--layer-major-q8" || fused_text);
     assert!(args.len() == 5 || full || vision_only || layer_major);
     let text = std::fs::read(&args[1]).unwrap();
@@ -178,6 +179,11 @@ fn main() {
                             } else {
                                 aixr_gguf_matmul::Q8ActivationPolicy::ScalarNearestAway
                             }),
+                            rms_reduction: if wide_rms {
+                                aixr_compact_decoder::RmsReduction::RoundedSquaresF64
+                            } else {
+                                aixr_compact_decoder::RmsReduction::SequentialF32
+                            },
                             ..Default::default()
                         },
                         || false,
