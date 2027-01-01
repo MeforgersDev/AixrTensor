@@ -1,0 +1,44 @@
+#version 450
+// Native packed output materialization from the trusted sorted permutation.
+// Every output word has exactly one writer, including U8/I8/I16/U16 tails.
+// I64 indices are zero-extended on device into two u32 words.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X { uint words[]; } x;
+layout(set=0,binding=1,std430) readonly buffer P { uint words[]; } sorted;
+layout(set=0,binding=2,std430) writeonly buffer Z { uint words[]; } z;
+layout(set=0,binding=3,std430) readonly buffer Params { uint words[]; } params;
+uint source_index(uint i,out uint origin) {
+    uint axis=params.words[1],k=params.words[2],stride=params.words[3];
+    uint row=(i/stride)/k;
+    uint pos=(i/stride)%k;
+    uint base=row*axis*stride+i%stride;
+    origin=sorted.words[base+pos*stride];
+    return base+origin*stride;
+}
+void main() {
+    uint outword=gl_GlobalInvocationID.x;
+    uint n=params.words[0],bytes=params.words[4],indices=params.words[5];
+    if(indices!=0u) {
+        if(outword>=n) return;
+        uint origin; source_index(outword,origin);
+        z.words[outword*2u]=origin; z.words[outword*2u+1u]=0u;
+    } else if(bytes==8u) {
+        if(outword>=n) return;
+        uint origin;uint i=source_index(outword,origin);
+        z.words[outword*2u]=x.words[i*2u];z.words[outword*2u+1u]=x.words[i*2u+1u];
+    } else if(bytes==4u) {
+        if(outword>=n) return;
+        uint origin;z.words[outword]=x.words[source_index(outword,origin)];
+    } else {
+        uint lanes=4u/bytes;
+        if(outword >= (n/lanes+uint(n%lanes!=0u))) return;
+        uint word=0u,shift=bytes*8u,mask=(1u<<shift)-1u;
+        for(uint j=0u;j<lanes;j++) {
+            uint dst=outword*lanes+j;
+            if(dst>=n) break;
+            uint origin;uint i=source_index(dst,origin);
+            word|=((x.words[i/lanes]>>((i%lanes)*shift))&mask)<<(j*shift);
+        }
+        z.words[outword]=word;
+    }
+}

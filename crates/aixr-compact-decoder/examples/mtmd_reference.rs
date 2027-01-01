@@ -67,11 +67,16 @@ fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     assert!(
         args.len() == 5 || args.len() == 6,
-        "usage: mtmd_reference text.gguf vision.gguf original.ppm external.bin [--full-vision|--vision-only]"
+        "usage: mtmd_reference text.gguf vision.gguf original.ppm external.bin [--full-vision|--vision-only|--vision-only-q8|--vision-only-q8-f16|--layer-major-q8|--layer-major-q8-fused|--vision-only-q8-fused-f16]"
     );
     let full = args.len() == 6 && args[5] == "--full-vision";
-    let vision_only = args.len() == 6 && args[5] == "--vision-only";
-    assert!(args.len() == 5 || full || vision_only);
+    let fused_vision = args.len() == 6 && args[5] == "--vision-only-q8-fused-f16";
+    let f16_vision = args.len() == 6 && (args[5] == "--vision-only-q8-f16" || fused_vision);
+    let q8_vision = args.len() == 6 && (args[5] == "--vision-only-q8" || f16_vision);
+    let vision_only = args.len() == 6 && (args[5] == "--vision-only" || q8_vision);
+    let fused_text = args.len() == 6 && args[5] == "--layer-major-q8-fused";
+    let layer_major = args.len() == 6 && (args[5] == "--layer-major-q8" || fused_text);
+    assert!(args.len() == 5 || full || vision_only || layer_major);
     let text = std::fs::read(&args[1]).unwrap();
     let parsed = aixr_gguf::parse(&text, &Default::default()).unwrap();
     let marker = match &parsed.metadata["tokenizer.ggml.tokens"] {
@@ -145,6 +150,48 @@ fn main() {
         let mut sess = model.session().unwrap();
         let mut last = vec![];
         for chunk in &chunks {
+            if layer_major {
+                use aixr_compact_decoder::{
+                    native_prompt::{Positioned, PromptItem},
+                    LayerPrefillOptions,
+                };
+                let start = sess.position();
+                let items = match chunk {
+                    Chunk::Text(t) => t.iter().copied().map(PromptItem::Token).collect::<Vec<_>>(),
+                    Chunk::Media(v) => v.iter().cloned().map(PromptItem::Media).collect::<Vec<_>>(),
+                }
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| Positioned {
+                    item,
+                    position: [start + i; 3],
+                })
+                .collect::<Vec<_>>();
+                let mut out = sess
+                    .append_positioned_layer_major(
+                        &items,
+                        LayerPrefillOptions {
+                            max_dot_terms: usize::try_from(100_000_000_000u64).unwrap(),
+                            max_workspace_elements: 32_000_000,
+                            q8_activation_policy: Some(if fused_text {
+                                aixr_gguf_matmul::Q8ActivationPolicy::FusedEightLaneNearestEven
+                            } else {
+                                aixr_gguf_matmul::Q8ActivationPolicy::ScalarNearestAway
+                            }),
+                            ..Default::default()
+                        },
+                        || false,
+                    )
+                    .unwrap();
+                println!(
+                    "layer-major chunk: {} positions, {} projections, {} logical weight decodes",
+                    items.len(),
+                    out.stats.actual_projection_dispatches,
+                    out.stats.actual_weight_scalar_decodes
+                );
+                last = out.logits.pop().unwrap();
+                continue;
+            }
             last = match chunk {
                 Chunk::Text(t) => sess.append(t).unwrap().pop().unwrap(),
                 Chunk::Media(v) => sess
@@ -189,6 +236,20 @@ fn main() {
         },
     )
     .unwrap();
+    let vm = if fused_vision {
+        vm.with_q8_activation_policy(
+            aixr_gguf_matmul::Q8ActivationPolicy::FusedEightLaneNearestEven,
+        )
+    } else if q8_vision {
+        vm.with_q8_activations()
+    } else {
+        vm
+    };
+    let vm = if f16_vision {
+        vm.with_binary16_intermediates()
+    } else {
+        vm
+    };
     let image = it::decode_ppm(&original, it::ImageLimits::default()).unwrap();
     assert_eq!((image.width(), image.height()), (512, 512));
     let tiled = it::tile(&image, 512, 512, it::ImageLimits::default()).unwrap();

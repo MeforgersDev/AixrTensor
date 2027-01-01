@@ -2,6 +2,7 @@
 name = "aixr-sparse"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Canonical native sparse matrix storage and CPU execution"
 [dependencies]
 aixr-core = { path = "../aixr-core" }

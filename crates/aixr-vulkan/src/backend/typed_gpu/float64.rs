@@ -249,16 +249,8 @@ impl VulkanBackend {
         self.validate_f64_plan(&p)?;
         self.dispatch_typed(a, b, TypedDType::F64, p, false)
     }
-    pub fn validate_typed_f64_unary(&self, shape: &[usize], op: UnaryOp) -> Result<()> {
+    pub fn validate_typed_f64_unary(&self, shape: &[usize], _op: UnaryOp) -> Result<()> {
         self.check_native_f64()?;
-        if !matches!(
-            op,
-            UnaryOp::Neg | UnaryOp::Abs | UnaryOp::Relu | UnaryOp::Sqrt
-        ) {
-            return Err(unsupported(
-                "native F64 transcendental unary rule unavailable",
-            ));
-        }
         self.validate_typed_shape_dtype(shape, TypedDType::F64)?;
         Ok(())
     }

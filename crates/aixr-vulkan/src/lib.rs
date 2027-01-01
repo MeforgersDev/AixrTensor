@@ -21,11 +21,14 @@ mod memory;
 mod pipeline;
 mod pipeline_cache;
 mod priority;
+pub use backend::F32FusionOp;
 pub use backend::{
     AffineMap2, StencilTerm, StructuredTilePlan, StructuredTileProgram, StructuredTileResult,
     StructuredTileShader, TileGeometry, TileLimits,
 };
-pub use backend::{ArgsortPlan, ArgsortResult, SplitKPlan, SplitKResult, StreamKResult};
+pub use backend::{
+    ArgsortPlan, ArgsortResult, SplitKPlan, SplitKResult, StreamKResult, TopKPlan, TopKResult,
+};
 pub use backend::{
     BarrierProof, BarrierScope, SimtExpr, SimtPredicate, SimtProgram, SimtStatement, UniformResult,
     UniformShader, Uniformity, UniformityReport,
@@ -50,8 +53,8 @@ mod transient_pool;
 pub use transient_pool::{TransientPoolConfig, TransientPoolStats};
 
 pub use backend::{
-    validate_packed_kv_bytes, GpuPackedKv, GpuPagedPackedKv, PackedKvFormat,
-    PackedPageAttentionReport,
+    validate_packed_kv_bytes, GpuPackedKv, GpuPagedPackedKv, PackedArenaAttentionReport,
+    PackedArenaPage, PackedArenaStats, PackedKvArena, PackedKvFormat, PackedPageAttentionReport,
 };
 pub use backend::{
     AddressXorKernel, IndirectPrefixResult, RecordedAddressStats, RecordedAddressXor,

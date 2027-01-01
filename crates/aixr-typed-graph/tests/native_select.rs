@@ -188,25 +188,65 @@ fn unsupported_native_cpu_variants_fail_vulkan_preflight_before_device_traffic()
     if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
         assert_eq!(gpu.info().kind, AdapterKind::SoftwareCpu);
     }
-    let before = gpu.stats();
     let g = select_graph(
         Data::I32(vec![1, 2, 3]),
         Data::I32(vec![4]),
         Data::Bool(vec![true, false]),
     );
-    assert!(execute_vulkan(&g, &TensorSet::new(), &Limits::default(), &gpu, 4096).is_err());
+    let selected = execute_vulkan(&g, &TensorSet::new(), &Limits::default(), &gpu, 4096).unwrap();
+    assert!(!selected.fallback_used && selected.stats.dispatches > 0);
+    assert_eq!(selected.outputs["out"].shape, [2, 3]);
+    let Data::I32(values) = &selected.outputs["out"].data else {
+        panic!("wrong native Select dtype")
+    };
+    assert_eq!(values, &[1, 2, 3, 4, 4, 4]);
+    // These formerly unsupported F64 operations now have native kernels.
+    for op in [FloatUnary::Tanh, FloatUnary::Sigmoid] {
+        let g = Graph {
+            version: 1,
+            inputs: vec![constant(
+                "x",
+                &[5],
+                Data::F64(
+                    [-20.0, -2.0, 0.0, 1.0, 2.0]
+                        .map(FloatScalar::Number)
+                        .to_vec(),
+                ),
+            )],
+            nodes: vec![Node {
+                id: "y".into(),
+                inputs: vec!["x".into()],
+                op: Op::FloatUnary { op },
+            }],
+            outputs: vec!["y".into()],
+        };
+        let before = gpu.stats();
+        if !gpu.info().shader_float64 || !gpu.info().shader_int64 {
+            assert!(execute_vulkan(&g, &TensorSet::new(), &Limits::default(), &gpu, 4096).is_err());
+            assert_eq!(gpu.stats(), before);
+            continue;
+        }
+        let r = execute_vulkan(&g, &TensorSet::new(), &Limits::default(), &gpu, 4096).unwrap();
+        assert!(!r.fallback_used && r.stats.dispatches > 0);
+        let Data::F64(out) = &r.outputs["y"].data else {
+            panic!("wrong native dtype")
+        };
+        for (value, x) in out.iter().zip([-20.0_f64, -2.0, 0.0, 1.0, 2.0]) {
+            let expected = match op {
+                FloatUnary::Tanh => x.tanh(),
+                FloatUnary::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+                _ => unreachable!(),
+            };
+            assert!((value.value() - expected).abs() <= 2e-14);
+        }
+    }
+    let before = gpu.stats();
     for op in [
         Op::FloatUnary {
             op: FloatUnary::Sin,
         },
         Op::FloatUnary {
             op: FloatUnary::Cos,
-        },
-        Op::FloatUnary {
-            op: FloatUnary::Tanh,
-        },
-        Op::FloatUnary {
-            op: FloatUnary::Sigmoid,
         },
         Op::FloatUnary {
             op: FloatUnary::Softplus,
@@ -271,7 +311,7 @@ fn unsupported_native_cpu_variants_fail_vulkan_preflight_before_device_traffic()
     assert_eq!(gpu.stats(), before, "rejected graph issued device traffic");
     assert_eq!(gpu.memory_usage().total.live_bytes, 0);
     println!(
-        "strict unsupported CPU formula variants rejected before any Vulkan dispatch, adapter {:?}",
+        "six exact Select values and ten F64 reference values (when advertised); strict unsupported CPU formula variants rejected before any Vulkan dispatch, adapter {:?}",
         gpu.info().kind
     );
 }

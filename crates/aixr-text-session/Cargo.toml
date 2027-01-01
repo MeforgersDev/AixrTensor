@@ -3,7 +3,7 @@ name="aixr-text-session"
 default-run="aixr-text-session"
 version="0.1.0"
 edition="2021"
-license="MIT"
+license = "AGPL-3.0-only"
 [dependencies]
 aixr-text-runtime={path="../aixr-text-runtime"}
 aixr-compact-decoder={path="../aixr-compact-decoder"}

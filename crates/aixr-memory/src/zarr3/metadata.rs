@@ -185,6 +185,9 @@ fn pipeline(codecs: &[RawExtension], shape: &[usize], dtype: DataType) -> Result
         transpose: None,
         endian: Endian::Little,
         gzip: None,
+        zstd: None,
+        lz4: None,
+        blosc: None,
         crc: false,
     };
     let mut phase = 0;
@@ -211,6 +214,63 @@ fn pipeline(codecs: &[RawExtension], shape: &[usize], dtype: DataType) -> Result
                         .and_then(|n| u8::try_from(n).ok())
                         .ok_or(Error::Invalid("gzip level"))?,
                 );
+                phase = 2;
+            }
+            "zstd" if phase == 1 => {
+                let fields = config(c, &["level", "checksum"])?;
+                p.zstd = Some(super::zstd::ZstdOptions {
+                    level: fields
+                        .get("level")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .ok_or(Error::Invalid("Zstd level"))?,
+                    checksum: fields
+                        .get("checksum")
+                        .and_then(Value::as_bool)
+                        .ok_or(Error::Invalid("Zstd checksum"))?,
+                });
+                phase = 2;
+            }
+            "numcodecs.lz4" if phase == 1 => {
+                let fields = config(c, &["acceleration"])?;
+                p.lz4 = Some(
+                    fields
+                        .get("acceleration")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or(Error::Invalid("LZ4 acceleration"))?,
+                );
+                phase = 2;
+            }
+            "blosc" if phase == 1 => {
+                use super::blosc::{Format, Options, Shuffle};
+                let fields = config(c, &["typesize", "cname", "clevel", "shuffle", "blocksize"])?;
+                let integer = |key| {
+                    fields
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .ok_or(Error::Invalid("Blosc numeric parameter"))
+                };
+                p.blosc = Some(Options {
+                    typesize: u8::try_from(integer("typesize")?)
+                        .map_err(|_| Error::Invalid("Blosc typesize"))?,
+                    level: u8::try_from(integer("clevel")?)
+                        .map_err(|_| Error::Invalid("Blosc level"))?,
+                    blocksize: usize::try_from(integer("blocksize")?)
+                        .map_err(|_| Error::Invalid("Blosc blocksize"))?,
+                    format: match fields.get("cname").and_then(Value::as_str) {
+                        Some("lz4") => Format::Lz4,
+                        Some("lz4hc") => Format::Lz4Hc,
+                        Some("zstd") => Format::Zstd,
+                        _ => return Err(Error::Unsupported("Blosc compressor")),
+                    },
+                    shuffle: match fields.get("shuffle").and_then(Value::as_str) {
+                        Some("noshuffle") => Shuffle::None,
+                        Some("shuffle") => Shuffle::Byte,
+                        Some("bitshuffle") => Shuffle::Bit,
+                        _ => return Err(Error::Unsupported("Blosc shuffle")),
+                    },
+                });
                 phase = 2;
             }
             "crc32c" if phase == 1 || phase == 2 => {

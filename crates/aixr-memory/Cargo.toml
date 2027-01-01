@@ -2,7 +2,7 @@
 name = "aixr-memory"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only AND Apache-2.0"
 repository = "https://github.com/MeforgersDev/AixrTensor"
 description = "Bounded host buffer pool and event-gated storage for AixrTensor"
 
@@ -10,3 +10,4 @@ description = "Bounded host buffer pool and event-gated storage for AixrTensor"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ruzstd = "=0.9.1"

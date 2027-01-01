@@ -28,6 +28,8 @@ pub(crate) enum Kernel {
     Pool2d,
     NormRowsAffine,
     TypedWords,
+    TypedConditional,
+    TypedFusedF32,
     TypedI64,
     TypedF64,
     TypedReduce,
@@ -45,9 +47,11 @@ pub(crate) enum Kernel {
     StreamKPartial,
     ArgsortInit,
     ArgsortMerge,
+    TopKSelect,
     PackedKvPack,
     PackedKvDecode,
     PackedKvAttention,
+    PackedArenaAttention,
     PackedKvMerge,
     PackedOptimizer,
     Resample2d,
@@ -80,6 +84,8 @@ impl Kernel {
             Self::Pool2d => "Pool2d",
             Self::NormRowsAffine => "NormRowsAffine",
             Self::TypedWords => "TypedWords",
+            Self::TypedConditional => "TypedConditional",
+            Self::TypedFusedF32 => "TypedFusedF32",
             Self::TypedI64 => "TypedI64",
             Self::TypedF64 => "TypedF64",
             Self::TypedReduce => "TypedReduce",
@@ -97,9 +103,11 @@ impl Kernel {
             Self::StreamKPartial => "StreamKPartial",
             Self::ArgsortInit => "ArgsortInit",
             Self::ArgsortMerge => "ArgsortMerge",
+            Self::TopKSelect => "TopKSelect",
             Self::PackedKvPack => "PackedKvPack",
             Self::PackedKvDecode => "PackedKvDecode",
             Self::PackedKvAttention => "PackedKvAttention",
+            Self::PackedArenaAttention => "PackedArenaAttention",
             Self::PackedKvMerge => "PackedKvMerge",
             Self::PackedOptimizer => "PackedOptimizer",
             Self::Resample2d => "Resample2d",
@@ -133,6 +141,8 @@ impl Kernel {
             Self::Pool2d,
             Self::NormRowsAffine,
             Self::TypedWords,
+            Self::TypedConditional,
+            Self::TypedFusedF32,
             Self::TypedI64,
             Self::TypedF64,
             Self::TypedReduce,
@@ -150,9 +160,11 @@ impl Kernel {
             Self::StreamKPartial,
             Self::ArgsortInit,
             Self::ArgsortMerge,
+            Self::TopKSelect,
             Self::PackedKvPack,
             Self::PackedKvDecode,
             Self::PackedKvAttention,
+            Self::PackedArenaAttention,
             Self::PackedKvMerge,
             Self::PackedOptimizer,
             Self::Resample2d,
@@ -199,6 +211,8 @@ impl Kernel {
             Self::Pool2d => include_bytes!("../shaders/spv/pool2d.comp.spv"),
             Self::NormRowsAffine => include_bytes!("../shaders/spv/norm_rows_affine.comp.spv"),
             Self::TypedWords => include_bytes!("../shaders/spv/typed_words.comp.spv"),
+            Self::TypedConditional => include_bytes!("../shaders/spv/typed_conditional.comp.spv"),
+            Self::TypedFusedF32 => include_bytes!("../shaders/spv/typed_fused_f32.comp.spv"),
             Self::TypedI64 => include_bytes!("../shaders/spv/typed_i64.comp.spv"),
             Self::TypedF64 => include_bytes!("../shaders/spv/typed_f64.comp.spv"),
             Self::TypedReduce => include_bytes!("../shaders/spv/typed_reduce.comp.spv"),
@@ -222,10 +236,14 @@ impl Kernel {
             Self::StreamKPartial => include_bytes!("../shaders/spv/stream_k_partial.comp.spv"),
             Self::ArgsortInit => include_bytes!("../shaders/spv/argsort_init.comp.spv"),
             Self::ArgsortMerge => include_bytes!("../shaders/spv/argsort_merge.comp.spv"),
+            Self::TopKSelect => include_bytes!("../shaders/spv/topk_select.comp.spv"),
             Self::PackedKvPack => include_bytes!("../shaders/spv/packed_kv_pack.comp.spv"),
             Self::PackedKvDecode => include_bytes!("../shaders/spv/packed_kv_decode.comp.spv"),
             Self::PackedKvAttention => {
                 include_bytes!("../shaders/spv/packed_kv_attention.comp.spv")
+            }
+            Self::PackedArenaAttention => {
+                include_bytes!("../shaders/spv/packed_arena_attention.comp.spv")
             }
             Self::PackedKvMerge => include_bytes!("../shaders/spv/packed_kv_merge.comp.spv"),
             Self::PackedOptimizer => include_bytes!("../shaders/spv/packed_optimizer.comp.spv"),
@@ -239,8 +257,10 @@ impl Kernel {
             | Self::AttentionPartition
             | Self::AttentionPartitionTiled
             | Self::TypedScatter
+            | Self::TypedConditional
+            | Self::TypedFusedF32
             | Self::SparseMatmul => 6,
-            Self::QuantizedMatmul | Self::PackedKvAttention => 5,
+            Self::QuantizedMatmul | Self::PackedKvAttention | Self::PackedArenaAttention => 5,
             Self::ScatterAdd | Self::StreamKPartial => 5,
             Self::Conv2d | Self::Conv2dImplicitGemm | Self::ConvTranspose2d => 5,
             Self::NormRowsAffine

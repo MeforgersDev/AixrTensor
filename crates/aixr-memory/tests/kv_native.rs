@@ -1084,3 +1084,110 @@ fn zarr_sharded_partial_decode_actual_loopback_http_generation_ranges() {
     assert_eq!(after.3 - before.3, 1);
     println!("actual Zarr3 loopback shard {} bytes, present subchunk index {}+payload {} bytes; absent requires index only",encoded.len(),selected.index_bytes,selected.payload_bytes);
 }
+
+#[test]
+fn atomic_bundle_cross_store_visibility_and_durable_recovery() {
+    let remote = Fixture::new();
+    let coordinator = Temp::new();
+    let local = Temp::new();
+    let cs: Arc<dyn KvStore> = Arc::new(LocalStore::open(&coordinator.0, limits()).unwrap());
+    let ls: Arc<dyn KvStore> = Arc::new(LocalStore::open(&local.0, limits()).unwrap());
+    let rs: Arc<dyn KvStore> = Arc::new(remote.store());
+    let open = || {
+        AtomicBundle::new(
+            cs.clone(),
+            vec![ls.clone(), rs.clone()],
+            "bundle",
+            BundleLimits::default(),
+        )
+        .unwrap()
+    };
+    let a = open();
+    let writes = |x: u8| {
+        vec![
+            BundleWrite {
+                slot: 0,
+                bytes: vec![x; 31],
+            },
+            BundleWrite {
+                slot: 1,
+                bytes: vec![x; 17],
+            },
+        ]
+    };
+    let p = a.prepare(None, &writes(1), &ctx()).unwrap();
+    assert!(matches!(a.snapshot(&ctx()), Err(KvError::Missing)));
+    let old = a.publish(&p, &ctx()).unwrap();
+    let read = |a: &AtomicBundle, s: &BundleSnapshot, v: u8| {
+        assert_eq!(a.read_slot(s, 0, &ctx()).unwrap(), vec![v; 31]);
+        assert_eq!(a.read_slot(s, 1, &ctx()).unwrap(), vec![v; 17]);
+    };
+    read(&a, &old, 1);
+    let next = a.prepare(Some(&old), &writes(2), &ctx()).unwrap();
+    let conflict = a.prepare(Some(&old), &writes(3), &ctx()).unwrap();
+    assert!(matches!(
+        a.reconcile(&next, &ctx()).unwrap(),
+        BundleReconciliation::BaseStillCurrent
+    ));
+    read(&a, &a.snapshot(&ctx()).unwrap(), 1);
+    let reopened = open();
+    let recovered = reopened.recover_prepared(next.token(), &ctx()).unwrap();
+    let new = reopened.publish(&recovered, &ctx()).unwrap();
+    read(&reopened, &new, 2);
+    read(&a, &old, 1);
+    assert!(matches!(
+        a.publish(&conflict, &ctx()),
+        Err(KvError::Conflict { .. })
+    ));
+    assert!(matches!(
+        a.reconcile(&conflict, &ctx()).unwrap(),
+        BundleReconciliation::SupersededUnknown
+    ));
+    assert!(matches!(
+        reopened.reconcile(&recovered, &ctx()).unwrap(),
+        BundleReconciliation::Published(_)
+    ));
+    let noop = reopened.prepare(Some(&new), &writes(2), &ctx()).unwrap();
+    assert!(matches!(
+        reopened.reconcile(&noop, &ctx()).unwrap(),
+        BundleReconciliation::BaseStillCurrent
+    ));
+    let published = reopened.publish(&noop, &ctx()).unwrap();
+    assert_ne!(published.generation, new.generation);
+    assert!(matches!(
+        reopened.reconcile(&noop, &ctx()).unwrap(),
+        BundleReconciliation::Published(_)
+    ));
+    assert!(matches!(
+        reopened.reconcile(&recovered, &ctx()).unwrap(),
+        BundleReconciliation::SupersededUnknown
+    ));
+    let mut current = published;
+    for v in 4..20 {
+        let p = reopened
+            .prepare(Some(&current), &writes(v), &ctx())
+            .unwrap();
+        read(
+            &reopened,
+            &reopened.snapshot(&ctx()).unwrap(),
+            if v == 4 { 2 } else { v - 1 },
+        );
+        let old = current;
+        current = reopened.publish(&p, &ctx()).unwrap();
+        read(&reopened, &current, v);
+        read(&reopened, &old, if v == 4 { 2 } else { v - 1 });
+    }
+    let before = remote.counts();
+    assert!(reopened
+        .prepare(
+            Some(&current),
+            &[BundleWrite {
+                slot: 1,
+                bytes: vec![1; 16385]
+            }],
+            &ctx()
+        )
+        .is_err());
+    assert_eq!(before, remote.counts());
+    println!("Atomic coordinator CAS with independent local/HTTP participant stores, 16 successive generations, immutable old reads and durable prepared recovery.");
+}

@@ -49,6 +49,7 @@ struct Lane {
     position: usize,
     cache: Cache,
     cache_format: CacheFormat,
+    arena: Option<PackedKvArena>,
     adapter: Option<AdapterLease>,
 }
 fn add_count(dst: &mut usize, amount: usize) -> Result<()> {
@@ -92,6 +93,7 @@ fn project_rows(
         return Err(Error::Invalid("grouped projection geometry"));
     }
     Ok(match &matrix.storage {
+        MatrixStorage::Tiered(t) => t.with_matrix(gpu, |m| project_rows(gpu, m, x, rows))?,
         MatrixStorage::Ggml(w) => gpu.ggml_matmul_buffers(x, w, rows, GgmlWorkLimit::default())?,
         MatrixStorage::Dense(w) => {
             let trans = gpu.transpose_matrix_buffer(x, rows, matrix.cols)?;
@@ -293,6 +295,7 @@ fn attention_lane(
             lane.position,
             hd,
             lane.cache_format,
+            lane.arena.as_ref(),
         )?;
         let q_start = h * group * hd;
         let q_end = q_start + group * hd;
@@ -532,6 +535,7 @@ fn build<'a>(
                 position: s.position,
                 cache: s.cache.clone(),
                 cache_format: s.cache_format,
+                arena: s.arena.clone(),
                 adapter: s.request_adapter.clone(),
             });
         }

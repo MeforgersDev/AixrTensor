@@ -654,3 +654,6 @@ impl VulkanBackend {
         Ok((output, report))
     }
 }
+
+mod arena;
+pub use arena::{PackedArenaAttentionReport, PackedArenaPage, PackedArenaStats, PackedKvArena};

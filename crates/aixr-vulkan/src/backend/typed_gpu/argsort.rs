@@ -26,14 +26,38 @@ impl VulkanBackend {
         axis: usize,
         max_scratch_bytes: u64,
     ) -> Result<ArgsortPlan> {
-        self.check(&input.storage)?;
-        if input.dtype != TypedDType::F32 || axis >= input.shape.len() {
+        if input.dtype != TypedDType::F32 {
+            return Err(Error::InvalidShape("argsort needs contiguous F32".into()));
+        }
+        self.plan_numeric_argsort(input, axis, max_scratch_bytes)
+    }
+
+    fn plan_numeric_argsort(
+        &self,
+        input: &GpuTypedTensor,
+        axis: usize,
+        max_scratch_bytes: u64,
+    ) -> Result<ArgsortPlan> {
+        self.typed_check(input)?;
+        self.plan_sort_shape(input.shape(), input.dtype, axis, max_scratch_bytes)
+    }
+
+    fn plan_sort_shape(
+        &self,
+        shape: &[usize],
+        dtype: TypedDType,
+        axis: usize,
+        max_scratch_bytes: u64,
+    ) -> Result<ArgsortPlan> {
+        if dtype == TypedDType::Bool || axis >= shape.len() {
             return Err(Error::InvalidShape(
-                "argsort needs contiguous F32 and valid axis".into(),
+                "numeric argsort needs numeric input and valid axis".into(),
             ));
         }
-        let axis_length = input.shape[axis];
-        let inner_stride = input.shape[axis + 1..]
+        let elements = self.validate_typed_shape_dtype(shape, dtype)?;
+        u32::try_from(dtype.resident_words(elements)?).map_err(|_| Error::Overflow)?;
+        let axis_length = shape[axis];
+        let inner_stride = shape[axis + 1..]
             .iter()
             .try_fold(1usize, |a, b| a.checked_mul(*b))
             .ok_or(Error::Overflow)?;
@@ -42,9 +66,9 @@ impl VulkanBackend {
         } else {
             usize::BITS - (axis_length - 1).leading_zeros()
         };
-        let output_bytes =
-            memory::f32_buffer_bytes(input.len(), self.info().max_storage_buffer_range)?;
-        let scratch_bytes = if input.is_empty() || merge_passes == 0 {
+        memory::f32_buffer_bytes(elements, self.info().max_storage_buffer_range)?;
+        let output_bytes = (elements as u64).checked_mul(4).ok_or(Error::Overflow)?;
+        let scratch_bytes = if elements == 0 || merge_passes == 0 {
             0
         } else {
             output_bytes
@@ -56,14 +80,14 @@ impl VulkanBackend {
                 maximum: max_scratch_bytes,
             });
         }
-        if !input.is_empty() {
+        if elements != 0 {
             u32::try_from(axis_length).map_err(|_| Error::Overflow)?;
             u32::try_from(inner_stride).map_err(|_| Error::Overflow)?;
             Kernel::ArgsortInit.check_descriptor_limits(&self.ctx)?;
             Kernel::ArgsortMerge.check_descriptor_limits(&self.ctx)?;
             check_dispatch(
                 [
-                    groups_for(u32::try_from(input.len()).map_err(|_| Error::Overflow)?, 64),
+                    groups_for(u32::try_from(elements).map_err(|_| Error::Overflow)?, 64),
                     1,
                     1,
                 ],
@@ -76,7 +100,7 @@ impl VulkanBackend {
             inner_stride,
             merge_passes,
             scratch_bytes,
-            output_bytes: input.logical_bytes(),
+            output_bytes,
         })
     }
 
@@ -91,6 +115,16 @@ impl VulkanBackend {
         max_scratch_bytes: u64,
     ) -> Result<ArgsortResult> {
         let plan = self.plan_f32_argsort(input, axis, max_scratch_bytes)?;
+        self.sort_indices(input, plan, descending, false)
+    }
+
+    fn sort_indices(
+        &self,
+        input: &GpuTypedTensor,
+        plan: ArgsortPlan,
+        descending: bool,
+        equal_zero: bool,
+    ) -> Result<ArgsortResult> {
         let mut current = self.empty_or_output(input.len())?;
         if !input.is_empty() {
             let count = u32::try_from(input.len()).map_err(|_| Error::Overflow)?;
@@ -101,6 +135,8 @@ impl VulkanBackend {
                 plan.inner_stride as u32,
                 1,
                 u32::from(descending),
+                input.dtype as u32,
+                u32::from(equal_zero),
             ];
             self.dispatch_allocations(
                 Kernel::ArgsortInit,
@@ -129,6 +165,153 @@ impl VulkanBackend {
                 storage: current,
                 shape: input.shape.clone(),
                 dtype: TypedDType::U32,
+            },
+            plan,
+        })
+    }
+}
+
+/// A complete paired native TopK output, with I64 indices and unchanged
+/// numeric dtype. Sort planes are transient; the returned buffers retain
+/// only their K-axis logical payloads.
+#[derive(Debug)]
+pub struct TopKResult {
+    pub values: GpuTypedTensor,
+    pub indices: GpuTypedTensor,
+    pub plan: TopKPlan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopKPlan {
+    pub sort: ArgsortPlan,
+    pub output_shape: Vec<usize>,
+    pub scratch_bytes: u64,
+    pub value_bytes: u64,
+    pub index_bytes: u64,
+}
+
+impl VulkanBackend {
+    pub fn plan_typed_topk(
+        &self,
+        input: &GpuTypedTensor,
+        axis: usize,
+        k: usize,
+        max_scratch_bytes: u64,
+    ) -> Result<TopKPlan> {
+        self.typed_check(input)?;
+        self.validate_typed_topk(input.shape(), input.dtype, axis, k, max_scratch_bytes)
+    }
+
+    /// Metadata-only admission for callers that must reject before upload.
+    pub fn validate_typed_topk(
+        &self,
+        shape: &[usize],
+        dtype: TypedDType,
+        axis: usize,
+        k: usize,
+        max_scratch_bytes: u64,
+    ) -> Result<TopKPlan> {
+        let sort = self.plan_sort_shape(shape, dtype, axis, max_scratch_bytes)?;
+        if k == 0 || k > sort.axis_length {
+            return Err(Error::InvalidShape("TopK K outside axis".into()));
+        }
+        let mut output_shape = shape.to_vec();
+        output_shape[axis] = k;
+        let n = self.validate_typed_shape_dtype(&output_shape, dtype)?;
+        self.validate_typed_shape_dtype(&output_shape, TypedDType::I64)?;
+        u32::try_from(dtype.resident_words(n)?).map_err(|_| Error::Overflow)?;
+        u32::try_from(TypedDType::I64.resident_words(n)?).map_err(|_| Error::Overflow)?;
+        let scratch_bytes = sort
+            .scratch_bytes
+            .checked_add(sort.output_bytes)
+            .ok_or(Error::Overflow)?;
+        if scratch_bytes > max_scratch_bytes {
+            return Err(Error::Limit {
+                name: "TopK resident permutation scratch",
+                requested: scratch_bytes,
+                maximum: max_scratch_bytes,
+            });
+        }
+        if n != 0 {
+            Kernel::TopKSelect.check_descriptor_limits(&self.ctx)?;
+            memory::f32_buffer_bytes(7, self.info().max_storage_buffer_range)?;
+        }
+        Ok(TopKPlan {
+            sort,
+            output_shape,
+            scratch_bytes,
+            value_bytes: dtype.resident_bytes_for(n)?,
+            index_bytes: TypedDType::I64.resident_bytes_for(n)?,
+        })
+    }
+
+    /// Deterministic native TopK for numeric typed tensors, ascending or
+    /// descending. Always sorted; this is also a legal ONNX sorted=false
+    /// result. Equal numeric signed zeros share the original-index tie;
+    /// NaN payloads are preserved and NaNs rank after ordered values.
+    /// No host materialization, index readback or CPU arithmetic.
+    pub fn typed_topk(
+        &self,
+        input: &GpuTypedTensor,
+        axis: usize,
+        k: usize,
+        largest: bool,
+        max_scratch_bytes: u64,
+    ) -> Result<TopKResult> {
+        let plan = self.plan_typed_topk(input, axis, k, max_scratch_bytes)?;
+        let n = strides(&plan.output_shape)?.0;
+        // Allocate both outputs before starting device work. Exact output
+        // and merge caps above are checked even if device allocation fails.
+        let values = self.empty_or_output(input.dtype.resident_words(n)?)?;
+        let indices = self.empty_or_output(TypedDType::I64.resident_words(n)?)?;
+        if n != 0 {
+            let sorted = self.sort_indices(input, plan.sort, largest, true)?;
+            let width = input.dtype.logical_element_bytes() as u32;
+            let mut params = [
+                n as u32,
+                plan.sort.axis_length as u32,
+                k as u32,
+                plan.sort.inner_stride as u32,
+                width,
+                0,
+            ];
+            let value_lanes = if width < 4 {
+                n.div_ceil((4 / width) as usize)
+            } else {
+                n
+            };
+            self.dispatch_allocations(
+                Kernel::TopKSelect,
+                &[
+                    &input.storage.allocation,
+                    &sorted.indices.storage.allocation,
+                ],
+                &values,
+                &params,
+                [groups_for(value_lanes as u32, 64), 1, 1],
+            )?;
+            params[5] = 1;
+            self.dispatch_allocations(
+                Kernel::TopKSelect,
+                &[
+                    &input.storage.allocation,
+                    &sorted.indices.storage.allocation,
+                ],
+                &indices,
+                &params,
+                [groups_for(n as u32, 64), 1, 1],
+            )?;
+        }
+        Ok(TopKResult {
+            values: GpuTypedTensor {
+                storage: values,
+                shape: plan.output_shape.clone(),
+                dtype: input.dtype,
+            },
+            indices: GpuTypedTensor {
+                storage: indices,
+                shape: plan.output_shape.clone(),
+                dtype: TypedDType::I64,
             },
             plan,
         })

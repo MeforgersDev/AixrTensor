@@ -52,6 +52,7 @@ impl Session<'_> {
                         }
                     }
                 }
+                HeadCache::Arena(a) => a.snapshot(&self.model.gpu, &mut out)?,
                 HeadCache::Packed { key, value } => {
                     for buf in [key, value] {
                         out.extend(self.model.gpu.download_paged_kv_bytes(buf)?);
@@ -155,6 +156,15 @@ impl Session<'_> {
                         key: upload(k)?,
                         value: upload(v)?,
                     }
+                }
+                CacheFormat::Packed(_) if self.arena.is_some() => {
+                    HeadCache::Arena(ArenaHead::restore(
+                        &self.model.gpu,
+                        self.arena.as_ref().unwrap(),
+                        k,
+                        v,
+                        position,
+                    )?)
                 }
                 CacheFormat::Packed(fmt) => HeadCache::Packed {
                     key: self.model.gpu.upload_paged_kv_bytes(

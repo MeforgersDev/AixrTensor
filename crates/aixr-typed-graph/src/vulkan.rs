@@ -11,6 +11,8 @@ use aixr_vulkan::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
+mod fusion;
+pub use fusion::FusionReport;
 
 /// Cumulative session-counter deltas measured around this graph call.
 /// Callers requiring isolated per-graph accounting must give the graph
@@ -259,6 +261,9 @@ pub fn validate_vulkan(
                 | Op::ScatterNdSet { .. }
                 | Op::IntegerUnary { .. }
                 | Op::Compare { .. }
+                | Op::Select
+                | Op::Concat { .. }
+                | Op::Stack { .. }
                 | Op::Logical { .. }
                 | Op::Not
                 | Op::Reshape { .. }
@@ -296,6 +301,9 @@ pub fn validate_vulkan(
                     | Op::GatherAxis { .. }
                     | Op::IndexSelect { .. }
                     | Op::GatherNd { .. }
+                    | Op::Compare { .. }
+                    | Op::Concat { .. }
+                    | Op::Stack { .. }
             )
         {
             return Err(bad(format!(
@@ -376,6 +384,47 @@ pub fn validate_vulkan(
                     vk(gpu.validate_typed_f32_unary(&input.shape))?;
                 }
                 Some(input.shape.clone())
+            }
+            Op::Compare { .. } if input.dtype.is_float() => {
+                let rhs = &g.values[&node.inputs[1]];
+                Some(vk(gpu.validate_typed_float_compare(
+                    &input.shape,
+                    &rhs.shape,
+                    dtype(input.dtype)?,
+                ))?)
+            }
+            Op::Select => {
+                let x = &g.values[&node.inputs[1]];
+                let y = &g.values[&node.inputs[2]];
+                Some(vk(gpu.validate_typed_select(
+                    &input.shape,
+                    &x.shape,
+                    &y.shape,
+                    dtype(x.dtype)?,
+                ))?)
+            }
+            Op::Concat { axis } | Op::Stack { axis } => {
+                let stack = matches!(node.op, Op::Stack { .. });
+                let dt = dtype(input.dtype)?;
+                let with_axis = |shape: &[usize]| {
+                    let mut s = shape.to_vec();
+                    if stack {
+                        s.insert(*axis, 1);
+                    }
+                    s
+                };
+                let mut shape = with_axis(&input.shape);
+                for (i, id) in node.inputs.iter().enumerate().skip(1) {
+                    let b = with_axis(&g.values[id].shape);
+                    shape = vk(gpu.validate_typed_concat(&shape, &b, *axis, dt))?;
+                    if i + 1 < node.inputs.len() {
+                        let n = vk(gpu.validate_typed_shape_dtype(&shape, dt))?;
+                        bridge_extra = bridge_extra
+                            .checked_add(vk(dt.resident_bytes_for(n.max(1)))?)
+                            .ok_or_else(|| bad("join intermediate budget overflow"))?;
+                    }
+                }
+                Some(shape)
             }
             Op::Permute { axes } => Some(vk(gpu.validate_typed_permute(
                 &input.shape,
@@ -748,6 +797,26 @@ pub(crate) fn dispatch(
             overflow(ov),
             a,
         ),
+        Op::Select => gpu.typed_select(a, args[1], args[2]),
+        Op::Concat { axis } | Op::Stack { axis } => {
+            let stack = matches!(op, Op::Stack { .. });
+            let mut values = args.iter().map(|t| {
+                if stack {
+                    let mut shape = t.shape().to_vec();
+                    shape.insert(axis, 1);
+                    vk(gpu.typed_reshape(t, &shape))
+                } else {
+                    Ok((*t).clone())
+                }
+            });
+            let mut accum = values
+                .next()
+                .ok_or_else(|| bad("join requires an input"))??;
+            for t in values {
+                accum = vk(gpu.typed_concat_pair(&accum, &t?, axis))?;
+            }
+            return Ok(accum);
+        }
         Op::Compare { op } => gpu.typed_compare(compare(op), a, args[1]),
         Op::Logical { op } => gpu.typed_logical(logical(op), a, args[1]),
         Op::Not => gpu.typed_not(a),
@@ -796,6 +865,30 @@ pub fn execute_vulkan_cancelled(
     max_resident_bytes: u64,
     cancel: &crate::CancellationToken,
 ) -> Result<TypedVulkanReport> {
+    execute_vulkan_internal(g, inputs, gpu, max_resident_bytes, cancel, false)
+        .map(|(report, _)| report)
+}
+
+/// Strict device graph with compile-time pointwise region fusion. Unsupported
+/// fusion patterns retain their normal native operation path; no CPU fallback.
+pub fn execute_vulkan_fused_validated(
+    g: &ValidatedGraph,
+    inputs: &TensorSet,
+    gpu: &VulkanBackend,
+    max_resident_bytes: u64,
+    cancel: &crate::CancellationToken,
+) -> Result<(TypedVulkanReport, FusionReport)> {
+    execute_vulkan_internal(g, inputs, gpu, max_resident_bytes, cancel, true)
+}
+
+fn execute_vulkan_internal(
+    g: &ValidatedGraph,
+    inputs: &TensorSet,
+    gpu: &VulkanBackend,
+    max_resident_bytes: u64,
+    cancel: &crate::CancellationToken,
+    fuse: bool,
+) -> Result<(TypedVulkanReport, FusionReport)> {
     let checkpoint = || {
         if cancel.is_cancelled() {
             Err(bad("typed Vulkan job cancelled"))
@@ -819,6 +912,13 @@ pub fn execute_vulkan_cancelled(
     for id in &g.graph.outputs {
         *uses.entry(id.as_str()).or_insert(0usize) += 1;
     }
+    let regions = if fuse {
+        fusion::compile(g, gpu, &uses)?
+    } else {
+        Vec::new()
+    };
+    let mut fusion_report = FusionReport::default();
+    let mut region_iter = regions.iter().peekable();
     let mut values = BTreeMap::<&str, GpuTypedTensor>::new();
     for inp in &g.graph.inputs {
         checkpoint()?;
@@ -833,30 +933,56 @@ pub fn execute_vulkan_cancelled(
             values.insert(&inp.id, upload(gpu, data, &inp.shape)?);
         }
     }
-    for &i in g.order() {
+    let order = g.order();
+    let mut pos = 0;
+    while pos < order.len() {
         checkpoint()?;
-        let node = &g.graph.nodes[i];
-        let args: Vec<_> = node.inputs.iter().map(|id| &values[id.as_str()]).collect();
-        let result =
-            dispatch(gpu, &node.op, &args).map_err(|e| bad(format!("node {}: {e}", node.id)))?;
+        let (end, result) = if let Some(region) = region_iter.peek().filter(|r| r.start == pos) {
+            let args = region
+                .inputs
+                .iter()
+                .map(|id| &values[*id])
+                .collect::<Vec<_>>();
+            let result = vk(gpu.typed_f32_fused(&args, &region.ops))?;
+            fusion_report.fused_groups += 1;
+            fusion_report.fused_nodes += region.end - pos;
+            let end = region.end;
+            region_iter.next();
+            (end, result)
+        } else {
+            let node = &g.graph.nodes[order[pos]];
+            let args = node
+                .inputs
+                .iter()
+                .map(|id| &values[id.as_str()])
+                .collect::<Vec<_>>();
+            let result = dispatch(gpu, &node.op, &args)
+                .map_err(|e| bad(format!("node {}: {e}", node.id)))?;
+            fusion_report.ordinary_nodes += 1;
+            (pos + 1, result)
+        };
+        let node = &g.graph.nodes[order[end - 1]];
         let meta = &g.values[&node.id];
         if result.shape() != meta.shape || result.dtype() != dtype(meta.dtype)? {
             return Err(bad("typed Vulkan output disagrees with validated graph"));
         }
-        for id in &node.inputs {
-            let remaining = uses
-                .get_mut(id.as_str())
-                .ok_or_else(|| bad("missing use count"))?;
-            *remaining = remaining
-                .checked_sub(1)
-                .ok_or_else(|| bad("use count underflow"))?;
-            if *remaining == 0 {
-                values.remove(id.as_str());
+        for &i in &order[pos..end] {
+            for id in &g.graph.nodes[i].inputs {
+                let remaining = uses
+                    .get_mut(id.as_str())
+                    .ok_or_else(|| bad("missing use count"))?;
+                *remaining = remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| bad("use count underflow"))?;
+                if *remaining == 0 {
+                    values.remove(id.as_str());
+                }
             }
         }
         if uses.get(node.id.as_str()).copied().unwrap_or(0) != 0 {
             values.insert(&node.id, result);
         }
+        pos = end;
     }
     let mut outputs = TensorSet::new();
     for id in &g.graph.outputs {
@@ -897,18 +1023,21 @@ pub fn execute_vulkan_cancelled(
     }
     checkpoint()?;
     let after = gpu.stats();
-    Ok(TypedVulkanReport {
-        device: "vulkan:typed_native",
-        adapter_name: gpu.info().name.clone(),
-        adapter_kind: format!("{:?}", gpu.info().kind),
-        adapter_uuid: gpu.info().uuid,
-        fallback_used: false,
-        executed_nodes: g.order().len(),
-        validated_logical_bytes: g.total_logical_bytes(),
-        validated_scalar_work: g.estimated_scalar_work(),
-        admitted_resident_word_bytes: admitted,
-        stats: TypedVulkanStats::delta(before, after),
-        native_fence: None,
-        outputs,
-    })
+    Ok((
+        TypedVulkanReport {
+            device: "vulkan:typed_native",
+            adapter_name: gpu.info().name.clone(),
+            adapter_kind: format!("{:?}", gpu.info().kind),
+            adapter_uuid: gpu.info().uuid,
+            fallback_used: false,
+            executed_nodes: g.order().len(),
+            validated_logical_bytes: g.total_logical_bytes(),
+            validated_scalar_work: g.estimated_scalar_work(),
+            admitted_resident_word_bytes: admitted,
+            stats: TypedVulkanStats::delta(before, after),
+            native_fence: None,
+            outputs,
+        },
+        fusion_report,
+    ))
 }

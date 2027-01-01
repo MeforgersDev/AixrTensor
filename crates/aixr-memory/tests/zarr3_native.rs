@@ -445,3 +445,342 @@ fn actual_public_apache_sedona_zarr3_fixture() {
     }
     println!("actual public Apache Sedona pinned Zarr v3 fixture: {exact} exact int16 scalars / eight stored chunks");
 }
+
+fn zstd_codec(level: i32, checksum: bool) -> Value {
+    json!({"name":"zstd","configuration":{"level":level,"checksum":checksum}})
+}
+fn zstd_meta(n: usize, level: i32, checksum: bool) -> ArrayMetadata {
+    parse(&raw(
+        &[n],
+        &[n],
+        "uint8",
+        json!(0),
+        json!([bytes("little"), zstd_codec(level, checksum)]),
+    ))
+}
+#[test]
+fn zstd_bounded_roundtrip_and_corruption() {
+    for n in [1, 13, 129, 4097, 131072, 131073, 262149] {
+        let data: Vec<u8> = (0..n)
+            .map(|i| {
+                if i % 99 < 81 {
+                    (i % 7) as u8
+                } else {
+                    ((i * 17 + i / 9) % 251) as u8
+                }
+            })
+            .collect();
+        for checksum in [false, true] {
+            let meta = zstd_meta(n, 1, checksum);
+            let encoded = meta.encode_chunk(&data).unwrap();
+            assert_eq!(encoded[4] & 4 != 0, checksum);
+            assert_eq!(meta.decode_chunk(&encoded).unwrap(), data);
+            let mut trailing = encoded.clone();
+            trailing.push(0);
+            assert!(meta.decode_chunk(&trailing).is_err());
+            for cut in [0, 3, encoded.len() - 1] {
+                assert!(meta.decode_chunk(&encoded[..cut]).is_err());
+            }
+            if checksum {
+                let mut bad = encoded.clone();
+                *bad.last_mut().unwrap() ^= 128;
+                assert!(meta.decode_chunk(&bad).is_err());
+            }
+            assert!(zstd_meta(n + 1, 1, checksum)
+                .decode_chunk(&encoded)
+                .is_err());
+            let read_only = zstd_meta(n, 9, checksum);
+            assert_eq!(read_only.decode_chunk(&encoded).unwrap(), data);
+            assert!(read_only.encode_chunk(&data).is_err());
+        }
+    }
+}
+#[test]
+#[ignore = "requires actual external zstd executable"]
+fn actual_external_zstd_bidirectional() {
+    let tmp = Temp::new();
+    let bin = std::env::var("AIXR_ZSTD_REFERENCE").unwrap_or_else(|_| "zstd".into());
+    let mut cases = 0;
+    let mut exact = 0;
+    for n in [1, 101, 4096, 131073, 262149] {
+        let data: Vec<u8> = (0..n)
+            .map(|i| {
+                if i % 53 < 43 {
+                    (i % 5) as u8
+                } else {
+                    ((i * 13 + i / 11) % 255) as u8
+                }
+            })
+            .collect();
+        let input = tmp.0.join("input.bin");
+        fs::write(&input, &data).unwrap();
+        for checksum in [false, true] {
+            for level in [1, 3, 9] {
+                let output = std::process::Command::new(&bin)
+                    .args([
+                        "-q",
+                        "-c",
+                        &format!("-{level}"),
+                        if checksum { "--check" } else { "--no-check" },
+                    ])
+                    .arg(&input)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{:?}", output.stderr);
+                assert_eq!(
+                    zstd_meta(n, level, checksum)
+                        .decode_chunk(&output.stdout)
+                        .unwrap(),
+                    data
+                );
+                cases += 1;
+                exact += n;
+            }
+            let meta = zstd_meta(n, 1, checksum);
+            let ours = meta.encode_chunk(&data).unwrap();
+            let path = tmp.0.join("ours.zst");
+            fs::write(&path, &ours).unwrap();
+            let output = std::process::Command::new(&bin)
+                .args(["-q", "-d", "-c"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            assert_eq!(output.stdout, data);
+            cases += 1;
+            exact += n;
+        }
+    }
+    println!("Native Rust and actual zstd: {cases} interoperable cases, {exact} exact bytes");
+}
+
+fn lz4_meta(n: usize, a: u32) -> ArrayMetadata {
+    parse(&raw(
+        &[n],
+        &[n],
+        "uint8",
+        json!(0),
+        json!([bytes("little"),{"name":"numcodecs.lz4","configuration":{"acceleration":a}}]),
+    ))
+}
+fn lz4_input(n: usize, kind: usize) -> Vec<u8> {
+    let mut state = 0x12345678u32;
+    (0..n)
+        .map(|i| match kind {
+            0 => ((i / 3) % 11) as u8,
+            1 => {
+                if i % 701 < 639 {
+                    (i % 13) as u8
+                } else {
+                    (i * 97 + i / 3) as u8
+                }
+            }
+            _ => {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            }
+        })
+        .collect()
+}
+#[test]
+fn lz4_native_roundtrip_bounds_and_corruption() {
+    for n in [1, 4, 11, 12, 13, 19, 255, 4097, 65539, 131073] {
+        for kind in 0..3 {
+            let data = lz4_input(n, kind);
+            for a in [1, 5, 33] {
+                let m = lz4_meta(n, a);
+                let encoded = m.encode_chunk(&data).unwrap();
+                assert_eq!(m.decode_chunk(&encoded).unwrap(), data);
+                assert!(lz4_meta(n + 1, a).decode_chunk(&encoded).is_err());
+                assert!(m.decode_chunk(&encoded[..encoded.len() - 1]).is_err());
+                if kind == 0 && n > 4096 && a == 1 {
+                    assert!(encoded.len() < n / 10);
+                }
+            }
+        }
+    }
+    let m = lz4_meta(100, 1);
+    let mut bad = 100u32.to_le_bytes().to_vec();
+    bad.extend([0, 0, 0]); // zero offset
+    assert!(m.decode_chunk(&bad).is_err());
+    let mut bad = 100u32.to_le_bytes().to_vec();
+    bad.extend([0x0f, 1, 0, 255, 255, 255]); // missing length terminator
+    assert!(m.decode_chunk(&bad).is_err());
+    assert!(ArrayMetadata::from_json(
+        &serde_json::to_vec(&raw(
+            &[1],
+            &[1],
+            "uint8",
+            json!(0),
+            json!([bytes("little"),{"name":"numcodecs.lz4","configuration":{"acceleration":0}}])
+        ))
+        .unwrap(),
+        Limits::default()
+    )
+    .is_err());
+}
+#[test]
+#[ignore = "optional external liblz4 oracle"]
+fn actual_external_lz4_bidirectional() {
+    let bin = std::env::var("AIXR_LZ4_REFERENCE").expect("external LZ4 reference executable");
+    let t = Temp::new();
+    let plain = t.0.join("plain");
+    let published = t.0.join("external");
+    let encoded = t.0.join("native");
+    let decoded = t.0.join("decoded");
+    let mut cases = 0;
+    let mut exact = 0;
+    for n in [1, 13, 255, 4097, 65539, 131073] {
+        for kind in 0..3 {
+            let data = lz4_input(n, kind);
+            fs::write(&plain, &data).unwrap();
+            for a in [1u32, 7] {
+                assert!(std::process::Command::new(&bin)
+                    .arg("encode")
+                    .arg(&plain)
+                    .arg(&published)
+                    .arg(a.to_string())
+                    .status()
+                    .unwrap()
+                    .success());
+                let m = lz4_meta(n, a);
+                assert_eq!(
+                    m.decode_chunk(&fs::read(&published).unwrap()).unwrap(),
+                    data
+                );
+                fs::write(&encoded, m.encode_chunk(&data).unwrap()).unwrap();
+                assert!(std::process::Command::new(&bin)
+                    .arg("decode")
+                    .arg(&encoded)
+                    .arg(&decoded)
+                    .arg(a.to_string())
+                    .status()
+                    .unwrap()
+                    .success());
+                assert_eq!(fs::read(&decoded).unwrap(), data);
+                cases += 1;
+                exact += 2 * n;
+            }
+        }
+    }
+    println!(
+        "Native Zarr LZ4 and actual liblz4: {cases} bidirectional cases, {exact} exact bytes."
+    );
+}
+
+fn blosc_meta(
+    n: usize,
+    format: &str,
+    level: u8,
+    shuffle: &str,
+    typesize: usize,
+    blocksize: usize,
+) -> ArrayMetadata {
+    parse(&raw(
+        &[n],
+        &[n],
+        "uint8",
+        json!(0),
+        json!([
+            bytes("little"),{"name":"blosc","configuration":{"typesize":typesize,"cname":format,"clevel":level,"shuffle":shuffle,"blocksize":blocksize}}
+        ]),
+    ))
+}
+#[test]
+fn native_blosc_lz4_zstd_and_shuffle_bounds() {
+    for n in [1, 127, 4096, 4103, 65537] {
+        for mode in ["noshuffle", "shuffle", "bitshuffle"] {
+            for format in ["lz4", "zstd"] {
+                for width in [1, 4, 8] {
+                    let data = lz4_input(n, 1);
+                    let m = blosc_meta(n, format, 1, mode, width, 1024);
+                    let encoded = m.encode_chunk(&data).unwrap();
+                    assert_eq!(m.decode_chunk(&encoded).unwrap(), data);
+                    assert!(m.decode_chunk(&encoded[..encoded.len() - 1]).is_err());
+                    assert!(blosc_meta(n + 1, format, 1, mode, width, 1024)
+                        .decode_chunk(&encoded)
+                        .is_err());
+                    let mut bad = encoded.clone();
+                    bad[0] = 3;
+                    assert!(m.decode_chunk(&bad).is_err());
+                    if encoded[2] & 2 == 0 {
+                        let mut bad = encoded.clone();
+                        bad[16..20].copy_from_slice(&1u32.to_le_bytes());
+                        assert!(m.decode_chunk(&bad).is_err());
+                    }
+                }
+            }
+        }
+    }
+    assert!(blosc_meta(100, "lz4hc", 1, "shuffle", 4, 0)
+        .encode_chunk(&[0; 100])
+        .is_err());
+    assert!(blosc_meta(100, "lz4", 5, "shuffle", 4, 0)
+        .encode_chunk(&[0; 100])
+        .is_err());
+}
+#[test]
+#[ignore = "actual independent C-Blosc oracle"]
+fn actual_external_blosc_bidirectional() {
+    let bin = std::env::var("AIXR_BLOSC_REFERENCE").expect("C-Blosc reference executable");
+    let t = Temp::new();
+    let plain = t.0.join("plain");
+    let published = t.0.join("external");
+    let encoded = t.0.join("native");
+    let decoded = t.0.join("decoded");
+    let mut cases = 0;
+    let mut bytes_checked = 0;
+    let mut compressed_external = 0;
+    for n in [127usize, 4096, 65539, 131073] {
+        for format in ["lz4", "lz4hc", "zstd"] {
+            for (shuffle, mode) in [("noshuffle", 0), ("shuffle", 1), ("bitshuffle", 2)] {
+                for width in [1, 4, 8] {
+                    let data = lz4_input(n, usize::from(n == 65539));
+                    fs::write(&plain, &data).unwrap();
+                    for level in [0u8, 5] {
+                        let status = std::process::Command::new(&bin)
+                            .arg("encode")
+                            .arg(&plain)
+                            .arg(&published)
+                            .arg(format)
+                            .arg(level.to_string())
+                            .arg(mode.to_string())
+                            .arg(width.to_string())
+                            .arg("4096")
+                            .status()
+                            .unwrap();
+                        assert!(status.success());
+                        let ext = fs::read(&published).unwrap();
+                        compressed_external += usize::from(ext[2] & 2 == 0);
+                        let m = blosc_meta(n, format, level, shuffle, width, 4096);
+                        assert_eq!(m.decode_chunk(&ext).unwrap_or_else(|e|panic!("external {n}/{format}/{shuffle}/{width}/{level} flags {} block {}: {e:?}",ext[2],u32::from_le_bytes(ext[8..12].try_into().unwrap()))),data);
+                        cases += 1;
+                        bytes_checked += n;
+                    }
+                    // Our writer supports level one LZ4/Zstd, and memcpy for all.
+                    let level = if format == "lz4hc" { 0 } else { 1 };
+                    let m = blosc_meta(n, format, level, shuffle, width, 4096);
+                    fs::write(&encoded, m.encode_chunk(&data).unwrap()).unwrap();
+                    assert!(std::process::Command::new(&bin)
+                        .arg("decode")
+                        .arg(&encoded)
+                        .arg(&decoded)
+                        .arg(format)
+                        .arg(level.to_string())
+                        .arg(mode.to_string())
+                        .arg(width.to_string())
+                        .arg("4096")
+                        .status()
+                        .unwrap()
+                        .success());
+                    assert_eq!(fs::read(&decoded).unwrap(), data);
+                    cases += 1;
+                    bytes_checked += n;
+                }
+            }
+        }
+    }
+    println!("Native Zarr Blosc {cases} actual C-Blosc encode/decode directions, {bytes_checked} exact bytes, {compressed_external} genuinely compressed external chunks.");
+}

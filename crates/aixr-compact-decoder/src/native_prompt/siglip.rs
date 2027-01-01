@@ -4,8 +4,8 @@
 //! pipeline. The canonical full image is supported subject to resource caps.
 use super::{gelu, metadata_string, metadata_usize, Limits, MediaEmbedding, RgbImage};
 use crate::{add, finite, mul, zeros, Error, Result};
-use aixr_gguf::{Gguf, Value};
-use aixr_gguf_matmul::{Config, Limits as MatrixLimits, Matrix};
+use aixr_gguf::{Gguf, Type, Value};
+use aixr_gguf_matmul::{Config, Limits as MatrixLimits, Matrix, Q8ActivationPolicy};
 
 struct Linear<'a> {
     w: Matrix<'a>,
@@ -128,6 +128,8 @@ pub struct VisionModel<'a> {
     limits: Limits,
     bytes: usize,
     weight_elements: usize,
+    q8_activation_policy: Option<Q8ActivationPolicy>,
+    binary16_intermediates: bool,
 }
 fn metadata_triplet(g: &Gguf<'_>, name: &str) -> Result<[f32; 3]> {
     let Some(Value::Array { kind: 6, items }) = g.metadata.get(name) else {
@@ -295,7 +297,24 @@ impl<'a> VisionModel<'a> {
             limits,
             bytes: budget.bytes,
             weight_elements: budget.count,
+            q8_activation_policy: None,
+            binary16_intermediates: false,
         })
+    }
+    /// Explicit packed activation policy for Q8_0 projections. Floating
+    /// and other weight formats retain the ordinary F32 activation path.
+    pub fn with_q8_activations(self) -> Self {
+        self.with_q8_activation_policy(Q8ActivationPolicy::ScalarNearestAway)
+    }
+    pub fn with_q8_activation_policy(mut self, policy: Q8ActivationPolicy) -> Self {
+        self.q8_activation_policy = Some(policy);
+        self
+    }
+    /// Explicit compact intermediate precision for patch input, attention
+    /// keys/values and GELU. F32 accumulation is retained throughout.
+    pub fn with_binary16_intermediates(mut self) -> Self {
+        self.binary16_intermediates = true;
+        self
     }
     pub fn geometry(&self) -> Geometry {
         self.geom
@@ -314,19 +333,21 @@ impl<'a> VisionModel<'a> {
         if add(stats.multiply_adds, work)? > self.limits.max_work {
             return Err(Error::Limit("vision native matmul work"));
         }
-        let result = mat.matmul(
-            input,
-            n,
-            Config {
-                activation_tile: 8,
-                limits: MatrixLimits {
-                    max_weight_elements: self.limits.max_weights,
-                    max_activation_elements: self.limits.max_work,
-                    max_output_elements: self.limits.max_work,
-                    max_multiply_adds: self.limits.max_work,
-                },
+        let config = Config {
+            activation_tile: 8,
+            limits: MatrixLimits {
+                max_weight_elements: self.limits.max_weights,
+                max_activation_elements: self.limits.max_work,
+                max_output_elements: self.limits.max_work,
+                max_multiply_adds: self.limits.max_work,
             },
-        )?;
+        };
+        let result = match self.q8_activation_policy {
+            Some(policy) if mat.dtype() == Type::Q8_0 => {
+                mat.matmul_q8_activation_with_policy(input, n, config, policy)?
+            }
+            _ => mat.matmul(input, n, config)?,
+        };
         stats.multiply_adds = add(stats.multiply_adds, result.stats.multiply_adds)?;
         stats.linear_calls = add(stats.linear_calls, 1)?;
         Ok(result.values)
@@ -429,6 +450,9 @@ impl<'a> VisionModel<'a> {
             weight_elements: self.weight_elements,
             ..Default::default()
         };
+        if self.binary16_intermediates {
+            round_intermediate(&mut input)?;
+        }
         let mut features = self.affine(&self.patch, &input, n, &mut stats)?;
         for r in 0..rows {
             for c in 0..cols {
@@ -449,8 +473,12 @@ impl<'a> VisionModel<'a> {
             }
             let norm = layer_norm(&features, &b.first, self.epsilon)?;
             let q = self.affine(&b.q, &norm, n, &mut stats)?;
-            let k = self.affine(&b.k, &norm, n, &mut stats)?;
-            let v = self.affine(&b.v, &norm, n, &mut stats)?;
+            let mut k = self.affine(&b.k, &norm, n, &mut stats)?;
+            let mut v = self.affine(&b.v, &norm, n, &mut stats)?;
+            if self.binary16_intermediates {
+                round_intermediate(&mut k)?;
+                round_intermediate(&mut v)?;
+            }
             let attn = self_attention(&q, &k, &v, n, g.width, g.heads)?;
             stats.attention_scores = add(stats.attention_scores, mul(mul(n, n)?, g.heads)?)?;
             let proj = self.affine(&b.o, &attn, n, &mut stats)?;
@@ -459,7 +487,13 @@ impl<'a> VisionModel<'a> {
             }
             let norm = layer_norm(&features, &b.second, self.epsilon)?;
             let mut h = self.affine(&b.up, &norm, n, &mut stats)?;
-            h.iter_mut().for_each(|x| *x = gelu(*x));
+            h.iter_mut().for_each(|x| {
+                *x = if self.binary16_intermediates {
+                    gelu_binary16(*x)
+                } else {
+                    gelu(*x)
+                }
+            });
             let out = self.affine(&b.down, &h, n, &mut stats)?;
             for (x, y) in features.iter_mut().zip(out) {
                 *x += y
@@ -489,6 +523,21 @@ impl<'a> VisionModel<'a> {
             stats,
         })
     }
+}
+fn round_intermediate(values: &mut [f32]) -> Result<()> {
+    for v in values.iter_mut() {
+        *v = aixr_precision::F16::from_f32(*v).to_f32();
+    }
+    finite(values)
+}
+fn gelu_binary16(input: f32) -> f32 {
+    if input <= -10. {
+        return 0.;
+    }
+    if input >= 10. {
+        return input;
+    }
+    aixr_precision::F16::from_f32(gelu(aixr_precision::F16::from_f32(input).to_f32())).to_f32()
 }
 fn layer_norm(x: &[f32], p: &Norm, eps: f32) -> Result<Vec<f32>> {
     let width = p.w.len();
@@ -583,4 +632,28 @@ pub fn merge_patches(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+    #[test]
+    fn binary16_profile_rounds_intermediate_and_gelu_boundaries() {
+        let mut x = [1.0001, -0.3333333, 0., 65504.];
+        round_intermediate(&mut x).unwrap();
+        assert_eq!(x, [1., -0.33325195, 0., 65504.]);
+        assert!(round_intermediate(&mut [f32::MAX]).is_err());
+        assert_eq!(gelu_binary16(-10.), 0.);
+        assert_eq!(gelu_binary16(10.), 10.);
+        assert_eq!(gelu_binary16(0.), 0.);
+        for value in [-4., -1.1, -0.3, 0.7, 2.25, 7.9] {
+            let rounded = aixr_precision::F16::from_f32(value).to_f32() as f64;
+            let expected = 0.5
+                * rounded
+                * (1.
+                    + (0.7978845608028654 * rounded * (1. + 0.044715 * rounded * rounded)).tanh());
+            let expected = aixr_precision::F16::from_f32(expected as f32).to_f32();
+            assert!((gelu_binary16(value) - expected).abs() < 0.004);
+        }
+    }
 }

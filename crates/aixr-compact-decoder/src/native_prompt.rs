@@ -5,6 +5,7 @@ use crate::{add, finite, mul, zeros, Error, Model, Result, Session};
 use aixr_gguf::{Gguf, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+pub mod idefics3;
 pub mod image_tiles;
 pub mod jpeg;
 pub mod marker_splice;

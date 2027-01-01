@@ -2,6 +2,7 @@
 name="aixr-integer"
 version="0.1.0"
 edition="2021"
+license.workspace = true
 description="Typed native integer and Boolean tensors with explicit overflow semantics"
 [dependencies]
 aixr-core={path="../aixr-core"}

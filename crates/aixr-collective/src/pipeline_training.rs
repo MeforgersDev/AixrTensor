@@ -104,6 +104,7 @@ impl Links {
                         }
                         std::thread::sleep(Duration::from_millis(1));
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(io(e)),
                 }
             }
@@ -111,6 +112,10 @@ impl Links {
             None
         };
         for s in [&prev, &next].into_iter().flatten() {
+            // Accepted sockets may inherit the nonblocking listener state
+            // (notably Winsock). All framed reads/writes below expect blocking
+            // semantics with explicit deadlines; set mode on both endpoints.
+            s.set_nonblocking(false).map_err(io)?;
             s.set_read_timeout(Some(timeout)).map_err(io)?;
             s.set_write_timeout(Some(timeout)).map_err(io)?;
             s.set_nodelay(true).map_err(io)?;

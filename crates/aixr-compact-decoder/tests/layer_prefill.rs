@@ -1,0 +1,101 @@
+#[path = "../../aixr-model-loader/tests/support/llama.rs"]
+mod fixture;
+use aixr_compact_decoder::native_prompt::{MediaEmbedding, Positioned, PromptItem};
+use aixr_compact_decoder::{load_gemma, load_qwen3, Error, LayerPrefillOptions, Limits};
+use fixture::*;
+#[test]
+fn layer_major_causal_text_media_matches_sequential_cache_and_logits() {
+    let mut checked = 0;
+    for family in ["qwen3", "gemma"] {
+        let mut f = new_family_fixture(family, true, 1, 6, false);
+        f.set(&format!("{family}.context_length"), Meta::U(64));
+        let bytes = f.encode();
+        let m = if family == "gemma" {
+            load_gemma(&bytes, &Limits::default()).unwrap()
+        } else {
+            load_qwen3(&bytes, &Limits::default()).unwrap()
+        };
+        for prefix in [0usize, 7, 31] {
+            let mut s = m.session().unwrap();
+            let past = (0..prefix).map(|i| (i * 7 + 3) % V).collect::<Vec<_>>();
+            s.append(&past).unwrap();
+            let items = (0..13)
+                .map(|i| Positioned {
+                    position: [prefix + i, prefix + i / 2, prefix + i / 3],
+                    item: if i % 3 == 1 {
+                        PromptItem::Media(MediaEmbedding {
+                            row: i / 3,
+                            col: i % 3,
+                            values: (0..D)
+                                .map(|j| ((i * 13 + j * 17) % 11) as f32 / 16. - 0.25)
+                                .collect(),
+                        })
+                    } else {
+                        PromptItem::Token((i * 5 + 2) % V)
+                    },
+                })
+                .collect::<Vec<_>>();
+            let mut reference = s.fork().unwrap();
+            let want = reference.append_positioned(&items, || false).unwrap();
+            for tile in [1usize, 4, 8, 32] {
+                let mut candidate = s.fork().unwrap();
+                let out = candidate
+                    .append_positioned_layer_major(
+                        &items,
+                        LayerPrefillOptions {
+                            activation_tile: tile,
+                            ..Default::default()
+                        },
+                        || false,
+                    )
+                    .unwrap();
+                assert_eq!(out.logits, want);
+                assert_eq!(
+                    candidate.snapshot(1 << 20).unwrap(),
+                    reference.snapshot(1 << 20).unwrap()
+                );
+                assert_eq!(out.stats.actual_projection_dispatches, L * 7 + 1);
+                assert_eq!(out.stats.decoded_tokens, items.len());
+                if tile > 1 {
+                    assert!(
+                        out.stats.actual_weight_scalar_decodes
+                            < out.stats.actual_projection_dot_terms
+                    );
+                }
+                assert_eq!(
+                    candidate.decode(3).unwrap(),
+                    reference.fork().unwrap().decode(3).unwrap()
+                );
+                checked += items.len() * V;
+            }
+            let before = s.snapshot(1 << 20).unwrap();
+            let mut polls = 0;
+            assert!(matches!(
+                s.append_positioned_layer_major(&items, Default::default(), || {
+                    polls += 1;
+                    polls > items.len() + 5
+                }),
+                Err(Error::Cancelled)
+            ));
+            assert_eq!(s.snapshot(1 << 20).unwrap(), before);
+            assert!(s
+                .append_positioned_layer_major(
+                    &items,
+                    LayerPrefillOptions {
+                        max_workspace_elements: 1,
+                        ..Default::default()
+                    },
+                    || false
+                )
+                .is_err());
+            assert_eq!(s.snapshot(1 << 20).unwrap(), before);
+            let mut invalid = items.clone();
+            invalid[5].item = PromptItem::Token(V);
+            assert!(s
+                .append_positioned_layer_major(&invalid, Default::default(), || false)
+                .is_err());
+            assert_eq!(s.snapshot(1 << 20).unwrap(), before);
+        }
+    }
+    println!("Layer-major text/media prefill {checked} exact sequential logits, exact COW cache snapshots, cancellation, quota and malformed-input rollback.");
+}

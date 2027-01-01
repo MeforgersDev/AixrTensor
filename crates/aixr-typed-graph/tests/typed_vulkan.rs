@@ -120,10 +120,37 @@ fn reject_unsupported_dead_nodes_i64_capability_and_widening_budget_before_devic
     assert!(execute_vulkan(&g, &invalid, &l, &gpu, 4096).is_err());
     assert_eq!(gpu.stats(), before);
 
-    // Even a dead unsupported node cannot silently execute CPU code.
+    // Concat is now a strict native operation. Observe the former dead
+    // node's result and verify its actual layout and exact integer values.
     g.nodes.push(
         serde_json::from_value(
-            json!({"id":"dead_concat","inputs":["a","a"],"op":{"kind":"concat","axis":0}}),
+            json!({"id":"joined","inputs":["a","a"],"op":{"kind":"concat","axis":0}}),
+        )
+        .unwrap(),
+    );
+    g.outputs.push("joined".into());
+    let joined = execute_vulkan(&g, &external, &l, &gpu, 4096).unwrap();
+    assert!(!joined.fallback_used);
+    assert_eq!(joined.stats.dispatches, 8);
+    assert_eq!(
+        serde_json::to_value(&joined.outputs["joined"]).unwrap(),
+        json!({"shape":[4,1,3],"data":{"dtype":"i32","values":[-16777217,1,2,16777217,4,-5,-16777217,1,2,16777217,4,-5]}})
+    );
+    assert_eq!(
+        serde_json::to_value(&joined.outputs).unwrap(),
+        serde_json::to_value(execute(&g, &external, &l).unwrap().outputs).unwrap()
+    );
+    let before = gpu.stats();
+    // A genuinely unsupported dead F32 Sin must still prevent all traffic.
+    g.inputs.push(
+        serde_json::from_value(
+            json!({"id":"angle","shape":[1],"dtype":"f32","constant":{"dtype":"f32","values":[0.0]}}),
+        )
+        .unwrap(),
+    );
+    g.nodes.push(
+        serde_json::from_value(
+            json!({"id":"dead_sin","inputs":["angle"],"op":{"kind":"float_unary","op":"sin"}}),
         )
         .unwrap(),
     );

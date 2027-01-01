@@ -4,4 +4,4 @@ Copyright (c) 2017 - by Contributors.
 Licensed under Apache License, Version 2.0 (see LICENSE-DLPACK).
 The declarations are translated into Rust repr(C); the import/export,
 validation, storage, ownership and C bridge implementation is original AixrTensor
-code under the repository MIT license. No upstream implementation is vendored.
+code under the repository AGPL-3.0-only license in this version. No upstream implementation is vendored.

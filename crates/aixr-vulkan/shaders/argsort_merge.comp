@@ -1,22 +1,48 @@
 #version 450
 // Each element determines its unique destination by binary searching the
-// opposite sorted run. Original axis index breaks ties globally, so no
-// atomics, host sorting, padding or out-of-bounds writes are needed.
+// opposite sorted run. Original indices break ties globally. Numeric keys
+// are compared as unsigned u32 pairs, including all bits of I64/U64/F64.
 layout(local_size_x=64) in;
 layout(set=0,binding=0,std430) readonly buffer X { uint values[]; } x;
 layout(set=0,binding=1,std430) readonly buffer P { uint values[]; } perm;
 layout(set=0,binding=2,std430) writeonly buffer Z { uint values[]; } next_perm;
 layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
-bool is_nan(uint bits){ return (bits & 0x7fffffffu)>0x7f800000u; }
-uint order_key(uint bits){ return (bits & 0x80000000u)!=0u ? ~bits : bits ^ 0x80000000u; }
-bool before(uint a, uint b, uint base, uint stride) {
-    uint xbits=x.values[base+a*stride], ybits=x.values[base+b*stride];
-    bool xn=is_nan(xbits),yn=is_nan(ybits);
-    if(xn!=yn) return !xn; // NaNs always last
-    if(xn) return a<b; // all NaNs equal, stable original index
-    uint xkey=order_key(xbits),ykey=order_key(ybits);
-    if(xkey==ykey) return a<b;
-    return params.values[4]!=0u ? xkey>ykey : xkey<ykey;
+// x component is most significant; y component is least significant.
+uvec2 key(uint i, out bool nan) {
+    uint dtype=params.values[5];
+    bool equal_zero=params.values[6]!=0u;
+    nan=false;
+    if(dtype==3u || dtype==4u || dtype==6u) {
+        uint low=x.values[i*2u],high=x.values[i*2u+1u];
+        if(dtype==6u) {
+            uint magnitude=high&0x7fffffffu;
+            nan=magnitude>0x7ff00000u||(magnitude==0x7ff00000u&&low!=0u);
+            if(equal_zero&&magnitude==0u&&low==0u) high=0u;
+            return (high&0x80000000u)!=0u ? uvec2(~high,~low) : uvec2(high^0x80000000u,low);
+        }
+        return uvec2(dtype==3u ? high^0x80000000u : high,low);
+    }
+    uint bits;
+    if(dtype==1u || dtype==7u) bits=(x.values[i/4u]>>((i%4u)*8u))&255u;
+    else if(dtype==8u || dtype==9u) bits=(x.values[i/2u]>>((i%2u)*16u))&65535u;
+    else bits=x.values[i];
+    if(dtype==5u) {
+        uint magnitude=bits&0x7fffffffu;
+        nan=magnitude>0x7f800000u;
+        if(equal_zero&&magnitude==0u) bits=0u;
+        bits=(bits&0x80000000u)!=0u ? ~bits : bits^0x80000000u;
+    } else if(dtype==0u) bits^=0x80000000u;
+    else if(dtype==7u) bits^=128u;
+    else if(dtype==8u) bits^=32768u;
+    return uvec2(0u,bits);
+}
+bool before(uint a,uint b,uint base,uint stride) {
+    bool xn,yn;
+    uvec2 xkey=key(base+a*stride,xn),ykey=key(base+b*stride,yn);
+    if(xn!=yn) return !xn;
+    if(xn||all(equal(xkey,ykey))) return a<b;
+    bool less=xkey.x<ykey.x||(xkey.x==ykey.x&&xkey.y<ykey.y);
+    return params.values[4]!=0u ? !less : less;
 }
 void main(){
     uint i=gl_GlobalInvocationID.x;
@@ -24,7 +50,6 @@ void main(){
     if(i>=count) return;
     uint pos=(i/stride)%axis;
     uint base=i-pos*stride;
-    // Width is at most 2^31, and axis<=2^32-1. Avoid doubling overflow.
     uint block=(pos/width)/2u;
     uint start=(block*width)*2u;
     uint mid=start+min(width,axis-start);
@@ -33,7 +58,7 @@ void main(){
     uint other_start=left?mid:start;
     uint other_end=left?end:mid;
     uint origin=perm.values[i];
-    uint lo=other_start, hi=other_end;
+    uint lo=other_start,hi=other_end;
     while(lo<hi){
         uint p=lo+(hi-lo)/2u;
         uint other=perm.values[base+p*stride];

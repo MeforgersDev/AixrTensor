@@ -1,9 +1,10 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 use aixr_onnx::{import_typed, load_typed_external, ExternalLimits, TypedOnnxSession};
 use aixr_typed_graph::{Data, Limits, Literal, TensorSet};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::symlink;
 use std::{
     fs,
-    os::unix::fs::symlink,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -181,12 +182,25 @@ fn reject_path_alias_ranges_mixed_payload_and_metadata() {
     fs::create_dir(&base).unwrap();
     fs::write(base.join("w"), weights(&[3, 4, 5])).unwrap();
     fs::write(t.0.join("outside"), weights(&[6, 7, 8])).unwrap();
+    #[cfg(target_os = "linux")]
     symlink(t.0.join("outside"), base.join("link")).unwrap();
+    #[cfg(target_os = "linux")]
     symlink(&t.0, base.join("linkdir")).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(base.join("linkdir"))
+            .arg(&t.0)
+            .status()
+            .unwrap();
+        assert!(status.success(), "actual Windows junction fixture creation");
+    }
     fs::hard_link(t.0.join("outside"), base.join("hard")).unwrap();
     let cases = [
         vec![("location", "../outside")],
         vec![("location", "/etc/passwd")],
+        #[cfg(target_os = "linux")]
         vec![("location", "link")],
         vec![("location", "linkdir/outside")],
         vec![("location", "hard")],
@@ -233,7 +247,9 @@ fn reject_path_alias_ranges_mixed_payload_and_metadata() {
         ExternalLimits::default()
     )
     .is_err());
+    #[cfg(target_os = "linux")]
     symlink(base.join("m.onnx"), t.0.join("model-link")).unwrap();
+    #[cfg(target_os = "linux")]
     assert!(load_typed_external(
         &t.0,
         "model-link",
@@ -241,6 +257,8 @@ fn reject_path_alias_ranges_mixed_payload_and_metadata() {
         ExternalLimits::default()
     )
     .is_err());
+    #[cfg(windows)]
+    fs::remove_dir(base.join("linkdir")).unwrap();
 }
 #[test]
 fn aggregate_count_and_shape_budgets_before_loading() {

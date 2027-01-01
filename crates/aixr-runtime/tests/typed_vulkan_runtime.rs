@@ -196,10 +196,40 @@ fn strict_preflight_failure_cancel_retry_and_synchronous_compatibility() {
         r.open_typed_session_with_device_budget(d, &g, &Default::default(), config(), 4),
         Err(Error::GraphUnsupported(_))
     ));
+    assert_eq!(r.vulkan_context_stats(d).unwrap(), before);
+    // The formerly unsupported Concat now runs through the actual runtime.
+    let mut joined = g.clone();
+    joined.nodes.push(
+        serde_json::from_value(
+            json!({"id":"joined","inputs":["x","x"],"op":{"kind":"concat","axis":0}}),
+        )
+        .unwrap(),
+    );
+    joined.outputs.push("joined".into());
+    let session = r
+        .open_typed_session_with_device_budget(d, &joined, &Default::default(), config(), 4096)
+        .unwrap();
+    let job = r.reserve_typed_job(session).unwrap();
+    let report = r.execute_typed_job(session, job, input(7)).unwrap();
+    assert!(!report.report.execution.fallback_used);
+    assert_eq!(report.vulkan.as_ref().unwrap().dispatches, 5);
+    let out = &report.report.execution.outputs["joined"];
+    assert_eq!(out.shape, [4, 1, 3]);
+    assert!(
+        matches!(&out.data, tg::Data::I32(v) if v == &[7,-16777217,-1,16777217,7,-3,7,-16777217,-1,16777217,7,-3])
+    );
+    r.close_session(session).unwrap();
+    let before = r.vulkan_context_stats(d).unwrap();
     let mut dead = g.clone();
+    dead.inputs.push(
+        serde_json::from_value(
+            json!({"id":"angle","shape":[1],"dtype":"f32","constant":{"dtype":"f32","values":[0.0]}}),
+        )
+        .unwrap(),
+    );
     dead.nodes.push(
         serde_json::from_value(
-            json!({"id":"bad","inputs":["x","x"],"op":{"kind":"concat","axis":0}}),
+            json!({"id":"bad","inputs":["angle"],"op":{"kind":"float_unary","op":"sin"}}),
         )
         .unwrap(),
     );

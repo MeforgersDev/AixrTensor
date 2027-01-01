@@ -3,9 +3,12 @@
 //! weight scalars per tile. Attention scores are packed by visible sequence
 //! lengths (no cross-sequence or padded positions), and each sequence owns
 //! a private/COW KV page view.
-use super::{bias, dot, gemma_gelu, head_norm, norm, rotate, Cache, Session};
+use super::{
+    attention, bias, dot, gemma_gelu, head_norm, norm, rotate, rotate_axes, Cache, Session,
+};
+use crate::native_prompt::{Positioned, PromptItem};
 use crate::{add, finite, mul, zeros, Error, Model, Result};
-use aixr_gguf_matmul::{Config as MatrixConfig, Matrix};
+use aixr_gguf_matmul::{Config as MatrixConfig, Matrix, Q8ActivationPolicy};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BatchLimits {
@@ -176,6 +179,16 @@ impl<'data> Model<'data> {
         cfg: MatrixConfig,
         stats: &mut BatchStats,
     ) -> Result<Vec<Vec<f32>>> {
+        self.project_rows(matrix, input, cfg, stats, None)
+    }
+    fn project_rows(
+        &self,
+        matrix: &Matrix<'_>,
+        input: &[Vec<f32>],
+        cfg: MatrixConfig,
+        stats: &mut BatchStats,
+        q8_activation_policy: Option<Q8ActivationPolicy>,
+    ) -> Result<Vec<Vec<f32>>> {
         let [rows, cols] = matrix.shape();
         let count = mul(input.len(), cols)?;
         let mut flat = Vec::new();
@@ -187,7 +200,12 @@ impl<'data> Model<'data> {
             }
             flat.extend_from_slice(row);
         }
-        let product = matrix.matmul(&flat, input.len(), cfg)?;
+        let product = match q8_activation_policy {
+            Some(policy) if matrix.dtype() == aixr_gguf::Type::Q8_0 => {
+                matrix.matmul_q8_activation_with_policy(&flat, input.len(), cfg, policy)?
+            }
+            _ => matrix.matmul(&flat, input.len(), cfg)?,
+        };
         stats.actual_projection_dispatches = add(stats.actual_projection_dispatches, 1)?;
         stats.actual_weight_scalar_decodes = add(
             stats.actual_weight_scalar_decodes,
@@ -408,4 +426,283 @@ fn packed_attention(
         finite(row)?;
     }
     Ok(output)
+}
+
+/// Bounded layer-major prefill of a single causal sequence. In contrast to
+/// request batching, every row is a consecutive position of the same session.
+#[derive(Debug, Clone, Copy)]
+pub struct LayerPrefillOptions {
+    pub max_tokens: usize,
+    pub max_output_elements: usize,
+    pub max_workspace_elements: usize,
+    pub max_dot_terms: usize,
+    pub activation_tile: usize,
+    /// Explicitly quantize Q8_0 matrix activations; other weight formats
+    /// retain their ordinary native activation product.
+    pub q8_activation_policy: Option<Q8ActivationPolicy>,
+}
+impl Default for LayerPrefillOptions {
+    fn default() -> Self {
+        Self {
+            max_tokens: 1024,
+            max_output_elements: 10_000_000,
+            max_workspace_elements: 10_000_000,
+            max_dot_terms: 2_000_000_000,
+            activation_tile: 8,
+            q8_activation_policy: None,
+        }
+    }
+}
+pub struct LayerPrefillOutput {
+    pub logits: Vec<Vec<f32>>,
+    pub stats: BatchStats,
+}
+impl Session<'_, '_> {
+    /// True layer-major same-sequence prefill. Projection work is batched
+    /// across all admitted positions. Within each layer, each query sees
+    /// only its own causal prefix as KV rows are appended in position order.
+    /// All cache publication is transactional, including cancellation.
+    pub fn append_positioned_layer_major(
+        &mut self,
+        items: &[Positioned],
+        options: LayerPrefillOptions,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<LayerPrefillOutput> {
+        let m = self.model;
+        let c = &m.config;
+        let n = items.len();
+        let end = add(self.position, n)?;
+        if options.activation_tile == 0
+            || n > options.max_tokens
+            || end > c.max_sequence
+            || mul(n, c.vocab)? > options.max_output_elements.min(c.max_elements)
+        {
+            return Err(Error::Limit("layer prefill geometry/output"));
+        }
+        let projection = mul(n, m.projection_terms)?;
+        let qw = m.query_width()?;
+        let kw = m.kv_width()?;
+        let mut expected_attention = 0;
+        for pos in self.position..end {
+            expected_attention = add(
+                expected_attention,
+                mul(mul(mul(2, qw)?, c.layers)?, pos + 1)?,
+            )?;
+        }
+        if add(projection, expected_attention)? > m.max_dot_terms.min(options.max_dot_terms) {
+            return Err(Error::Limit("layer prefill dot terms"));
+        }
+        // Logical scalar workspace; includes all simultaneous activation
+        // rows and the largest temporary attention score vector.
+        let mut per = mul(8, c.width)?;
+        for (coefficient, dim) in [(4, qw), (4, kw), (6, c.hidden), (2, c.vocab)] {
+            per = add(per, mul(coefficient, dim)?)?;
+        }
+        let workspace = add(mul(per, n)?, end)?;
+        if workspace > options.max_workspace_elements {
+            return Err(Error::Limit("layer prefill workspace"));
+        }
+        let mut x = Vec::new();
+        x.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
+        // Validate every input before staging any KV pages.
+        for item in items {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if item.position.iter().any(|&p| p >= c.max_sequence) {
+                return Err(Error::Limit("prefill axis position"));
+            }
+            let mut row = match &item.item {
+                PromptItem::Token(id) => {
+                    if *id >= c.vocab {
+                        return Err(Error::InvalidToken(*id));
+                    }
+                    m.embed(*id)?
+                }
+                PromptItem::Media(media) => {
+                    if media.values.len() != c.width {
+                        return Err(Error::Metadata("prefill media width"));
+                    }
+                    finite(&media.values)?;
+                    media.values.clone()
+                }
+            };
+            if m.gemma {
+                for value in &mut row {
+                    *value *= (c.width as f32).sqrt();
+                }
+                finite(&row)?;
+            }
+            x.push(row);
+        }
+        let mut stats = BatchStats {
+            workspace_bound_elements: workspace,
+            ..Default::default()
+        };
+        if n == 0 {
+            return Ok(LayerPrefillOutput {
+                logits: vec![],
+                stats,
+            });
+        }
+        let mut next = self.fork()?;
+        for cache in &mut next.cache {
+            cache.reserve_tokens(end)?;
+        }
+        let cfg = MatrixConfig {
+            activation_tile: options.activation_tile,
+            ..m.matrix_config
+        };
+        let eps = c.epsilon as f32;
+        stats.rounds = 1;
+        stats.peak_active_sequences = 1;
+        stats.decoded_tokens = n;
+        for (index, layer) in m.layers.iter().enumerate() {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let normalized = x
+                .iter()
+                .map(|r| norm(r, &layer.attention_norm, eps))
+                .collect::<Result<Vec<_>>>()?;
+            let mut q = m.project_rows(
+                &layer.query,
+                &normalized,
+                cfg,
+                &mut stats,
+                options.q8_activation_policy,
+            )?;
+            let mut k = m.project_rows(
+                &layer.key,
+                &normalized,
+                cfg,
+                &mut stats,
+                options.q8_activation_policy,
+            )?;
+            let mut v = m.project_rows(
+                &layer.value,
+                &normalized,
+                cfg,
+                &mut stats,
+                options.q8_activation_policy,
+            )?;
+            drop(normalized);
+            let mut attended = Vec::new();
+            attended
+                .try_reserve_exact(n)
+                .map_err(|_| Error::Allocation)?;
+            let cache = &mut next.cache[index];
+            for (row, item) in items.iter().enumerate() {
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                bias(&mut q[row], layer.query_bias.as_deref())?;
+                bias(&mut k[row], layer.key_bias.as_deref())?;
+                bias(&mut v[row], layer.value_bias.as_deref())?;
+                head_norm(&mut q[row], layer.query_norm.as_deref(), m.head_dim, eps)?;
+                head_norm(&mut k[row], layer.key_norm.as_deref(), m.head_dim, eps)?;
+                rotate_axes(
+                    &mut q[row],
+                    m.head_dim,
+                    &m.frequencies,
+                    item.position,
+                    m.split_half_rope,
+                )?;
+                rotate_axes(
+                    &mut k[row],
+                    m.head_dim,
+                    &m.frequencies,
+                    item.position,
+                    m.split_half_rope,
+                )?;
+                cache.append(&k[row], &v[row], kw, c.max_sequence)?;
+                if m.gemma {
+                    for value in &mut q[row] {
+                        *value *= 1. / (m.head_dim as f32).sqrt();
+                    }
+                }
+                let visible = cache.visible();
+                stats.peak_packed_score_elements = stats.peak_packed_score_elements.max(visible);
+                stats.actual_attention_dot_terms =
+                    add(stats.actual_attention_dot_terms, mul(mul(2, qw)?, visible)?)?;
+                attended.push(attention(c, m.head_dim, m.gemma, &q[row], cache)?);
+            }
+            drop(q);
+            drop(k);
+            drop(v);
+            let output = m.project_rows(
+                &layer.output,
+                &attended,
+                cfg,
+                &mut stats,
+                options.q8_activation_policy,
+            )?;
+            drop(attended);
+            residual(&mut x, output)?;
+            let normalized = x
+                .iter()
+                .map(|r| norm(r, &layer.ffn_norm, eps))
+                .collect::<Result<Vec<_>>>()?;
+            let mut gate = m.project_rows(
+                &layer.gate,
+                &normalized,
+                cfg,
+                &mut stats,
+                options.q8_activation_policy,
+            )?;
+            let up = m.project_rows(
+                &layer.up,
+                &normalized,
+                cfg,
+                &mut stats,
+                options.q8_activation_policy,
+            )?;
+            drop(normalized);
+            for (g, u) in gate.iter_mut().zip(up) {
+                for (g, u) in g.iter_mut().zip(u) {
+                    if m.gemma {
+                        *g = gemma_gelu(*g, m.gemma_fp16_gelu) * u;
+                    } else {
+                        let s = if *g >= 0. {
+                            1. / (1. + (-*g).exp())
+                        } else {
+                            let e = g.exp();
+                            e / (1. + e)
+                        };
+                        *g = *g * s * u;
+                    }
+                }
+            }
+            let down = m.project_rows(
+                &layer.down,
+                &gate,
+                cfg,
+                &mut stats,
+                options.q8_activation_policy,
+            )?;
+            residual(&mut x, down)?;
+        }
+        let normalized = x
+            .iter()
+            .map(|r| norm(r, &m.final_norm, eps))
+            .collect::<Result<Vec<_>>>()?;
+        let mut logits = m.project_rows(
+            &m.output,
+            &normalized,
+            cfg,
+            &mut stats,
+            options.q8_activation_policy,
+        )?;
+        for row in &mut logits {
+            bias(row, m.output_bias.as_deref())?;
+        }
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        debug_assert_eq!(stats.actual_projection_dot_terms, projection);
+        debug_assert_eq!(stats.actual_attention_dot_terms, expected_attention);
+        next.position = end;
+        *self = next;
+        Ok(LayerPrefillOutput { logits, stats })
+    }
 }

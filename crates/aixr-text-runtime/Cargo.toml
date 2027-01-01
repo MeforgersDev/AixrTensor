@@ -2,7 +2,7 @@
 name = "aixr-text-runtime"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 [dependencies]
 aixr-compact-decoder = { path = "../aixr-compact-decoder" }
 aixr-tokenizer = { path = "../aixr-tokenizer" }

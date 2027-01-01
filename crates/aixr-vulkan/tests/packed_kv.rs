@@ -324,3 +324,104 @@ fn actual_partitioned_packed_page_attention_native_merge_and_cow() {
     assert!(merged_pages > 0);
     eprintln!("actual paged packed partitioned attention {compared} F64 outputs, max abs {max}, {merged_pages} total page summaries merged, COW full pages shared exact and wire restore exact");
 }
+
+#[test]
+#[ignore = "actual Vulkan global packed page arena"]
+fn resident_global_page_table_attention_and_generation_reuse() {
+    let gpu = backend();
+    let mut checks = 0;
+    for format in [PackedKvFormat::Q4, PackedKvFormat::Q8] {
+        for width in [7, 33, 65] {
+            let arena = gpu
+                .create_packed_kv_arena(3, 2, width, format, 1 << 20)
+                .unwrap();
+            let make = |seed: usize, rows: usize| {
+                let k: Vec<_> = (0..rows * width)
+                    .map(|i| ((i * 17 + seed * 5) % 113) as f32 / 32. - 1.75)
+                    .collect();
+                let v: Vec<_> = (0..rows * width)
+                    .map(|i| ((i * 31 + seed * 7) % 127) as f32 / 64. - 0.98)
+                    .collect();
+                let kg = gpu
+                    .pack_kv_rows(&gpu.upload(&k).unwrap(), rows, width, format)
+                    .unwrap();
+                let vg = gpu
+                    .pack_kv_rows(&gpu.upload(&v).unwrap(), rows, width, format)
+                    .unwrap();
+                (k, v, kg, vg)
+            };
+            let a = make(1, 2);
+            let b = make(2, 2);
+            let c = make(3, 2);
+            let ap = gpu.insert_packed_arena_page(&arena, &a.2, &a.3).unwrap();
+            let bp = gpu.insert_packed_arena_page(&arena, &b.2, &b.3).unwrap();
+            let cp = gpu.insert_packed_arena_page(&arena, &c.2, &c.3).unwrap();
+            let held = ap.clone();
+            drop(ap);
+            assert!(gpu.insert_packed_arena_page(&arena, &b.2, &b.3).is_err());
+            let prior_slot = bp.slot();
+            let prior_gen = bp.generation();
+            drop(bp);
+            let d = make(11, 1);
+            let dp = gpu.insert_packed_arena_page(&arena, &d.2, &d.3).unwrap();
+            assert_eq!(dp.slot(), prior_slot);
+            assert_eq!(dp.generation(), prior_gen + 1);
+            assert_eq!(arena.stats().unwrap().reused_slots, 1);
+            let q: Vec<_> = (0..3 * width)
+                .map(|i| ((i * 13 + 1) % 61) as f32 / 64. - 0.5)
+                .collect();
+            let qd = gpu.upload(&q).unwrap();
+            let k: Vec<_> = [c.0.clone(), a.0.clone(), d.0.clone()].concat();
+            let v: Vec<_> = [c.1.clone(), a.1.clone(), d.1.clone()].concat();
+            let scale = 0.25;
+            let expected = reference(
+                &q,
+                &quant_reference(&k, width, format),
+                &quant_reference(&v, width, format),
+                width,
+                scale,
+            );
+            let before = gpu.stats();
+            let (out, report) = gpu
+                .packed_arena_attention(
+                    &arena,
+                    &[cp.clone(), held.clone(), dp.clone()],
+                    &qd,
+                    3,
+                    scale,
+                    1 << 24,
+                )
+                .unwrap();
+            let after = gpu.stats();
+            assert_eq!(after.tensor_upload_bytes, before.tensor_upload_bytes);
+            assert_eq!(after.device_copy_bytes, before.device_copy_bytes);
+            assert_eq!(report.attention_dispatches, 1);
+            assert_eq!(report.table_bytes, 12);
+            assert_eq!(report.rows, 5);
+            let actual = gpu.download(&out).unwrap();
+            for (x, y) in actual.iter().zip(expected) {
+                assert!((f64::from(*x) - y).abs() < 3e-6);
+                checks += 1;
+            }
+            let before = gpu.stats();
+            assert!(gpu
+                .packed_arena_attention(&arena, &[dp.clone(), cp.clone()], &qd, 3, scale, 1 << 24)
+                .is_err());
+            assert!(gpu
+                .packed_arena_attention(&arena, std::slice::from_ref(&held), &qd, 3, scale, 0)
+                .is_err());
+            assert_eq!(before, gpu.stats());
+            let other = gpu
+                .create_packed_kv_arena(1, 2, width, format, 1 << 20)
+                .unwrap();
+            assert!(gpu
+                .packed_arena_attention(&other, std::slice::from_ref(&held), &qd, 3, scale, 1 << 24)
+                .is_err());
+            drop(held);
+            drop(cp);
+            drop(dp);
+            assert_eq!(arena.stats().unwrap().live_pages, 0);
+        }
+    }
+    println!("Global resident KV arena: {checks} independent F64 results, slot reuse and shared prefix leases");
+}

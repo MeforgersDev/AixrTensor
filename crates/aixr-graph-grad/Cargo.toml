@@ -2,7 +2,7 @@
 name = "aixr-graph-grad"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-only"
 
 [dependencies]
 aixr-core = { path = "../aixr-core" }

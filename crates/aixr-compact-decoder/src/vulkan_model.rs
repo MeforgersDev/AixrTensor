@@ -2,8 +2,8 @@
 //! transform, attention, cache update and logit computation is native Vulkan.
 //! CPU code validates geometry and constructs immutable coefficient tables.
 //! Inference is F32; binary16/BF16 matrices keep compact device storage.
-//! The current immutable KV append copies the prior prefix on device; it does
-//! not pretend to be an in-place or paged allocator.
+//! Device KV supports immutable dense and packed caches and an explicit
+//! shared packed arena with generation-pinned pages.
 use crate::load::Layer;
 use crate::vulkan_adapter::OutputAdapter;
 use crate::Model;
@@ -19,7 +19,13 @@ use aixr_vulkan::{
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+mod arena_cache;
+use aixr_vulkan::PackedKvArena;
+use arena_cache::ArenaHead;
 mod cache_snapshot;
+mod offload;
+pub use offload::{ModelOffloadLimits, ModelOffloadStats};
+use offload::{Offloader, TieredMatrix};
 mod continuous;
 mod request_batch;
 pub use continuous::*;
@@ -30,6 +36,7 @@ pub use request_batch::{
 #[derive(Debug)]
 pub enum Error {
     Native(aixr_vulkan::Error),
+    Tier(aixr_memory::tier::TierError),
     #[cfg(feature = "vulkan-adapter-training")]
     Training(aixr_training_runtime::vulkan_training::Error),
     Unsupported(&'static str),
@@ -40,6 +47,11 @@ pub enum Error {
     Overflow,
     Allocation,
     Cancelled,
+}
+impl From<aixr_memory::tier::TierError> for Error {
+    fn from(e: aixr_memory::tier::TierError) -> Self {
+        Self::Tier(e)
+    }
 }
 impl From<aixr_vulkan::Error> for Error {
     fn from(e: aixr_vulkan::Error) -> Self {
@@ -115,7 +127,11 @@ pub struct ResidentReport {
     pub vector_bytes: usize,
     pub immutable_rope_and_index_bytes: usize,
     pub tied_embedding_output: bool,
+    /// Maximum admitted logical bytes: persistent backing plus one staged
+    /// projection for an offloaded model.
     pub resident_logical_bytes: usize,
+    pub offloaded_matrix_word_bytes: usize,
+    pub offload_peak_projection_bytes: usize,
     pub actual_device_live_delta_bytes: u64,
     pub actual_parameter_upload_bytes: u64,
     /// Backend tensor-upload counter change; includes weights, immutable
@@ -143,6 +159,7 @@ enum MatrixStorage {
     Dense(GpuBuffer),
     Compact(GpuCompactTensor),
     Ggml(GpuGgmlMatrix),
+    Tiered(TieredMatrix),
 }
 struct DeviceMatrix {
     rows: usize,
@@ -259,6 +276,7 @@ impl DeviceMatrix {
             return Err(Error::Invalid("projection input width"));
         }
         Ok(match &self.storage {
+            MatrixStorage::Tiered(t) => t.with_matrix(gpu, |m| m.project(gpu, x))?,
             MatrixStorage::Dense(w) => gpu.matmul_buffers(w, x, self.rows, self.cols, 1)?,
             MatrixStorage::Compact(w) => gpu.compact_matvec_buffers(
                 GpuCompactOperand::Compact(w),
@@ -274,6 +292,9 @@ impl DeviceMatrix {
             return Err(Error::InvalidToken(token));
         }
         Ok(match &self.storage {
+            MatrixStorage::Tiered(_) => {
+                return Err(Error::Invalid("offloaded embedding unsupported"))
+            }
             MatrixStorage::Ggml(w) => gpu.ggml_row_buffer(w, token)?,
             MatrixStorage::Dense(w) => {
                 let start = checked_mul(token, self.cols)?;
@@ -323,22 +344,30 @@ fn upload_opt(gpu: &VulkanBackend, v: Option<&Vec<f32>>) -> Result<Option<GpuBuf
     v.map(|a| gpu.upload(a).map_err(Error::from)).transpose()
 }
 impl DeviceLayer {
-    fn upload(gpu: &VulkanBackend, l: &Layer<'_>) -> Result<Self> {
+    fn upload(
+        gpu: &VulkanBackend,
+        l: &Layer<'_>,
+        offloader: Option<&Arc<Offloader>>,
+    ) -> Result<Self> {
+        let upload = |m| match offloader {
+            Some(o) => o.store(m),
+            None => DeviceMatrix::upload(gpu, m),
+        };
         Ok(Self {
             attention_norm: gpu.upload(&l.attention_norm)?,
-            query: DeviceMatrix::upload(gpu, l.query)?,
-            key: DeviceMatrix::upload(gpu, l.key)?,
-            value: DeviceMatrix::upload(gpu, l.value)?,
-            output: DeviceMatrix::upload(gpu, l.output)?,
+            query: upload(l.query)?,
+            key: upload(l.key)?,
+            value: upload(l.value)?,
+            output: upload(l.output)?,
             query_bias: upload_opt(gpu, l.query_bias.as_ref())?,
             key_bias: upload_opt(gpu, l.key_bias.as_ref())?,
             value_bias: upload_opt(gpu, l.value_bias.as_ref())?,
             query_norm: upload_opt(gpu, l.query_norm.as_ref())?,
             key_norm: upload_opt(gpu, l.key_norm.as_ref())?,
             ffn_norm: gpu.upload(&l.ffn_norm)?,
-            gate: DeviceMatrix::upload(gpu, l.gate)?,
-            up: DeviceMatrix::upload(gpu, l.up)?,
-            down: DeviceMatrix::upload(gpu, l.down)?,
+            gate: upload(l.gate)?,
+            up: upload(l.up)?,
+            down: upload(l.down)?,
         })
     }
 }
@@ -678,6 +707,7 @@ pub struct VulkanModel {
     limits: Limits,
     default_cache_format: CacheFormat,
     layers: Vec<DeviceLayer>,
+    offloader: Option<Arc<Offloader>>,
     embedding: Arc<DeviceMatrix>,
     output: Arc<DeviceMatrix>,
     final_norm: GpuBuffer,
@@ -698,6 +728,15 @@ impl VulkanModel {
         gpu: VulkanBackend,
         limits: Limits,
         cache_format: CacheFormat,
+    ) -> Result<Self> {
+        Self::upload_internal(model, gpu, limits, cache_format, None)
+    }
+    fn upload_internal(
+        model: &Model<'_>,
+        gpu: VulkanBackend,
+        limits: Limits,
+        cache_format: CacheFormat,
+        offloader: Option<Arc<Offloader>>,
     ) -> Result<Self> {
         gpu.check_health()?;
         let c = &model.config;
@@ -743,6 +782,13 @@ impl VulkanModel {
                 &layer.down,
             ] {
                 DeviceMatrix::admission(m, &mut report)?;
+                if let Some(o) = &offloader {
+                    let staged = o.admit(m)?;
+                    report.offloaded_matrix_word_bytes =
+                        checked_add(report.offloaded_matrix_word_bytes, staged)?;
+                    report.offload_peak_projection_bytes =
+                        report.offload_peak_projection_bytes.max(staged);
+                }
             }
             for v in [
                 Some(&layer.attention_norm),
@@ -780,6 +826,13 @@ impl VulkanModel {
             )?,
             checked_add(report.vector_bytes, report.immutable_rope_and_index_bytes)?,
         )?;
+        report.resident_logical_bytes = checked_add(
+            report
+                .resident_logical_bytes
+                .checked_sub(report.offloaded_matrix_word_bytes)
+                .ok_or(Error::Overflow)?,
+            report.offload_peak_projection_bytes,
+        )?;
         let max_cache =
             cache_format.geometry_payload(c.layers, c.kv_heads, model.head_dim, c.max_sequence)?;
         if report.resident_logical_bytes > limits.max_resident_bytes {
@@ -815,7 +868,7 @@ impl VulkanModel {
         };
         let mut layers = reserve(model.layers.len())?;
         for layer in &model.layers {
-            layers.push(DeviceLayer::upload(&gpu, layer)?);
+            layers.push(DeviceLayer::upload(&gpu, layer, offloader.as_ref())?);
         }
         let final_norm = gpu.upload(&model.final_norm)?;
         let output_bias = upload_opt(&gpu, model.output_bias.as_ref())?;
@@ -858,6 +911,7 @@ impl VulkanModel {
             limits,
             default_cache_format: cache_format,
             layers,
+            offloader,
             embedding,
             output,
             final_norm,
@@ -1078,6 +1132,7 @@ impl VulkanModel {
             model: self,
             request_adapter: None,
             cache_format,
+            arena: None,
             cache,
             position: 0,
             report: DecodeReport::default(),
@@ -1142,12 +1197,14 @@ enum HeadCache {
         key: GpuPagedPackedKv,
         value: GpuPagedPackedKv,
     },
+    Arena(ArenaHead),
 }
 impl HeadCache {
     fn allocation_bytes(&self) -> Result<u64> {
         let (key, value) = match self {
             Self::F32 { key, value } => (key.allocation_bytes(), value.allocation_bytes()),
             Self::Packed { key, value } => (key.allocation_bytes()?, value.allocation_bytes()?),
+            Self::Arena(a) => return a.charged_storage(),
         };
         key.checked_add(value).ok_or(Error::Overflow)
     }
@@ -1155,6 +1212,7 @@ impl HeadCache {
         let (key, value) = match self {
             Self::F32 { key, value } => (key.logical_bytes(), value.logical_bytes()),
             Self::Packed { key, value } => (key.payload_bytes()?, value.payload_bytes()?),
+            Self::Arena(a) => return a.payload(),
         };
         key.checked_add(value).ok_or(Error::Overflow)
     }
@@ -1175,6 +1233,7 @@ impl HeadCache {
                 key: gpu.prefix_paged_kv(key, position)?,
                 value: gpu.prefix_paged_kv(value, position)?,
             },
+            Self::Arena(a) => Self::Arena(a.prefix(gpu, position)?),
         })
     }
     fn attention(
@@ -1204,6 +1263,20 @@ impl HeadCache {
                     scale: Some(scale),
                 },
             )?,
+            Self::Arena(a) => {
+                if a.rows()? != rows || a.arena.width() != hd {
+                    return Err(Error::Invalid("arena attention geometry"));
+                }
+                gpu.packed_arena_attention(
+                    &a.arena,
+                    &a.pages,
+                    query,
+                    group,
+                    scale,
+                    checked_mul(checked_mul(checked_mul(group, rows)?, hd)?, 2)? as u64,
+                )?
+                .0
+            }
             Self::Packed { key, value } => {
                 if key.rows() != rows
                     || value.rows() != rows
@@ -1234,6 +1307,7 @@ pub struct Session<'a> {
     model: &'a VulkanModel,
     request_adapter: Option<AdapterLease>,
     cache_format: CacheFormat,
+    arena: Option<PackedKvArena>,
     cache: Cache,
     position: usize,
     report: DecodeReport,
@@ -1264,7 +1338,8 @@ impl Session<'_> {
         Ok(expected)
     }
     /// Sum of native allocation accounting for this session's backing.
-    /// Shared fork allocations may also be charged to other sessions.
+    /// Shared fork allocations may also be charged to other sessions. In
+    /// arena mode this is the fixed-slot payload charge, not the entire pool.
     pub fn cache_allocation_bytes(&self) -> Result<u64> {
         self.cache
             .iter()
@@ -1283,6 +1358,8 @@ impl Session<'_> {
             .try_fold(0usize, |sum, h| {
                 if let HeadCache::Packed { key, value } = h {
                     checked_add(checked_add(sum, key.page_count())?, value.page_count())
+                } else if let HeadCache::Arena(a) = h {
+                    checked_add(sum, checked_mul(a.pages.len(), 2)?)
                 } else {
                     Ok(sum)
                 }
@@ -1307,6 +1384,15 @@ impl Session<'_> {
                     checked_add(sum, a.shared_page_count(b))?,
                     av.shared_page_count(bv),
                 ),
+                (Some(HeadCache::Arena(a)), Some(HeadCache::Arena(b))) => {
+                    let count = a
+                        .pages
+                        .iter()
+                        .zip(&b.pages)
+                        .filter(|(x, y)| x.shares_slot(y))
+                        .count();
+                    checked_add(sum, checked_mul(count, 2)?)
+                }
                 _ => Ok(sum),
             })
     }
@@ -1315,6 +1401,7 @@ impl Session<'_> {
             model: self.model,
             request_adapter: self.request_adapter.clone(),
             cache_format: self.cache_format,
+            arena: self.arena.clone(),
             cache: self.cache.clone(),
             position: self.position,
             report: DecodeReport::default(),
@@ -1329,6 +1416,11 @@ impl Session<'_> {
         if !std::ptr::eq(self.model, source.model)
             || self.adapter_identity() != source.adapter_identity()
             || self.cache_format != source.cache_format
+            || match (&self.arena, &source.arena) {
+                (Some(a), Some(b)) => !a.same_arena(b),
+                (None, None) => false,
+                _ => true,
+            }
         {
             return Err(Error::Invalid("adapter-keyed prefix identity"));
         }
@@ -1448,6 +1540,7 @@ impl Session<'_> {
                 token,
                 position,
                 self.cache_format,
+                self.arena.as_ref(),
                 &mut scalar_validation,
                 self.request_adapter.as_ref().map(|a| a.0.as_ref()),
             )?;
@@ -1577,6 +1670,7 @@ fn norm(
     ensure_finite(gpu, &x, "RMS normalization", validation)?;
     Ok(x)
 }
+#[allow(clippy::too_many_arguments)] // explicit device buffers, page geometry and allocation policy
 fn append_head(
     gpu: &VulkanBackend,
     old: Option<&HeadCache>,
@@ -1585,7 +1679,21 @@ fn append_head(
     position: usize,
     hd: usize,
     format: CacheFormat,
+    arena: Option<&PackedKvArena>,
 ) -> Result<HeadCache> {
+    if let Some(arena) = arena {
+        if format != CacheFormat::Packed(arena.format()) || arena.width() != hd {
+            return Err(Error::Invalid("arena append format"));
+        }
+        let old = match old {
+            Some(HeadCache::Arena(a)) => Some(a),
+            None => None,
+            _ => return Err(Error::Invalid("arena append storage")),
+        };
+        return Ok(HeadCache::Arena(ArenaHead::append(
+            gpu, arena, old, &k, &v, position,
+        )?));
+    }
     match (format, old) {
         (CacheFormat::F32, None) if position == 0 => Ok(HeadCache::F32 { key: k, value: v }),
         (CacheFormat::F32, Some(HeadCache::F32 { key, value })) if position > 0 => {
@@ -1613,12 +1721,14 @@ fn append_head(
         _ => Err(Error::Invalid("KV state position or format")),
     }
 }
+#[allow(clippy::too_many_arguments)] // explicit execution context and request-owned resources
 fn native_step(
     model: &VulkanModel,
     cache: &mut Cache,
     token: usize,
     position: usize,
     cache_format: CacheFormat,
+    arena: Option<&PackedKvArena>,
     validation: &mut u64,
     adapter: Option<&RequestWeights>,
 ) -> Result<(GpuBuffer, GpuBuffer)> {
@@ -1699,7 +1809,16 @@ fn native_step(
             let hv = gpu
                 .copy_device_buffer(&v, start..end, TransferBudget::UNLIMITED)?
                 .0;
-            let next = append_head(gpu, head.as_ref(), hk, hv, position, hd, cache_format)?;
+            let next = append_head(
+                gpu,
+                head.as_ref(),
+                hk,
+                hv,
+                position,
+                hd,
+                cache_format,
+                arena,
+            )?;
             let q_start = h * group * hd;
             let q_end = q_start + group * hd;
             let query = gpu

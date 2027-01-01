@@ -1,0 +1,372 @@
+# Native runtime extensions
+
+## Device execution
+Typed stable TopK produces paired value and index tensors directly on Vulkan
+for ten numeric data types. Dynamic ONNX K is checked before dispatch.
+General compiled ONNX GPU graphs now support pairwise Einsum contractions via
+native batched matrix multiplication, reshaping, permutation and broadcasting;
+diagonal cases use native indexing. Unsupported operations reject explicitly.
+Software Vulkan validation: 180 TopK cases (7,960 value/index scalars);
+60 ONNX TopK cases (2,420 scalars); eight compiled Einsum cases.
+
+A shared packed KV arena provides generation-checked page leases, immutable
+shared pages, device-side page-table attention and reusable bounded storage.
+630 independent F64 comparison values cover Q4/Q8 and widths 7, 33 and 65.
+The arena is an explicit backend API; automatic model scheduler placement
+is not yet provided by this API.
+
+The layer tiering API stages linear-layer weights from bounded host/disk
+storage to Vulkan, preserving intermediate device activations. Six layers
+and three passes were compared against independent F64 outputs, with real
+disk traffic and bounded device weight residency. Transformer-specific
+integration remains separate.
+
+## Training
+The distributed device trainer stores trainable parameter and Adam moments
+as local rank shards, allgathers a temporary model for native graph execution,
+and uses sample-weighted reduce-scatter and transactional optimizer steps.
+Two- and four-process software Vulkan fixtures checked 162 independent
+parameter/moment values. Transfers use host staging; per-layer sharding and
+physical peer-to-peer hardware qualification are not implied.
+
+## Storage and import
+Zarr v3 supports bounded native Rust zstd decoding and explicit level-one
+encoding. Forty independent zstd CLI comparisons covered 3,179,360 bytes
+with exact agreement. Other encoding levels are rejected, not silently
+substituted. Cross-store bundle publication uses immutable objects and a
+single coordinator compare-and-swap, supporting prepared recovery and
+generation-bound snapshots. Sixteen actual mixed local/HTTP publication
+generations were verified. Ordinary independently accessed object stores
+do not acquire global transactions through this API.
+
+The Windows external-weight reader uses handle-relative component opens,
+rejects reparse points and hard links, and validates fixed local NTFS roots
+and file identity. Windows compilation and test compilation passed; actual
+Windows execution remains to be qualified. Existing Linux secure-reader
+tests passed (4/4). The pipeline transport now explicitly normalizes accepted
+and connected sockets to blocking mode; three Linux targeted tests passed.
+The previous hosted Windows pipeline run failed with socket error 10054,
+and this correction has not yet been verified on Windows.
+
+## Qualification boundary
+These are targeted feature-level tests, not a new full-workspace release
+qualification. No physical-GPU performance claim follows from software
+Vulkan tests. General graph fusion and dynamic loops, additional ONNX
+operators, model-integrated global KV and offload, per-layer distributed
+training, and full multimodal reference parity require further work.
+
+## Compiled conditional and recurrent execution
+
+The device graph executor now admits strict typed Select/Where,
+concatenation and stack, and IEEE floating comparisons. Conditions are
+packed Bool; branches retain exact raw values (including signed zeros and
+NaN payloads). Shape and temporary allocation bounds are admitted before
+dispatch. F64 elementary functions use bounded double-precision range
+reduction and polynomial/series evaluation; no F32 conversion is used.
+
+Actual software Vulkan: 4,114 independent IEEE comparison, selection and
+join scalar checks, including packed-byte odd tails; 11,045 F64 elementary
+function checks against Rust, maximum normal relative error 3.62e-16.
+The strict compiled ONNX path ran 60 cubic/linear antialias Resize and
+GRU/LSTM cases, 436 independent outputs, maximum absolute error 1.01e-7.
+These are bounded same-input mathematical checks, not full ONNX parity.
+
+## Shared model cache arena
+
+Model sessions, grouped requests and the continuous scheduler can use a
+caller-admitted shared packed KV arena. Page leases are immutable and
+generation-bound; full prefix pages are shared, tail updates are
+copy-on-write, and allocation failure leaves committed request state
+unchanged. Session allocation charges refer to leased fixed slots;
+arena statistics report the globally reserved backing separately.
+Packed snapshots are interoperable with the ordinary paged-cache path,
+and preserve exact encoded bytes. The explicit arena is bounded; tail
+copies remain device-side rather than using a physical peer-to-peer or
+in-place append claim.
+
+Actual software Vulkan Q4/Q8 model validation: 702 independent and grouped
+logit comparisons, maximum absolute error 1.54e-7, exact snapshot/replay,
+allocation exhaustion rollback and slot reclamation. An additional two
+independent greedy requests per format ran through continuous scheduling,
+with independent F64 token oracles and all page leases reclaimed.
+
+## Pointwise region compilation and native control flow
+
+An opt-in strict F32 GPU region compiler lowers connected pointwise SSA
+subgraphs (up to 16 operations and three broadcast inputs) to a single
+native register-based shader. Exported or externally consumed
+intermediates are never eliminated; unsupported patterns retain ordinary
+native Vulkan dispatches. All shape/SSA/descriptor/budget admission
+occurs before execution. 2,144 independent scalar checks matched the
+unfused native path exactly, and 57 actual dispatches were avoided.
+The ONNX entry point additionally verified a four-node graph using one
+dispatch with exact unfused result parity.
+
+The bounded ONNX opset-13 regional If/Loop execution path now accepts
+device tensors directly. Both branches and loop bodies are preflighted,
+numerical carries stay resident, and only scalar conditions/trip counts
+and checked arithmetic statuses return to host. Forty-eight dynamic
+nested paths gave 96 exact I64 values including values above 2^53;
+12 F32 dynamic loop cases gave 204 exact carry scalars. This is the
+existing single-carried-state regional profile, not arbitrary ONNX
+multi-output control-flow coverage.
+
+## Transformer weight tiering
+
+The model can be uploaded with all transformer-layer projections held
+in a bounded host/disk tier as their canonical encoded matrix bytes.
+The embedding, output head, small bias/norm vectors and rotary tables
+remain resident; a serialized staging lease acquires exactly one
+projection at a time, runs the original native matrix kernel, and
+releases it before another projection is acquired. Grouped requests use
+the same path. Both the configured logical staging bound and the
+observed native allocation size are checked. This is projection-granular
+tiering, not device-direct storage or asynchronous DMA.
+
+Two small actual software Vulkan transformer fixtures (dense and mixed
+F32/F16/BF16) verified 234 independent F64 outputs, max absolute error
+1.83e-7, exact ordinary native output parity for single requests and
+actual grouped execution. Measured persistent model device allocation
+was 1,056/4,896 bytes and 912/4,432 bytes respectively compared with
+fully resident models. Each fixture recorded 140 real disk reads and
+384-byte peak staged projection allocation. These measurements are
+fixture-specific, not large-model memory or throughput claims.
+
+## Image profile and Idefics3 image-island template
+
+The native preprocessing library now provides separable linear, cubic
+and Lanczos-3 antialias resizing with 22-bit normalized coefficients,
+horizontal-then-vertical RGB u8 rounding and checked working-memory
+limits. The older clamped bilinear API remains unchanged. Thirty-six
+independent Pillow 13.0.0 explicit two-pass fixtures matched all 14,499
+RGB output bytes exactly; constant-colour tiling and budget rejection
+were tested. The two-pass reference is intentional: recent Pillow
+one-call resize can choose vertical-first, unlike the pinned MTMD
+profile (llama.cpp 7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1,
+tools/mtmd/mtmd-image.cpp).
+
+The Idefics3 template resolves actual GPT2 GGUF special-label and
+newline token IDs, checks all grid positions, orders local row-major
+tiles before the overview, and builds exact media marker runs.
+The same pinned SmolVLM-256M-Instruct-Q8_0 text checkpoint and actual
+independent MTMD output verified 134 image-island token/marker items
+exactly, including 128 projected-vector positions. This closes the
+tested token-ordering contract, not the previously rejected independent
+pretrained image projection and decoder numerical gates.
+
+## Numcodecs LZ4 extension
+
+The Zarr v3 metadata parser now supports the registered
+`numcodecs.lz4` bytes codec with explicit acceleration. Native Rust
+encodes and decodes the size-prefixed raw LZ4 block format with checked
+literal lengths, backward offsets, terminal sequences and exact declared
+output extent. No system compression library is needed by the runtime.
+The independent optional C reference uses the actual system liblz4.
+Thirty-six bidirectional cases across compressible, mixed and random
+inputs matched all 2,411,736 bytes, including lengths around the 64 KiB
+offset window and 128 KiB chunk boundary. Malformed/truncated metadata
+and blocks are rejected.
+
+Wire references: [Numcodecs LZ4 size prefix](https://numcodecs.readthedocs.io/en/v0.13.0/lz4.html),
+[Zarr v3 registration](https://zarr.readthedocs.io/en/latest/user-guide/config/),
+[LZ4 block specification](https://github.com/lz4/lz4/blob/v1.9.4/doc/lz4_Block_format.md).
+
+## Layer-granular distributed GPU training
+
+The compiled GPU trainer exposes explicit seeded vector-Jacobian
+products with ordered resident input adjoints. A layered sharded trainer
+accepts a sequence of compatible single-input compiled graphs. Each
+rank gathers only one layer during forward, releases it, independently
+regathers during reverse-mode differentiation and reduce-scatters
+parameter gradients immediately. Intermediate activations and input
+adjoints stay on the selected device. Optimizer state is owned by the
+rank's local shard; sample-weighted global clipping and all-layer
+candidate consensus precede transaction publication. Host staging is
+explicit; this is not direct GPU peer-to-peer transport or arbitrary
+cross-layer graph scheduling.
+
+Actual two- and four-OS-process software Vulkan training of two
+different compiled layers checked 306 independent F64 parameter and
+moment values over three steps per world. The inactive last rank
+participated in communication; a malformed rank input globally rejected
+the step without mutation. Four layer gathers and two reductions were
+observed per successful step, with only one gathered layer at a time.
+
+## Additional typed ONNX operators
+
+Gemm with transpose/scaling/broadcast bias, stable Softmax/LogSoftmax,
+F32 opset-17+ LayerNormalization (including optional mean/inverse
+standard deviation outputs), and runtime scalar Clip bounds are
+explicitly lowered into native typed graph operations. Nine actual
+software Vulkan fixtures gave 216 independent oracle values and 216
+same-file official ONNX Runtime 1.22.0 comparison values, maximum
+absolute error 3.22e-7. LayerNormalization other stash types and
+unrestricted operator/opset parity are not implied.
+
+## Forward spatial and channel operators
+
+The typed ONNX importer now lowers grouped rank-1/2/3 Conv to native
+per-group im2col gathers and matrix multiplication, sharing patches across
+output channels. Explicit and SAME/VALID padding, strides, dilation and
+runtime weights/bias are admitted with checked workspace. AveragePool,
+MaxPool (row-major stable argmax), GlobalAveragePool and GlobalMaxPool,
+and dynamic Pad (constant, edge, reflect, wrap; axis subset and signed crops)
+also execute on the selected strict native Vulkan device. BatchNormalization
+inference and opset-15+ training, including updated running statistics, and
+InstanceNormalization use native two-pass population statistics. Current
+profiles require nonempty spatial dimensions, equal floating parameter
+dtype for normalization, and row-major MaxPool storage order. Pad admits
+I64 metadata and nonempty cropped extents. No CPU numerical fallback.
+
+Compared on Mesa software Vulkan to independent Rust/F64 references:
+5,632 Conv/pooling outputs across 51 cases, 117 exact dynamic Pad I64
+outputs, 168 MaxPool/GlobalPool values and indices, and 414 channel
+normalization scalars. ONNX Runtime 1.22.0 independently checked 5,072
+same-schema Conv/pooling outputs, plus 560 equivalent explicit-padding
+outputs: it rejects the original dilated SAME operator profile, so these
+560 are not same-schema parity. Pad 117, pool indices/global 168 and
+normalization 414 same-schema outputs matched. Max error in floating spatial
+comparison 6.30e-8 and normalization 4.77e-7. Schema references:
+[Conv](https://onnx.ai/onnx/operators/onnx__Conv.html),
+[AveragePool](https://onnx.ai/onnx/operators/onnx__AveragePool.html),
+[Pad](https://onnx.ai/onnx/operators/onnx__Pad.html),
+[BatchNormalization](https://onnx.ai/onnx/operators/onnx__BatchNormalization.html).
+These are software-device results, not a physical GPU performance claim.
+
+## Explicit packed activation and layer-major prefill
+
+Q8_0 × Q8_0 projection uses independent 32-element activation blocks,
+binary16 scales and signed integer dot products. The selectable scalar
+nearest-away policy does not change the default F32 activation path.
+27 independent batch/matrix geometries, 540 F64 mathematical values and
+540 actual same-input pinned GGML graph values passed (6.13e-5 maximum
+absolute difference); activation tile partitioning is exactly invariant.
+
+`Session::append_positioned_layer_major` stages a causal same-sequence
+text/media chunk, projects all its rows per layer, and only exposes earlier
+KV positions to each query. Atomic COW publication preserves prior pages
+on failure/cancellation. 2,808 exact old sequential outputs, exact KV
+snapshots, continuation parity and rollback on quota/invalid input/late
+cancellation passed. On the actual pretrained 138-position SmolVLM prepared
+input, five chunk calls ran 211 weight projections each versus 211 per
+token in standard sequential execution. This is a dispatch-geometry
+comparison, not wall-clock benchmark or external numerical acceptance.
+
+Optional vision Q8_0 activation and binary16 intermediate policies preserve
+the original F32 default. The actual same-file external original-image
+projection remains partial: Q8 alone max 1.40421/relative L2 .0316415;
+Q8+binary16 patch/KV/GELU max 1.33601/.0310242, both exceed the unchanged
+1.25 maximum limit. Independent actual external traces showed half patch
+inputs improve first patch max error from 2.16849e-4 to 1.43051e-6;
+relative first-layer output from .004986 to .0007973. The difference
+accumulates across quantized layers. External upstream vision flash-enabled
+versus disabled on identical image itself differs by max 1.27307/relative
+L2 .032331, a separate precision profile. Layer-major Q8 external-fed
+decoder logits remain rejected (max .93214029/relative L2 .07183578 vs
+unchanged .75/.04). No full external vision/text parity is claimed.
+
+## Blosc container
+
+Zarr v3 Blosc version-2 supports plain copies, byte-shuffle and bit-shuffle,
+split and non-split LZ4/LZ4HC/Zstandard reading, including out-of-order
+physical block offsets produced by threaded encoders. Writer supports level
+0 memcpy for these formats and level 1 LZ4/Zstd; other writer levels and
+LZ4HC encoding reject explicitly. Rust validates exact physical block
+coverage, declared size, shuffle and compressor, and bounded allocation.
+The native codec links no C runtime. Actual independent C-Blosc 1.21.5:
+324 encoding/decoding directions and 16,267,635 exact bytes, including 81
+genuinely compressed external chunks, across byte/bit/no shuffle and three
+typesizes. Reference: [Zarr v3 Blosc](https://zarr-specs.readthedocs.io/en/latest/v3/codecs/blosc/),
+[C-Blosc 1.21.6 format implementation](https://github.com/Blosc/c-blosc/tree/v1.21.6).
+
+### Fused eight-lane Q8 activation precision
+
+The packed activation API also exposes nearest-even rounding with a fixed
+eight-lane FMA accumulation and horizontal reduction. The portable form
+and the AVX2/FMA form have the same numerical operation order; selection
+is based on runtime host features, with an explicit portable option.
+The independent signed four-product test exercises 32,768 lane updates
+with exact matching binary32 bits. On the pinned actual AVX2 GGML direct
+quantize/dot entry points, 540 same-input results matched bit for bit
+across 27 matrix/batch geometries. This is a kernel-level equivalence
+result, not full-model equivalence.
+
+On this cloud CPU, an isolated 524,288-update microbenchmark with five
+alternating measurements gave median 17.184 ms portable and 2.669 ms
+AVX2/FMA, identical final bits. This approximately 6.4× ratio is specific
+to the lane-update microbenchmark, not a model throughput or physical
+accelerator claim. The original 138-position external-fed text
+comparison with the fused Q8 policy remains rejected
+(max .95672870, relative L2 .06617674), despite bit-exact direct dots.
+
+With the fused Q8 policy, binary16 intermediate vision path and the actual
+same-file image checkpoint, the first 36,864 external-original projection
+values gave max error 1.32992935 and relative L2 .02916817. The unchanged
+1.25 maximum-absolute tolerance still rejects this result. Neither the
+fused arithmetic nor the optional intermediate precision establishes
+full external model equivalence.
+
+### Native linear Resize compatibility
+
+The original opset-13 nearest Resize/Split conformance gate now also
+checks the previously rejected linear Resize geometry (3×4→5×7).
+On the real software Vulkan adapter, 17 nearest/Split reference cases
+produced 572 exact values. The 35 linear values also agreed with
+ONNX Runtime 1.22.0 and the independent clamped half-pixel formula
+within 2e-6; the combined execution recorded 58 native dispatches and
+no fallback. A separate supported Add followed by unsupported F64
+Sin still rejects before any device traffic, while CPU and ORT produce
+identical outputs. This retains the strict preflight contract.
+
+Previously unsupported typed graph Select and Concat cases are now
+positive strict-native regressions: six independently expected I32
+Select values and twelve exact I32 Concat values (including values
+outside exact F32 integer range). The original F64 Tanh/Sigmoid
+test also compares ten outputs to independent scalar formulas,
+with 2e-14 absolute tolerance on devices advertising the required
+capabilities. The separate unsupported Sin/dead-node, CPU-only
+formula, capability and memory-budget preflight gates remain enforced.
+
+The same Concat admission is tested through the asynchronous runtime:
+twelve exact I32 outputs, five actual native dispatches, no fallback.
+The cancellation, retry, context accounting and dead unsupported Sin
+preflight checks remain in the original runtime regression.
+
+## Integrated native conformance
+
+The implementation above was tested with Rust 1.101.0 and Mesa
+25.0.7 llvmpipe (software CPU Vulkan, not physical GPU certification).
+The all-feature workspace suite passed 1,411 regular tests; subsequent
+changes were confined to ignored Vulkan regression tests and this
+report. The default workspace passed 1,394 regular tests. The
+all-feature release build, all-feature all-target Clippy on the
+implementation and targeted Clippy for the revised test crates passed.
+
+Dedicated native test gates:
+
+- Vulkan backend: 200/200.
+- Typed Vulkan graph: 22/22; ONNX typed GPU: 13/13.
+- Spatial/affine/broadcast/async/fence/views/session/identity graphs:
+  22/22; quantized graph suite: 6/6 (includes regular tests).
+- Runtime: 17 distinct native tests, with the original Concat
+  unsupported expectation replaced by the positive regression above
+  and the genuinely unsupported preflight retained.
+- Resident model and layer offload: 14/14; recorded decoder: 1/1.
+- Distributed sharded-device parent tests: 2/2, launching the
+  actual isolated child rank processes; direct child entry points
+  require the parent-provided environment, so the command filters
+  on `actual_gpu`. Resident Vulkan training: 5/5.
+- Pipeline suite: 87/87 including regular tests and separate native
+  software Vulkan/provider cases; the optional actual ORT provider
+  comparison is run separately.
+- Eight native C ABI harnesses and three additional Vulkan C
+  harness entry points passed, including typed I64 and fence
+  callbacks. Shader checksums and 53 embedded SPIR-V module
+  validations passed.
+
+No physical GPU throughput, Windows final qualification, or full
+multimodal reference equivalence is asserted here. The independent
+pretrained multimodal threshold remains unmet as documented above.
+
+The separately executed pinned ONNX Runtime 1.22.0 provider comparison
+also passed: twelve mixed-provider runs, 228 exact scalar outputs.

@@ -1466,3 +1466,251 @@ fn native_packed_long_context_page_cow_partition_merge_and_snapshot() {
     }
     eprintln!("packed multi-page full model: {compared} independent F64 logits, max abs {max}");
 }
+
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn shared_arena_model_sessions_forks_grouped_and_recovery() {
+    use aixr_compact_decoder::vulkan_model::{
+        append_grouped_requests, CacheFormat, GroupedBatchLimits, NATIVE_PACKED_PAGE_ROWS,
+    };
+    use aixr_vulkan::PackedKvFormat;
+    let gpu = backend();
+    let mut f = fixture(false, 1);
+    let n = NATIVE_PACKED_PAGE_ROWS;
+    f.meta
+        .insert("llama.context_length".into(), Meta::U((n + 5) as u32));
+    let bytes = f.encode();
+    let cpu = load_llama(&bytes, &Limits::default()).unwrap();
+    let model = VulkanModel::upload(&cpu, gpu.clone(), DeviceLimits::default()).unwrap();
+    let tokens = (0..n + 3).map(|i| (i * 7 + 3) % V).collect::<Vec<_>>();
+    let mut checked = 0;
+    let mut max = 0.0f64;
+    for fmt in [PackedKvFormat::Q8, PackedKvFormat::Q4] {
+        let arena = model.create_packed_cache_arena(fmt, 32, 1 << 20).unwrap();
+        let mut s = model.session_with_packed_cache_arena(&arena).unwrap();
+        let prior = s.append(&tokens[..n]).unwrap();
+        assert_eq!(arena.stats().unwrap().live_pages, L);
+        let fork = s.fork();
+        assert_eq!(arena.stats().unwrap().live_pages, L);
+        let tail = s.append(&tokens[n..]).unwrap();
+        assert_eq!(arena.stats().unwrap().live_pages, L * 2);
+        assert_eq!(s.shared_packed_cache_pages(&fork).unwrap(), L * 2);
+        let oracle = f.oracle_with_kv(&tokens, true, |row| kv_quantize(row, fmt));
+        for (&actual, want) in prior
+            .iter()
+            .chain(&tail)
+            .flatten()
+            .zip(oracle.iter().flatten())
+        {
+            let err = (f64::from(actual) - want).abs();
+            max = max.max(err);
+            assert!(err < 5e-5 + 5e-5 * want.abs());
+            checked += 1;
+        }
+        let snap = s.snapshot_cache(1 << 20).unwrap();
+        // Exact wire representation portable across separate page allocators.
+        let mut ordinary = model
+            .session_with_cache_format(CacheFormat::Packed(fmt))
+            .unwrap();
+        ordinary.restore_cache(&snap, 1 << 20).unwrap();
+        assert_eq!(ordinary.snapshot_cache(1 << 20).unwrap(), snap);
+        let mut restored = model.session_with_packed_cache_arena(&arena).unwrap();
+        restored.restore_cache(&snap, 1 << 20).unwrap();
+        assert_eq!(restored.snapshot_cache(1 << 20).unwrap(), snap);
+        restored.rewind(n + 1).unwrap();
+        let replay = restored.append(&tokens[n + 1..]).unwrap();
+        assert_eq!(replay, tail[1..]);
+        assert_eq!(restored.snapshot_cache(1 << 20).unwrap(), snap);
+        let mut sessions = vec![
+            fork.fork(),
+            model.session_with_packed_cache_arena(&arena).unwrap(),
+        ];
+        let (batch, _) = append_grouped_requests(
+            &mut sessions,
+            &[&tokens[n..n + 2], &tokens[..2]],
+            GroupedBatchLimits::default(),
+            || false,
+        )
+        .unwrap();
+        for (a, b) in batch[0]
+            .iter()
+            .flatten()
+            .zip(tail[..2].iter().flatten())
+            .chain(batch[1].iter().flatten().zip(prior[..2].iter().flatten()))
+        {
+            assert!((a - b).abs() < 2e-6);
+            checked += 1;
+        }
+        assert!(arena.stats().unwrap().reused_slots > 0);
+        let tiny = model.create_packed_cache_arena(fmt, L, 1 << 20).unwrap();
+        let mut exhausted = model.session_with_packed_cache_arena(&tiny).unwrap();
+        exhausted.append(&tokens[..1]).unwrap();
+        let before = exhausted.snapshot_cache(1 << 20).unwrap();
+        assert!(exhausted.append(&tokens[1..2]).is_err());
+        assert_eq!(exhausted.position(), 1);
+        assert_eq!(exhausted.snapshot_cache(1 << 20).unwrap(), before);
+        assert_eq!(tiny.stats().unwrap().live_pages, L);
+        drop(exhausted);
+        assert_eq!(tiny.stats().unwrap().live_pages, 0);
+        drop(sessions);
+        drop(restored);
+        drop(fork);
+        drop(s);
+        assert_eq!(arena.stats().unwrap().live_pages, 0);
+    }
+    println!("Shared arena model Q4/Q8: {checked} independent and grouped logit checks, max error {max:e}; exact snapshot/replay, exhaustion rollback and reclaimed slots.");
+}
+
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn shared_arena_continuous_scheduler_independent_greedy_requests() {
+    use aixr_compact_decoder::vulkan_model::{
+        ContinuousLimits, ContinuousOptions, ContinuousSampling, ContinuousScheduler,
+    };
+    use aixr_vulkan::PackedKvFormat;
+    let gpu = backend();
+    let f = fixture(false, 1);
+    let bytes = f.encode();
+    let cpu = load_llama(&bytes, &Limits::default()).unwrap();
+    let model = VulkanModel::upload(&cpu, gpu, DeviceLimits::default()).unwrap();
+    for fmt in [PackedKvFormat::Q4, PackedKvFormat::Q8] {
+        let arena = model.create_packed_cache_arena(fmt, 16, 1 << 20).unwrap();
+        let mut sched = ContinuousScheduler::with_packed_cache_arena(
+            &model,
+            ContinuousLimits::default(),
+            &arena,
+        )
+        .unwrap();
+        let prompts = [vec![1, 3], vec![5, 7, 1]];
+        let ids = prompts
+            .iter()
+            .map(|p| {
+                sched
+                    .admit(
+                        p,
+                        ContinuousOptions {
+                            max_new_tokens: 2,
+                            eos: None,
+                            deadline: None,
+                            sampling: ContinuousSampling::Greedy,
+                        },
+                        None,
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut t = 0;
+        while sched.active_requests() != 0 {
+            t += 1;
+            assert!(t < 20);
+            sched.tick(t, || false).unwrap();
+        }
+        for (id, prompt) in ids.into_iter().zip(prompts) {
+            let mut context = prompt;
+            let mut expected = vec![];
+            for _ in 0..2 {
+                let logits = f.oracle_with_kv(&context, true, |row| kv_quantize(row, fmt));
+                let row = logits.last().unwrap();
+                let token = row
+                    .iter()
+                    .enumerate()
+                    .max_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| b.cmp(a)))
+                    .unwrap()
+                    .0;
+                expected.push(token);
+                context.push(token);
+            }
+            assert_eq!(sched.reap(id).unwrap(), expected);
+        }
+        assert_eq!(arena.stats().unwrap().live_pages, 0);
+        assert!(arena.stats().unwrap().peak_live_pages >= L * 2);
+    }
+}
+
+#[test]
+#[ignore = "requires actual Vulkan and host/disk tier"]
+fn transformer_projection_offload_native_dense_and_compact_grouped() {
+    use aixr_compact_decoder::vulkan_model::{
+        append_grouped_requests, CacheFormat, GroupedBatchLimits, ModelOffloadLimits,
+    };
+    use aixr_memory::tier::TierLimits;
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let p =
+        Temp(std::env::temp_dir().join(format!("aixr-transformer-offload-{}", std::process::id())));
+    std::fs::create_dir(&p.0).unwrap();
+    let gpu = backend();
+    let mut checks = 0;
+    let mut error = 0.0f64;
+    for mixed in [false, true] {
+        let mut f = fixture(false, 1);
+        if mixed {
+            f.mixed_precision();
+        }
+        let bytes = f.encode();
+        let mdl = load_llama(&bytes, &Limits::default()).unwrap();
+        let full = VulkanModel::upload(&mdl, gpu.clone(), DeviceLimits::default()).unwrap();
+        let limits = DeviceLimits {
+            max_resident_bytes: full.report().resident_logical_bytes - 1,
+            ..Default::default()
+        };
+        assert!(VulkanModel::upload(&mdl, gpu.clone(), limits).is_err());
+        let model = VulkanModel::upload_with_layer_offload(
+            &mdl,
+            gpu.clone(),
+            limits,
+            CacheFormat::F32,
+            ModelOffloadLimits {
+                tier: TierLimits {
+                    resident_bytes: 512,
+                    disk_encoded_bytes: 1 << 20,
+                    ..Default::default()
+                },
+                max_projection_device_bytes: 4096,
+            },
+            &p.0,
+        )
+        .unwrap();
+        let rep = model.report();
+        assert!(rep.offloaded_matrix_word_bytes > rep.offload_peak_projection_bytes);
+        assert!(rep.resident_logical_bytes < full.report().resident_logical_bytes);
+        assert!(rep.actual_device_live_delta_bytes < full.report().actual_device_live_delta_bytes);
+        let initial = model.layer_offload_stats().unwrap().unwrap();
+        assert_eq!(initial.staged_projections, 0);
+        assert!(initial.tier.disk_writes > 0);
+        assert!(initial.tier.evictions > 0);
+        let mut s = model.session().unwrap();
+        let first = s.append(&TOKENS).unwrap();
+        let expected = f.oracle(&TOKENS, true);
+        checks += near(&first, &expected, &mut error);
+        let baseline = full.session().unwrap().append(&TOKENS).unwrap();
+        assert_eq!(first, baseline);
+        let stats = model.layer_offload_stats().unwrap().unwrap();
+        assert_eq!(stats.staged_projections, (TOKENS.len() * L * 7) as u64);
+        assert_eq!(
+            stats.total_staged_payload_bytes,
+            (TOKENS.len() * rep.offloaded_matrix_word_bytes) as u64
+        );
+        assert!(stats.tier.disk_reads > initial.tier.disk_reads);
+        assert!(stats.tier.resident_capacity_bytes <= 512);
+        assert!(stats.peak_projection_allocation_bytes <= 4096);
+        let mut ses = vec![model.session().unwrap(), model.session().unwrap()];
+        let (group, _) = append_grouped_requests(
+            &mut ses,
+            &[&TOKENS[..3], &TOKENS[2..]],
+            GroupedBatchLimits::default(),
+            || false,
+        )
+        .unwrap();
+        checks += near(&group[0], &expected[..3], &mut error);
+        checks += near(&group[1], &f.oracle(&TOKENS[2..], true), &mut error);
+        let after = model.layer_offload_stats().unwrap().unwrap();
+        assert!(after.staged_projections > stats.staged_projections);
+        eprintln!("Offload mixed={mixed} persistent allocated {} / {} bytes, staged {} bytes, disk reads {}, peak projection {} bytes",rep.actual_device_live_delta_bytes,full.report().actual_device_live_delta_bytes,after.total_staged_payload_bytes,after.tier.disk_reads,after.peak_projection_allocation_bytes);
+    }
+    println!("True transformer projection offload: {checks} independent F64 values, maximum error {error:e}; native single/grouped requests and forced real disk spills.");
+}

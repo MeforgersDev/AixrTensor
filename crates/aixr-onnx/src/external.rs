@@ -1,9 +1,10 @@
 //! Explicit opt-in external ONNX initializer loading. The ordinary byte API
 //! stays filesystem-free. On Linux every path component is opened relative to
 //! an already-open directory descriptor with O_NOFOLLOW; no canonicalize-then-
-//! open race. Unsupported OSes fail closed, not via a weaker fallback.
+//! open race. Windows uses single-component relative NT file opens and
+//! checks the same returned handle. Unsupported OSes fail closed.
 use crate::wire::Wire;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use crate::wire::{once, required, Reader};
 use crate::{invalid, Result, TypedOnnxModel};
 use aixr_typed_graph::Limits;
@@ -34,18 +35,19 @@ impl Default for ExternalLimits {
 /// The root itself is caller-trusted; after opening it, no directory traversal
 /// escapes the descriptor hierarchy. Exact dtype/shape byte length and all
 /// regular typed ONNX checks still apply. Does not invoke an external runtime.
-/// Linux currently supported; other systems return explicit unsupported.
+/// Linux and bounded local NTFS Windows path implementations are provided;
+/// other platforms return explicit unsupported.
 pub fn load_typed_external(
     root: &Path,
     relative_model: &str,
     limits: &Limits,
     external: ExternalLimits,
 ) -> Result<TypedOnnxModel> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
-        linux::load(root, relative_model, limits, external)
+        native::load(root, relative_model, limits, external)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (root, relative_model, limits, external);
         Err(invalid(
@@ -80,18 +82,16 @@ pub(crate) fn emit(field: u32, wire: Wire<'_>, out: &mut Vec<u8>) {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(windows)]
+mod windows_paths;
+
+#[cfg(any(target_os = "linux", windows))]
+mod native {
     use super::*;
     use std::{
         collections::BTreeMap,
-        ffi::CString,
-        fs::{File, Metadata, OpenOptions},
+        fs::File,
         io::{Read, Seek, SeekFrom},
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::fs::{MetadataExt, OpenOptionsExt},
-        },
     };
     fn io_error(e: std::io::Error) -> crate::ImportError {
         invalid(format!("secure ONNX I/O: {e}"))
@@ -109,7 +109,15 @@ mod linux {
         }
         Ok(c)
     }
+    #[cfg(target_os = "linux")]
     fn child(parent: &File, name: &str, dir: bool) -> Result<File> {
+        use std::{
+            ffi::CString,
+            os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::fs::MetadataExt,
+            },
+        };
         let name = CString::new(name).map_err(|_| invalid("external path NUL"))?;
         let flags = libc::O_RDONLY
             | libc::O_CLOEXEC
@@ -131,6 +139,23 @@ mod linux {
         }
         Ok(f)
     }
+    #[cfg(windows)]
+    fn child(parent: &File, name: &str, dir: bool) -> Result<File> {
+        super::windows_paths::open_child(parent, name, dir)
+    }
+    #[cfg(target_os = "linux")]
+    fn open_root(root: &Path) -> Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root)
+            .map_err(io_error)
+    }
+    #[cfg(windows)]
+    fn open_root(root: &Path) -> Result<File> {
+        super::windows_paths::open_root(root)
+    }
     fn parent_file(root: &File, parts: &[&str]) -> Result<File> {
         let mut dir = root.try_clone().map_err(io_error)?;
         for p in parts {
@@ -139,9 +164,21 @@ mod linux {
         Ok(dir)
     }
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-    struct Identity(u64, u64, u64, i64, i64, i64, i64, u64);
-    fn identity(m: &Metadata) -> Identity {
-        Identity(
+    pub(super) struct Identity(
+        pub(super) u64,
+        pub(super) u64,
+        pub(super) u64,
+        pub(super) i64,
+        pub(super) i64,
+        pub(super) i64,
+        pub(super) i64,
+        pub(super) u64,
+    );
+    #[cfg(target_os = "linux")]
+    fn identity(file: &File) -> Result<Identity> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().map_err(io_error)?;
+        Ok(Identity(
             m.dev(),
             m.ino(),
             m.size(),
@@ -150,7 +187,11 @@ mod linux {
             m.ctime(),
             m.ctime_nsec(),
             m.nlink(),
-        )
+        ))
+    }
+    #[cfg(windows)]
+    fn identity(file: &File) -> Result<Identity> {
+        super::windows_paths::identity(file)
     }
     fn stable_range(
         mut f: File,
@@ -158,7 +199,7 @@ mod linux {
         len: usize,
         require_eof: bool,
     ) -> Result<(Vec<u8>, Identity)> {
-        let a = identity(&f.metadata().map_err(io_error)?);
+        let a = identity(&f)?;
         let end = offset
             .checked_add(len as u64)
             .ok_or_else(|| invalid("external offset overflow"))?;
@@ -173,7 +214,7 @@ mod linux {
             .map_err(|_| invalid("external allocation failed"))?;
         data.resize(len, 0);
         f.read_exact(&mut data).map_err(io_error)?;
-        let b = identity(&f.metadata().map_err(io_error)?);
+        let b = identity(&f)?;
         if a != b {
             return Err(invalid("external file modified during read"));
         }
@@ -220,6 +261,7 @@ mod linux {
         bytes: usize,
         tensors: usize,
         identities: BTreeMap<String, Identity>,
+        objects: BTreeMap<(u64, u64), Identity>,
         checksum_bytes: u64,
         checksums: BTreeMap<String, (Identity, [u8; 20])>,
     }
@@ -257,7 +299,7 @@ mod linux {
                 hash.update(&buf[..n]);
                 remaining -= n as u64;
             }
-            if identity(&file.metadata().map_err(io_error)?) != initial {
+            if identity(file)? != initial {
                 return Err(invalid("external file changed during checksum"));
             }
             let digest: [u8; 20] = hash.finalize().into();
@@ -344,7 +386,7 @@ mod linux {
             let parts = components(location, self.external.max_path_bytes)?;
             let dir = parent_file(&self.parent, &parts[..parts.len() - 1])?;
             let mut file = child(&dir, parts[parts.len() - 1], false)?;
-            let initial = identity(&file.metadata().map_err(io_error)?);
+            let initial = identity(&file)?;
             if let Some(expected) = checksum {
                 self.verify_checksum(location, &mut file, initial, expected)?;
             }
@@ -362,6 +404,13 @@ mod linux {
                 return Err(invalid(
                     "external file identity changed between tensor reads",
                 ));
+            }
+            if self
+                .objects
+                .insert((final_identity.0, final_identity.1), final_identity)
+                .is_some_and(|old| old != final_identity)
+            {
+                return Err(invalid("external object changed between aliased locations"));
             }
             emit(9, Wire::Bytes(&data), &mut out);
             Ok(out)
@@ -426,11 +475,7 @@ mod linux {
         external: ExternalLimits,
     ) -> Result<TypedOnnxModel> {
         let parts = components(relative, external.max_path_bytes)?;
-        let root = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(root)
-            .map_err(io_error)?;
+        let root = open_root(root)?;
         let parent = parent_file(&root, &parts[..parts.len() - 1])?;
         let model = child(&parent, parts[parts.len() - 1], false)?;
         let size = usize::try_from(model.metadata().map_err(io_error)?.len())
@@ -446,6 +491,7 @@ mod linux {
             bytes: 0,
             tensors: 0,
             identities: BTreeMap::new(),
+            objects: BTreeMap::new(),
             checksum_bytes: 0,
             checksums: BTreeMap::new(),
         };

@@ -501,6 +501,7 @@ pub struct Trainer {
     constant: Vec<Option<GpuBuffer>>,
     parameters: BTreeMap<NodeId, Param>,
     mixed: Option<MixedPolicy>,
+    gradient_only: bool,
     compact: BTreeMap<NodeId, aixr_vulkan::GpuCompactTensor>,
     step: u64,
     report: Report,
@@ -511,6 +512,14 @@ pub struct Gradients {
     pub loss: GpuBuffer,
     pub trainable: BTreeMap<String, GpuBuffer>,
     pub output_tape: Vec<GpuBuffer>,
+    pub validation_readback_bytes: u64,
+}
+/// Explicit vector-Jacobian product for a compiled native graph. Outputs
+/// remain resident and input adjoints follow the plan's external input order.
+pub struct DeviceVjp {
+    pub output: GpuBuffer,
+    pub input_gradients: Vec<GpuBuffer>,
+    pub trainable: BTreeMap<String, GpuBuffer>,
     pub validation_readback_bytes: u64,
 }
 struct DeviceMath<'a> {
@@ -594,6 +603,16 @@ impl Trainer {
         initial: &BTreeMap<String, Vec<f32>>,
         optimizer: AdamW,
     ) -> Result<Self> {
+        Self::new_internal(gpu, plan, initial, optimizer, false)
+    }
+
+    fn new_internal(
+        gpu: VulkanBackend,
+        plan: Plan,
+        initial: &BTreeMap<String, Vec<f32>>,
+        optimizer: AdamW,
+        gradient_only: bool,
+    ) -> Result<Self> {
         optimizer.validate()?;
         gpu.check_health()?;
         if initial.len() != plan.parameter_nodes.len() {
@@ -638,7 +657,7 @@ impl Trainer {
                     trainable,
                 } => {
                     let value = gpu.upload(&initial[name])?;
-                    let moments = if *trainable {
+                    let moments = if *trainable && !gradient_only {
                         let zeros = filled(shape.elements()?, 0.)?;
                         Some(Moments::F32(gpu.upload(&zeros)?, gpu.upload(&zeros)?))
                     } else {
@@ -657,6 +676,7 @@ impl Trainer {
             constant,
             parameters,
             mixed: None,
+            gradient_only,
             compact: BTreeMap::new(),
             step: 0,
             report: Report::default(),
@@ -965,9 +985,105 @@ impl Trainer {
             validation: 0,
         };
         let tape = self.forward(inputs, &mut math)?;
+        let seed = math.constant(1, self.mixed.map_or(1., |p| p.loss_scale))?;
+        let mut grads = self.backward_seeded(&tape, self.plan.loss, seed, &mut math)?;
+        let mut out = BTreeMap::new();
+        for (name, &id) in &self.plan.parameter_nodes {
+            if matches!(
+                self.plan.nodes[id],
+                Node::Parameter {
+                    trainable: true,
+                    ..
+                }
+            ) {
+                let scaled = match grads[id].take() {
+                    Some(v) => v,
+                    None if self.gradient_only => {
+                        math.constant(self.plan.shapes[id].elements()?, 0.)?
+                    }
+                    None => return Err(Error::Invalid("missing parameter gradient")),
+                };
+                math.finite(&scaled, "scaled gradient")?;
+                let gradient = match self.mixed {
+                    Some(p) => math.scale(&scaled, 1. / p.loss_scale)?,
+                    None => scaled,
+                };
+                math.finite(&gradient, "unscaled gradient")?;
+                out.insert(name.clone(), gradient);
+            }
+        }
+        Ok(Gradients {
+            loss: tape[self.plan.loss].clone(),
+            trainable: out,
+            output_tape: tape,
+            validation_readback_bytes: math.validation,
+        })
+    }
+    pub fn vjp_device(
+        &self,
+        inputs: &[GpuBuffer],
+        output: NodeId,
+        seed: &GpuBuffer,
+    ) -> Result<DeviceVjp> {
+        if output >= self.plan.nodes.len()
+            || seed.len() != self.plan.shapes[output].elements()?
+            || self.mixed.is_some()
+        {
+            return Err(Error::Invalid("seeded VJP output/precision contract"));
+        }
+        let mut math = DeviceMath {
+            gpu: &self.gpu,
+            validation: 0,
+        };
+        math.finite(seed, "VJP seed")?;
+        let tape = self.forward(inputs, &mut math)?;
+        let mut grads = self.backward_seeded(&tape, output, seed.clone(), &mut math)?;
+        let mut extract = |id: NodeId| -> Result<GpuBuffer> {
+            let v = match grads[id].take() {
+                Some(v) => v,
+                None => math.constant(self.plan.shapes[id].elements()?, 0.)?,
+            };
+            math.finite(&v, "VJP gradient")?;
+            Ok(v)
+        };
+        let input_gradients = self
+            .plan
+            .inputs
+            .iter()
+            .map(|&id| extract(id))
+            .collect::<Result<Vec<_>>>()?;
+        let trainable = self
+            .plan
+            .parameter_nodes
+            .iter()
+            .filter(|(_, id)| {
+                matches!(
+                    self.plan.nodes[**id],
+                    Node::Parameter {
+                        trainable: true,
+                        ..
+                    }
+                )
+            })
+            .map(|(name, &id)| Ok((name.clone(), extract(id)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        Ok(DeviceVjp {
+            output: tape[output].clone(),
+            input_gradients,
+            trainable,
+            validation_readback_bytes: math.validation,
+        })
+    }
+    fn backward_seeded(
+        &self,
+        tape: &[GpuBuffer],
+        output: NodeId,
+        seed: GpuBuffer,
+        math: &mut DeviceMath<'_>,
+    ) -> Result<Vec<Option<GpuBuffer>>> {
         let mut grads = reserve(tape.len())?;
         grads.resize_with(tape.len(), || None);
-        grads[self.plan.loss] = Some(math.constant(1, self.mixed.map_or(1., |p| p.loss_scale))?);
+        grads[output] = Some(seed);
         for id in (0..tape.len()).rev() {
             if matches!(
                 self.plan.nodes[id],
@@ -1095,29 +1211,14 @@ impl Trainer {
                 }
             }
         }
-        let mut out = BTreeMap::new();
-        for (name, &id) in &self.plan.parameter_nodes {
-            if self.parameters[&id].moments.is_some() {
-                let scaled = grads[id]
-                    .take()
-                    .ok_or(Error::Invalid("missing parameter gradient"))?;
-                math.finite(&scaled, "scaled gradient")?;
-                let gradient = match self.mixed {
-                    Some(p) => math.scale(&scaled, 1. / p.loss_scale)?,
-                    None => scaled,
-                };
-                math.finite(&gradient, "unscaled gradient")?;
-                out.insert(name.clone(), gradient);
-            }
-        }
-        Ok(Gradients {
-            loss: tape[self.plan.loss].clone(),
-            trainable: out,
-            output_tape: tape,
-            validation_readback_bytes: math.validation,
-        })
+        Ok(grads)
     }
     pub fn step_device(&mut self, inputs: &[GpuBuffer]) -> Result<Report> {
+        if self.gradient_only {
+            return Err(Error::Invalid(
+                "gradient-only graph has no replicated optimizer",
+            ));
+        }
         self.preflight_inputs(inputs)?;
         let next_step = self.step.checked_add(1).ok_or(Error::Overflow)?;
         if next_step > 1_000_000_000 {
@@ -1699,3 +1800,9 @@ impl LoraPlan {
         Ok(out)
     }
 }
+
+mod distributed;
+pub use distributed::{
+    DeviceLayerProgram, DeviceShardLimits, DeviceShardStep, LayeredDeviceLimits,
+    LayeredDeviceReport, LayeredDeviceStep, LayeredShardedDeviceTrainer, ShardedDeviceTrainer,
+};

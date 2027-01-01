@@ -1,4 +1,4 @@
-# Infrastructure acceptance and remaining integration matrix
+# Infrastructure capability and qualification matrix
 
 This document tracks functional coverage rather than treating source line
 count as proof of completeness. A listed native implementation is a bounded,
@@ -6,9 +6,9 @@ tested subset, not equivalence to a mature external framework. Code review,
 independent math, external runtime parity, software device execution,
 physical hardware qualification and release CI are separate gates.
 
-## Current native path and the next integration gates
+## Historical native coverage and qualification boundaries
 
-| Subsystem | Existing execution path | Required next gate |
+| Subsystem | Existing execution path | Qualification boundaries |
 |---|---|---|
 | Tensor storage and type system | Checked F32/F64 core, immutable strided views; native six-dtype typed CPU graphs, N-dimensional integer matmul and indexed scatter/gather; typed sessions and bounded asynchronous typed jobs owned by common Runtime; native I32/U8/Bool software Vulkan words and compact formats separately | Unify dtype/storage descriptors and operation dispatch contracts across CPU/GPU, exact promotion/cast/indexing and alias/lifetime semantics |
 | CPU math | Native scalar, blocked/SIMD, opt-in packed GEMM, sparse/linalg/FFT; native prepared arena/worker backend, actual retained packed-RHS CPU dispatch and four-row AVX2 microtile | Extend multi-level packed-kernel selection, dtype/ISA portfolios and autotuning; measure same-input end-to-end workload and remain within precision/worker/workspace budgets |
@@ -25,31 +25,11 @@ physical hardware qualification and release CI are separate gates.
 | C ABI and DLPack | Native C tensor, synchronous CPU graph and asynchronous float/typed CPU runtime C ABI, explicit six-dtype CPU copy-only DLPack | Stable versioned ABI, ownership and actual async device output/transfer across session, Windows C compiler harness, C API coverage of actual supported device/graph operations; no arbitrary pointer validity or zero-copy claim |
 | Multi-device/distributed | Actual native CPU profile calibration integrated with topology cost, budget foundations and real software Vulkan transfer paths | Actual multi-device execution, collective correctness/timeout/failure handling and device-local allocations, physical qualification before speed claims |
 | Benchmark and reference | Actual Candle, ggml, ORT, system LAPACK, tiktoken comparisons on documented subsets; expanded CPU shape-matched MatMul and native typed RunAsync parity; native independent formulas | Systematic test catalog with exact version/shape/dtype/layout/seed/tolerance/determinism, cold/warm timings and memory; compare production-size workloads on physical host/GPUs |
-| Release | Versioned native workspace CI, both Linux and Windows CPU configurations, shader validation and software Vulkan | Sustained green CI, restricted parser fuzzing, sanitizer/FFI boundary acceptance, reproducible build/source manifest, physical device acceptance; release and main merge require separate approval |
+| Release | Versioned native workspace CI, both Linux and Windows CPU configurations, shader validation and software Vulkan | Sustained green CI, restricted parser fuzzing, sanitizer/FFI boundary acceptance, reproducible build/source manifest, physical device acceptance |
 
-## Completion order
+## Evidence and interpretation
 
-1. Integrate actual existing paths into one native runtime contract rather
-   than accumulating disconnected components: typed graph, memory, CPU pool,
-   Vulkan context, admission, cancellation, C ABI and reference verification.
-2. Fill measurable gaps in supported operators/dtypes, model loading and
-   decoder/tokenizer, memory and scheduler with strict error behavior.
-3. Add actual multi-device/async/native accelerator qualification and training
-   support only with appropriate device and mathematical evidence.
-4. Sustain external reference comparisons; a speed claim requires a matched
-   workload and measured baseline. A source-level similarity is not parity.
-5. Maintain a per-operator DType×layout×backend support matrix and release
-   acceptance. Unsupported and NOT_RUN are explicit, not silent fallback.
-
-The target for native source and test coverage is a minimum, not a ceiling.
-Additional code is justified by these functional gaps, never by artificial
-line quotas or copied upstream implementations.
-
-The detailed [W15 competitive gap audit](COMPETITOR_GAPS.md) and
-[machine-readable catalog](competitive-audit/catalog.json) break the
-remaining scopes into ranked individual acceptance requirements. Scope
-overlaps are deliberate; source names and effort estimates are not
-counts of production-complete functions or performance equivalence.
+The [historical source comparison](COMPETITOR_GAPS.md) and its machine-readable qualification records document bounded reference scopes. Source similarities do not establish runtime or performance parity. The [current native extensions](NATIVE_RUNTIME_EXTENSIONS.md) document later verified functional capabilities and explicit limitations.
 
 ## W16 verified extensions and still-open boundaries
 

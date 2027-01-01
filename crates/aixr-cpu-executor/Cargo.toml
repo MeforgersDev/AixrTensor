@@ -2,6 +2,7 @@
 name="aixr-cpu-executor"
 version="0.1.0"
 edition="2021"
+license.workspace = true
 description="Reusable bounded native CPU tile executor"
 [dependencies]
 aixr-core={path="../aixr-core"}

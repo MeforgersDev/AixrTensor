@@ -1,11 +1,14 @@
 //! Interoperable bounded Zarr v3 numeric arrays. Standard metadata names,
 //! explicit row-major little-endian logical element representation, ordered
-//! transpose/bytes/gzip/CRC32C codecs and sharding-indexed partial reads.
+//! transpose/bytes/gzip/Zstd/Numcodecs LZ4/CRC32C codecs and sharding-indexed partial reads.
+mod blosc;
 mod filesystem;
 mod gzip;
+mod lz4;
 mod metadata;
 mod pipeline;
 mod shard;
+mod zstd;
 pub use filesystem::FilesystemArray;
 pub use gzip::zlib_decode;
 pub use metadata::{ArrayMetadata, DataType, Endian, IndexLocation};

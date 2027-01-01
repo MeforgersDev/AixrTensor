@@ -4,7 +4,10 @@
 use super::*;
 
 mod argsort;
-pub use argsort::{ArgsortPlan, ArgsortResult};
+mod conditional;
+mod fusion;
+pub use argsort::{ArgsortPlan, ArgsortResult, TopKPlan, TopKResult};
+pub use fusion::F32FusionOp;
 mod float64;
 mod float_bridge;
 mod float_matmul;
@@ -789,9 +792,7 @@ impl VulkanBackend {
     ) -> Result<GpuTypedTensor> {
         self.binary_types(a, b)?;
         if a.dtype.is_float() {
-            return Err(Error::Unsupported(
-                "typed floating comparison not supported".into(),
-            ));
+            return self.typed_float_compare(op, a, b);
         }
         if a.dtype == TypedDType::Bool && !matches!(op, TypedCompare::Eq | TypedCompare::Ne) {
             return Err(Error::Unsupported("Bool ordering is not supported".into()));

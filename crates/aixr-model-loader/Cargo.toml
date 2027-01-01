@@ -2,7 +2,7 @@
 name = "aixr-model-loader"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 [dependencies]
 aixr-gguf = { path = "../aixr-gguf" }
 aixr-decoder = { path = "../aixr-decoder" }

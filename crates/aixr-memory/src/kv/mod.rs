@@ -2,6 +2,10 @@
 //! components; generations are monotonically increasing per key, including
 //! tombstones. Neither a missing object nor a generation value is a credential.
 mod array;
+mod atomic_bundle;
+pub use atomic_bundle::{
+    AtomicBundle, BundleLimits, BundleReconciliation, BundleSnapshot, BundleWrite, PreparedBundle,
+};
 mod cache;
 mod virtual_array;
 mod virtual_write;

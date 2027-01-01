@@ -2,6 +2,7 @@
 name = "aixr-linalg"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Checked native F64 matrix factorization and linear solves"
 [dependencies]
 aixr-core = { path = "../aixr-core" }

@@ -184,6 +184,7 @@ pub struct ContinuousScheduler<'a> {
     limits: ContinuousLimits,
     kv_per_token: usize,
     cache_format: CacheFormat,
+    arena: Option<PackedKvArena>,
     next_id: u64,
     clock: u64,
     requests: BTreeMap<ContinuousId, Request<'a>>,
@@ -221,12 +222,38 @@ impl<'a> ContinuousScheduler<'a> {
             limits,
             kv_per_token,
             cache_format,
+            arena: None,
             next_id: 1,
             clock: 0,
             requests: BTreeMap::new(),
             queue: VecDeque::new(),
             primary: None,
         })
+    }
+    /// Shared arena mode: all independently admitted and replayed sessions
+    /// use the same bounded native page allocator. Logical scheduler budgets
+    /// remain in force; physical slot exhaustion is a transactional error.
+    pub fn with_packed_cache_arena(
+        model: &'a VulkanModel,
+        limits: ContinuousLimits,
+        arena: &PackedKvArena,
+    ) -> Result<Self> {
+        let _ = model.session_with_packed_cache_arena(arena)?;
+        let mut s = Self::with_cache_format(model, limits, CacheFormat::Packed(arena.format()))?;
+        s.arena = Some(arena.clone());
+        Ok(s)
+    }
+    fn fresh_session(&self, adapter: Option<&AdapterLease>) -> Result<Session<'a>> {
+        let mut s = match adapter {
+            Some(a) => self
+                .model
+                .session_with_adapter_and_cache_format(a.clone(), self.cache_format)?,
+            None => self.model.session_with_cache_format(self.cache_format)?,
+        };
+        if let Some(arena) = &self.arena {
+            s.set_empty_arena(arena)?;
+        }
+        Ok(s)
     }
     pub fn admit(
         &mut self,
@@ -268,12 +295,7 @@ impl<'a> ContinuousScheduler<'a> {
         let mut history = reserve(history_max)?;
         history.extend_from_slice(prompt);
         // Check adapter ownership on admission, even without allocating KV.
-        let mut session = match &adapter {
-            Some(lease) => self
-                .model
-                .session_with_adapter_and_cache_format(lease.clone(), self.cache_format)?,
-            None => self.model.session_with_cache_format(self.cache_format)?,
-        };
+        let mut session = self.fresh_session(adapter.as_ref())?;
         // A request must be able to execute its worst-position single wave
         // alone, otherwise the queue could admit a permanently blocked row.
         session.position = last_evaluated - 1;
@@ -447,12 +469,7 @@ impl<'a> ContinuousScheduler<'a> {
             }
             let session = match &r.session {
                 Some(s) => s.fork(),
-                None => match &r.adapter {
-                    Some(a) => self
-                        .model
-                        .session_with_adapter_and_cache_format(a.clone(), self.cache_format)?,
-                    None => self.model.session_with_cache_format(self.cache_format)?,
-                },
+                None => self.fresh_session(r.adapter.as_ref())?,
             };
             sessions.push(session);
             token_rows.push([token]);

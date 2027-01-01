@@ -995,3 +995,8 @@ impl TypedControlModel {
         })
     }
 }
+
+#[cfg(feature = "vulkan-coverage")]
+mod vulkan;
+#[cfg(feature = "vulkan-coverage")]
+pub use vulkan::ResidentRegionReport;

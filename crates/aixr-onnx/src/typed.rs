@@ -145,6 +145,13 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         "Not",
         "Where",
         "MatMul",
+        "Gemm",
+        "Softmax",
+        "LogSoftmax",
+        "LayerNormalization",
+        "BatchNormalization",
+        "InstanceNormalization",
+        "Clip",
         "Min",
         "Max",
         "Identity",
@@ -173,6 +180,12 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         "Resize",
         "GridSample",
         "ConvTranspose",
+        "Conv",
+        "AveragePool",
+        "MaxPool",
+        "GlobalAveragePool",
+        "GlobalMaxPool",
+        "Pad",
         "Einsum",
         "NonMaxSuppression",
         "GRU",
@@ -184,10 +197,15 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         }
         let valid_outputs = match n.op.as_str() {
             "TopK" => n.outputs.len() == 2 && !n.outputs[1].is_empty(),
+            "MaxPool" => (1..=2).contains(&n.outputs.len()) && !n.outputs[0].is_empty(),
             "Split" => n.outputs.iter().all(|x| !x.is_empty()),
             "Dropout" => n.outputs.len() <= 2,
             "GRU" => (1..=2).contains(&n.outputs.len()) && n.outputs.iter().any(|x| !x.is_empty()),
             "LSTM" => (1..=3).contains(&n.outputs.len()) && n.outputs.iter().any(|x| !x.is_empty()),
+            "LayerNormalization" => (1..=3).contains(&n.outputs.len()) && !n.outputs[0].is_empty(),
+            "BatchNormalization" => {
+                matches!(n.outputs.len(), 1 | 3) && n.outputs.iter().all(|x| !x.is_empty())
+            }
             _ => n.outputs.len() == 1,
         };
         if !valid_outputs {
@@ -207,7 +225,10 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
                         | ("Resize", 1..=3)
                         | ("Split", 1)
                         | ("Dropout", 1 | 2)
-                        | ("ConvTranspose", 2)
+                        | ("ConvTranspose" | "Conv", 2)
+                        | ("Pad", 2 | 3)
+                        | ("Gemm" | "LayerNormalization", 2)
+                        | ("Clip", 1 | 2)
                         | ("NonMaxSuppression", 2..=4)
                         | ("GRU", 3..=5)
                         | ("LSTM", 3..=7)
@@ -271,6 +292,7 @@ pub fn import_typed(bytes: &[u8], limits: &tg::Limits) -> Result<TypedOnnxModel>
                 &[(1, tg::DType::I64)]
             }
             "GRU" | "LSTM" => &[(4, tg::DType::I32)],
+            "Pad" => &[(1, tg::DType::I64), (3, tg::DType::I64)],
             "Resize" => &[
                 (1, tg::DType::F32),
                 (2, tg::DType::F32),
@@ -392,6 +414,15 @@ impl TypedOnnxModel {
                     // ROI can describe both endpoints of each axis. All
                     // metadata is admitted before copying exact payload bits.
                     let max = match expected {
+                        tg::DType::I64
+                            if self
+                                .model
+                                .nodes
+                                .iter()
+                                .any(|n| n.op == "Pad" && n.inputs.get(1) == Some(&d.name)) =>
+                        {
+                            add(self.limits.max_rank, self.limits.max_rank)?
+                        }
                         tg::DType::I64 => self.limits.max_rank,
                         tg::DType::I32 => self
                             .limits
@@ -1114,8 +1145,18 @@ impl<'a> Compiler<'a> {
             "Resize" => return self.lower_resize(n, a),
             "GridSample" => return self.lower_grid_sample(n, a),
             "ConvTranspose" => return self.lower_conv_transpose(n, a),
+            "Conv" => return self.lower_conv(n, a),
+            "Pad" => return self.lower_pad(n, a),
+            "AveragePool" | "MaxPool" | "GlobalAveragePool" | "GlobalMaxPool" => {
+                return self.lower_pool(n, a)
+            }
             "Einsum" => return self.lower_einsum(n),
             "GRU" | "LSTM" => return self.lower_recurrent(n, a),
+            "Gemm" => return self.lower_gemm(n, a),
+            "Softmax" | "LogSoftmax" => return self.lower_normalized_exp(n, a),
+            "LayerNormalization" => return self.lower_layer_normalization(n, a),
+            "BatchNormalization" | "InstanceNormalization" => return self.lower_channel_norm(n, a),
+            "Clip" => return self.lower_clip(n, a),
             _ => {}
         }
         if n.outputs.len() != 1 {
@@ -1554,10 +1595,16 @@ impl<'a> Compiler<'a> {
 }
 
 mod control;
+#[cfg(feature = "vulkan-coverage")]
+pub use control::ResidentRegionReport;
 mod dynamic_nms;
 mod spatial_multi;
 #[cfg(feature = "vulkan-coverage")]
+mod vulkan_graph;
+#[cfg(feature = "vulkan-coverage")]
 mod vulkan_spatial;
+#[cfg(feature = "vulkan-coverage")]
+mod vulkan_topk;
 pub use control::{
     import_control, load_control, RegionLimits, RegionOptimizationTrace, RegionReport, RegionTrace,
     TypedControlModel,

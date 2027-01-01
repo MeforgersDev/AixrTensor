@@ -2,6 +2,8 @@
 //! F32 accumulation in increasing inner-index order. No activation quantization.
 use aixr_gguf::{IqGridBlock, KBlock, LowBitBlock, TensorData, Type};
 use aixr_precision::{Bf16, F16};
+mod q8_activation;
+pub use q8_activation::Q8ActivationPolicy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -10,6 +12,7 @@ pub enum Error {
     Overflow,
     Limit(&'static str),
     InvalidTile,
+    UnsupportedActivationPolicy,
     NonfiniteWeight,
     InvalidPackedMetadata,
     NonfiniteActivation,

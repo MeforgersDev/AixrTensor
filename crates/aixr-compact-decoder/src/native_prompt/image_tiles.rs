@@ -6,6 +6,8 @@ use super::{
     RgbImage,
 };
 use crate::{add, mul, Error, Result};
+mod filter;
+pub use filter::{resize_antialiased, ImageFilter};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ImageLimits {
@@ -176,6 +178,29 @@ pub struct TiledImage {
 /// Two resize stages: longest edge at fixed resolution, short edge rounded
 /// up to even; refine to a multiple of tile size, plus square global view.
 pub fn tile(image: &Image, longest: usize, side: usize, limits: ImageLimits) -> Result<TiledImage> {
+    tile_impl(image, longest, side, limits, resize)
+}
+/// Idefics3-shaped two-resize profile with separable antialias filtering.
+/// Retains the established overview-first storage order; the token template
+/// explicitly reorders local tiles before the overview.
+pub fn tile_antialiased(
+    image: &Image,
+    longest: usize,
+    side: usize,
+    filter: ImageFilter,
+    limits: ImageLimits,
+) -> Result<TiledImage> {
+    tile_impl(image, longest, side, limits, |im, w, h, l| {
+        resize_antialiased(im, w, h, filter, l)
+    })
+}
+fn tile_impl(
+    image: &Image,
+    longest: usize,
+    side: usize,
+    limits: ImageLimits,
+    resample: impl Fn(&Image, usize, usize, ImageLimits) -> Result<Image>,
+) -> Result<TiledImage> {
     if longest == 0 || side == 0 {
         return Err(Error::Metadata("tile geometry"));
     }
@@ -200,13 +225,13 @@ pub fn tile(image: &Image, longest: usize, side: usize, limits: ImageLimits) -> 
     if add(add(b1, b2)?, b3)? > limits.max_stage_bytes {
         return Err(Error::Limit("image working bytes"));
     }
-    let intermediate = resize(image, w, h, limits)?;
-    let refined = resize(&intermediate, rw, rh, limits)?;
+    let intermediate = resample(image, w, h, limits)?;
+    let refined = resample(&intermediate, rw, rh, limits)?;
     let mut tiles = Vec::new();
     tiles.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
     tiles.push(Tile {
         slot: Slot::Overview,
-        image: resize(&refined, side, side, limits)?,
+        image: resample(&refined, side, side, limits)?,
     });
     for row in 0..rows {
         for col in 0..cols {

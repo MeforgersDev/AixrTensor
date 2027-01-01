@@ -23,6 +23,70 @@ uvec2 extrema(uvec2 a,uvec2 b,bool minimum){
     bool first=minimum?(av<bv || (av==bv&&negative(a))):(av>bv || (av==bv&&!negative(a)));
     return first?a:b;
 }
+// Double-precision elementary functions using bounded range reduction,
+// rather than downcasting to the device's single-precision transcendental
+// instructions. The reduced exp interval is [-ln(2)/2, ln(2)/2].
+const double LN2_HI=0.69314718036912381649lf;
+const double LN2_LO=0.00000000019082149292705877lf;
+const double INV_LN2=1.44269504088896340736lf;
+double positive_inf(){return packDouble2x32(uvec2(0u,0x7ff00000u));}
+double quiet_nan(){return packDouble2x32(NAN_BITS);}
+double normal_pow2(int e){return packDouble2x32(uvec2(0u,uint(e+1023)<<20u));}
+double exp_series(double r){
+    precise double acc=1.0lf;
+    for(int k=18;k>=1;k--)acc=1.0lf+r*acc/double(k);
+    return acc;
+}
+double expm1_small(double r){
+    precise double term=r,result=r;
+    for(int k=2;k<=20;k++){term*=r/double(k);result+=term;}
+    return result;
+}
+double exp_f64(double v){
+    if(nan_bits(unpackDouble2x32(v)))return quiet_nan();
+    if(v>709.782712893384lf)return positive_inf();
+    if(v< -745.1332191019411lf)return 0.0lf;
+    int k=int(floor(v*INV_LN2+0.5lf));
+    precise double r=(v-double(k)*LN2_HI)-double(k)*LN2_LO;
+    double reduced=exp_series(r);
+    if(k>1023){precise double scaled=reduced*2.0lf;precise double result=scaled*normal_pow2(1023);return result;}
+    if(k< -1022){precise double scaled=reduced*normal_pow2(k+1022);precise double result=scaled*normal_pow2(-1022);return result;}
+    return reduced*normal_pow2(k);
+}
+double log_f64(double v){
+    uvec2 b=unpackDouble2x32(v);
+    if(nan_bits(b))return quiet_nan();
+    if((b.y&0x7fffffffu)==0u&&b.x==0u)return -positive_inf();
+    if(negative(b))return quiet_nan();
+    if(b.y==0x7ff00000u&&b.x==0u)return positive_inf();
+    int correction=0;
+    if((b.y&0x7ff00000u)==0u){
+        v*=normal_pow2(54);b=unpackDouble2x32(v);correction=-54;
+    }
+    int e=int((b.y>>20u)&2047u)-1023+correction;
+    b.y=(b.y&0xfffffu)|0x3ff00000u;
+    double m=packDouble2x32(b);
+    if(m>1.4142135623730950488lf){m*=0.5lf;e++;}
+    precise double z=(m-1.0lf)/(m+1.0lf);
+    precise double zz=z*z,acc=1.0lf/39.0lf;
+    for(int j=37;j>=1;j-=2)acc=1.0lf/double(j)+zz*acc;
+    precise double fraction=2.0lf*z*acc;
+    return (double(e)*LN2_HI+fraction)+double(e)*LN2_LO;
+}
+double sigmoid_f64(double v){
+    double t=exp_f64(-abs(v));
+    return v>=0.0lf?1.0lf/(1.0lf+t):t/(1.0lf+t);
+}
+double tanh_f64(double v){
+    if(nan_bits(unpackDouble2x32(v)))return quiet_nan();
+    double a=abs(v);
+    if(a<1.0e-8lf)return v;
+    double minus_two=-2.0lf*a;
+    double r;
+    if(a<0.125lf){double em=expm1_small(minus_two);r=-em/(2.0lf+em);}
+    else{double t=exp_f64(minus_two);r=(1.0lf-t)/(1.0lf+t);}
+    return negative(unpackDouble2x32(v))?-r:r;
+}
 void matrix(uint i){
     uint m=p.words[5],n=p.words[6],k=p.words[7],rank=p.words[4];
     uint col=i%n,row=(i/n)%m,batch=i/n/m;
@@ -76,7 +140,15 @@ void main(){
         if(op==10u){a.y^=0x80000000u;write_bits(i,a);}
         else if(op==11u){a.y&=0x7fffffffu;write_bits(i,a);}
         else if(op==12u)write_bits(i,extrema(a,uvec2(0u),false));
+        else if(op==13u)write_value(i,exp_f64(packDouble2x32(a)));
+        else if(op==14u)write_value(i,log_f64(packDouble2x32(a)));
         else if(op==15u)write_value(i,sqrt(packDouble2x32(a)));
+        else if(op==16u)write_value(i,tanh_f64(packDouble2x32(a)));
+        else if(op==17u)write_value(i,sigmoid_f64(packDouble2x32(a)));
+        else if(op==18u){
+            double v=packDouble2x32(a);
+            write_value(i,v*sigmoid_f64(v));
+        }
         return;
     }
     uvec2 b=yb(bi);

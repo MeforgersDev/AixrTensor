@@ -3,7 +3,7 @@ use crate::{add, finite, mul, zeros, Error, Model, PageReport, Result};
 use std::sync::Arc;
 #[path = "batch.rs"]
 mod batch;
-pub use batch::{BatchLimits, BatchOutput, BatchStats};
+pub use batch::{BatchLimits, BatchOutput, BatchStats, LayerPrefillOptions, LayerPrefillOutput};
 #[path = "context_shift.rs"]
 mod context_shift;
 #[path = "snapshot.rs"]

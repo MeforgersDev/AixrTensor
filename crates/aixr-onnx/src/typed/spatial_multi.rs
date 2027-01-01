@@ -1542,6 +1542,85 @@ impl Compiler<'_> {
             self.emit(n.outputs.remove(0), n.inputs, Op::FloatMatmul)?;
             return Ok(());
         }
+        // Pairwise unique-label contractions map to batched GEMM rather
+        // than constructing O(output × reduction) repeated gather indices.
+        // Shared output axes are batch dimensions; left/right-only axes are
+        // collapsed into M/N, shared reduced axes into K. Reorder result
+        // axes back to ONNX's explicit output order. A one-sided reduction
+        // or diagonal still takes the general checked gather/reduce route.
+        if labels.len() == 2
+            && labels
+                .iter()
+                .all(|v| v.iter().copied().collect::<BTreeSet<_>>().len() == v.len())
+            && reduced
+                .iter()
+                .all(|l| labels[0].contains(l) && labels[1].contains(l))
+        {
+            let batch: Vec<_> = output
+                .iter()
+                .copied()
+                .filter(|l| labels[0].contains(l) && labels[1].contains(l))
+                .collect();
+            let lhs: Vec<_> = output
+                .iter()
+                .copied()
+                .filter(|l| labels[0].contains(l) && !labels[1].contains(l))
+                .collect();
+            let rhs: Vec<_> = output
+                .iter()
+                .copied()
+                .filter(|l| labels[1].contains(l) && !labels[0].contains(l))
+                .collect();
+            let lorder: Vec<_> = batch.iter().chain(&lhs).chain(&reduced).copied().collect();
+            let rorder: Vec<_> = batch.iter().chain(&reduced).chain(&rhs).copied().collect();
+            if lorder.len() == labels[0].len() && rorder.len() == labels[1].len() {
+                let b = product(&batch.iter().map(|l| dims[l]).collect::<Vec<_>>())?;
+                let m = product(&lhs.iter().map(|l| dims[l]).collect::<Vec<_>>())?;
+                let nn = product(&rhs.iter().map(|l| dims[l]).collect::<Vec<_>>())?;
+                let mut operands = Vec::new();
+                for (i, order) in [lorder, rorder].into_iter().enumerate() {
+                    let permutation = order
+                        .iter()
+                        .map(|l| {
+                            labels[i]
+                                .iter()
+                                .position(|x| x == l)
+                                .ok_or_else(|| invalid("Einsum contraction order"))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let moved = if permutation.iter().copied().eq(0..permutation.len()) {
+                        n.inputs[i].clone()
+                    } else {
+                        self.tmp(vec![n.inputs[i].clone()], Op::Permute { axes: permutation })?
+                    };
+                    let target = order.iter().map(|l| dims[l]).collect::<Vec<_>>();
+                    let expanded = if self.info(&moved)?.shape == target {
+                        moved
+                    } else {
+                        self.tmp(vec![moved], Op::Broadcast { shape: target })?
+                    };
+                    let matrix_shape = if i == 0 {
+                        vec![b, m, contraction]
+                    } else {
+                        vec![b, contraction, nn]
+                    };
+                    operands.push(self.reshape_value(expanded, matrix_shape)?);
+                }
+                let z = self.tmp(operands, Op::FloatMatmul)?;
+                let canonical: Vec<_> = batch.iter().chain(&lhs).chain(&rhs).copied().collect();
+                let z = self.reshape_value(z, canonical.iter().map(|l| dims[l]).collect())?;
+                let axes = output
+                    .iter()
+                    .map(|l| canonical.iter().position(|x| x == l).unwrap())
+                    .collect::<Vec<_>>();
+                if axes.iter().copied().eq(0..axes.len()) {
+                    self.emit(n.outputs.remove(0), vec![z], Op::Reshape { shape })?;
+                } else {
+                    self.emit(n.outputs.remove(0), vec![z], Op::Permute { axes })?;
+                }
+                return Ok(());
+            }
+        }
         self.checked_vector(volume, DType::I64)?;
         let iteration = output.iter().chain(&reduced).copied().collect::<Vec<_>>();
         let extents = iteration.iter().map(|l| dims[l]).collect::<Vec<_>>();
@@ -1556,6 +1635,35 @@ impl Compiler<'_> {
                         .ok_or_else(|| invalid("Einsum label"))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if subscripts.iter().copied().collect::<BTreeSet<_>>().len() == subscripts.len()
+                && extents.len() <= self.l.max_rank
+            {
+                let mut order: Vec<_> = (0..positions.len()).collect();
+                order.sort_by_key(|&i| positions[i]);
+                let moved = if order.iter().copied().eq(0..order.len()) {
+                    id.clone()
+                } else {
+                    self.tmp(vec![id.clone()], Op::Permute { axes: order })?
+                };
+                let mut expanded_shape = vec![1; extents.len()];
+                for (&p, &d) in positions.iter().zip(&value.shape) {
+                    expanded_shape[p] = d;
+                }
+                let aligned = self.reshape_value(moved, expanded_shape)?;
+                let expanded = self.tmp(
+                    vec![aligned],
+                    Op::Broadcast {
+                        shape: extents.clone(),
+                    },
+                )?;
+                let gathered = self.reshape_value(expanded, vec![volume])?;
+                accumulated = Some(if let Some(prior) = accumulated {
+                    self.floating(prior, gathered, Binary::Mul)?
+                } else {
+                    gathered
+                });
+                continue;
+            }
             let len = product(&value.shape)?;
             let flat = self.reshape_value(id.clone(), vec![len])?;
             let mut indices = Vec::new();
@@ -2078,6 +2186,884 @@ impl Compiler<'_> {
                 self.emit(name.clone(), vec![id], op)?;
             }
         }
+        Ok(())
+    }
+}
+
+impl Compiler<'_> {
+    pub(super) fn lower_gemm(&mut self, mut n: Node, a: tg::ValueInfo) -> Result<()> {
+        Self::arity(&n, 2, 3)?;
+        let b = self.info(&n.inputs[1])?.clone();
+        if !a.dtype.is_float() || a.dtype != b.dtype || a.shape.len() != 2 || b.shape.len() != 2 {
+            return Err(invalid("Gemm requires equal floating rank-two operands"));
+        }
+        let ta = Self::flag(&mut n, "transA", false)?;
+        let tb = Self::flag(&mut n, "transB", false)?;
+        let alpha = Self::real_attr(&mut n, "alpha", 1.)?;
+        let beta = Self::real_attr(&mut n, "beta", 1.)?;
+        Self::no_attrs(&n)?;
+        let mut x = n.inputs[0].clone();
+        let mut y = n.inputs[1].clone();
+        if ta {
+            x = self.tmp(vec![x], Op::Permute { axes: vec![1, 0] })?;
+        }
+        if tb {
+            y = self.tmp(vec![y], Op::Permute { axes: vec![1, 0] })?;
+        }
+        let mut out = self.tmp(vec![x, y], Op::FloatMatmul)?;
+        let wanted = self.info(&out)?.shape.clone();
+        if alpha != 1. {
+            let s = self.scalar(a.dtype, alpha)?;
+            out = self.floating(out, s, Binary::Mul)?;
+        }
+        if let Some(c) = Self::optional(&n, 2) {
+            let mut c = c.to_owned();
+            if self.info(&c)?.dtype != a.dtype {
+                return Err(invalid("Gemm bias dtype"));
+            }
+            if beta != 1. {
+                let s = self.scalar(a.dtype, beta)?;
+                c = self.floating(c, s, Binary::Mul)?;
+            }
+            out = self.floating(out, c, Binary::Add)?;
+            if self.info(&out)?.shape != wanted {
+                return Err(invalid("Gemm bias must broadcast to output"));
+            }
+        }
+        self.emit(n.output, vec![out], Op::Reshape { shape: wanted })?;
+        Ok(())
+    }
+    pub(super) fn lower_normalized_exp(&mut self, mut n: Node, a: tg::ValueInfo) -> Result<()> {
+        Self::arity(&n, 1, 1)?;
+        if !a.dtype.is_float() || a.shape.is_empty() {
+            return Err(invalid("Softmax requires floating non-scalar input"));
+        }
+        let axis = Self::axis(Self::take_int(&mut n, "axis", Some(-1))?, a.shape.len())?;
+        Self::no_attrs(&n)?;
+        let source = n.inputs[0].clone();
+        let max = self.tmp(
+            vec![source.clone()],
+            Op::FloatReduceAxes {
+                op: tg::FloatReduce::Max,
+                axes: vec![axis],
+                keepdim: true,
+            },
+        )?;
+        let centered = self.floating(source, max, Binary::Sub)?;
+        let exp = self.tmp(
+            vec![centered.clone()],
+            Op::FloatUnary {
+                op: tg::FloatUnary::Exp,
+            },
+        )?;
+        let sum = self.tmp(
+            vec![exp.clone()],
+            Op::FloatReduceAxes {
+                op: tg::FloatReduce::Sum,
+                axes: vec![axis],
+                keepdim: true,
+            },
+        )?;
+        let result = if n.op == "LogSoftmax" {
+            let log = self.tmp(
+                vec![sum],
+                Op::FloatUnary {
+                    op: tg::FloatUnary::Log,
+                },
+            )?;
+            self.floating(centered, log, Binary::Sub)?
+        } else {
+            self.floating(exp, sum, Binary::Div)?
+        };
+        self.emit(n.output, vec![result], Op::Reshape { shape: a.shape })?;
+        Ok(())
+    }
+    pub(super) fn lower_layer_normalization(
+        &mut self,
+        mut n: Node,
+        a: tg::ValueInfo,
+    ) -> Result<()> {
+        Self::arity(&n, 2, 3)?;
+        if self.opset < 17 || a.dtype != DType::F32 || a.shape.is_empty() {
+            return Err(invalid("LayerNormalization requires opset17+ F32"));
+        }
+        let axis = Self::axis(Self::take_int(&mut n, "axis", Some(-1))?, a.shape.len())?;
+        let epsilon = Self::real_attr(&mut n, "epsilon", 1e-5)?;
+        let stash = Self::take_int(&mut n, "stash_type", Some(1))?;
+        Self::no_attrs(&n)?;
+        if stash != 1 || epsilon < 0. {
+            return Err(invalid("LayerNormalization F32 stash or epsilon"));
+        }
+        let scale = n.inputs[1].clone();
+        let bias = Self::optional(&n, 2).map(str::to_owned);
+        for id in std::iter::once(&scale).chain(bias.iter()) {
+            let s = self.info(id)?;
+            if s.dtype != a.dtype
+                || s.shape.len() > a.shape.len() - axis
+                || !s
+                    .shape
+                    .iter()
+                    .rev()
+                    .zip(a.shape.iter().rev())
+                    .all(|(a, b)| a == b || *a == 1)
+            {
+                return Err(invalid(
+                    "LayerNormalization scale/bias normalized-axis broadcast",
+                ));
+            }
+        }
+        let axes = (axis..a.shape.len()).collect::<Vec<_>>();
+        let input = n.inputs[0].clone();
+        let mean = self.tmp(
+            vec![input.clone()],
+            Op::FloatReduceAxes {
+                op: tg::FloatReduce::Mean,
+                axes: axes.clone(),
+                keepdim: true,
+            },
+        )?;
+        let centered = self.floating(input, mean.clone(), Binary::Sub)?;
+        let sq = self.floating(centered.clone(), centered.clone(), Binary::Mul)?;
+        let variance = self.tmp(
+            vec![sq],
+            Op::FloatReduceAxes {
+                op: tg::FloatReduce::Mean,
+                axes,
+                keepdim: true,
+            },
+        )?;
+        let eps = self.scalar(a.dtype, epsilon)?;
+        let v = self.floating(variance, eps, Binary::Add)?;
+        let root = self.tmp(
+            vec![v],
+            Op::FloatUnary {
+                op: tg::FloatUnary::Sqrt,
+            },
+        )?;
+        let one = self.scalar(a.dtype, 1.)?;
+        let inv = self.floating(one, root, Binary::Div)?;
+        let norm = self.floating(centered, inv.clone(), Binary::Mul)?;
+        let mut result = self.floating(norm, scale, Binary::Mul)?;
+        if let Some(b) = bias {
+            result = self.floating(result, b, Binary::Add)?;
+        }
+        self.emit(
+            n.outputs[0].clone(),
+            vec![result],
+            Op::Reshape { shape: a.shape },
+        )?;
+        for (index, name) in n.outputs.iter().enumerate().skip(1) {
+            if name.is_empty() {
+                continue;
+            }
+            let id = if index == 1 {
+                mean.clone()
+            } else {
+                inv.clone()
+            };
+            let shape = self.info(&id)?.shape.clone();
+            self.emit(name.clone(), vec![id], Op::Reshape { shape })?;
+        }
+        Ok(())
+    }
+    pub(super) fn lower_clip(&mut self, n: Node, a: tg::ValueInfo) -> Result<()> {
+        Self::arity(&n, 1, 3)?;
+        Self::no_attrs(&n)?;
+        if !(a.dtype.is_float() || a.dtype.is_integer()) {
+            return Err(invalid("Clip numeric input"));
+        }
+        let mut cur = n.inputs[0].clone();
+        for (i, max) in [(1, true), (2, false)] {
+            if let Some(bound) = Self::optional(&n, i) {
+                let info = self.info(bound)?;
+                if info.dtype != a.dtype || !info.shape.is_empty() {
+                    return Err(invalid("Clip bound must be scalar of input type"));
+                }
+                let op = if a.dtype.is_float() {
+                    Op::FloatBinary {
+                        op: if max { Binary::Max } else { Binary::Min },
+                    }
+                } else {
+                    Op::IntegerBinary {
+                        op: if max {
+                            tg::IntegerBinary::Max
+                        } else {
+                            tg::IntegerBinary::Min
+                        },
+                        overflow: tg::Overflow::Wrapping,
+                    }
+                };
+                cur = self.tmp(vec![cur, bound.to_owned()], op)?;
+            }
+        }
+        self.emit(n.output, vec![cur], Op::Reshape { shape: a.shape })?;
+        Ok(())
+    }
+}
+
+/// Checked N-dimensional forward window geometry, shared by the convolution
+/// and pooling lowerings. The concrete index table depends only on the
+/// admitted shape and attributes, never on numerical inputs.
+struct ForwardWindows {
+    input: Vec<usize>,
+    kernel: Vec<usize>,
+    strides: Vec<usize>,
+    dilations: Vec<usize>,
+    pads: Vec<usize>,
+    output: Vec<usize>,
+}
+fn spatial_product(dims: &[usize]) -> Result<usize> {
+    dims.iter().try_fold(1usize, |p, &d| {
+        p.checked_mul(d)
+            .ok_or_else(|| invalid("spatial volume overflow"))
+    })
+}
+impl ForwardWindows {
+    fn vector(n: &mut Node, name: &str, default: Vec<usize>, rank: usize) -> Result<Vec<usize>> {
+        let values = Compiler::axes_attr(n, name)?
+            .map(|v| {
+                v.into_iter()
+                    .map(|v| usize::try_from(v).map_err(|_| invalid("negative window attribute")))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or(default);
+        if values.len() != rank {
+            return Err(invalid(format!("{name} dimensionality")));
+        }
+        Ok(values)
+    }
+    fn parse(
+        n: &mut Node,
+        input: &[usize],
+        kernel: Vec<usize>,
+        dilation: bool,
+        ceil: bool,
+    ) -> Result<Self> {
+        let rank = input.len();
+        if !(1..=3).contains(&rank)
+            || input.contains(&0)
+            || kernel.len() != rank
+            || kernel.contains(&0)
+        {
+            return Err(invalid("window rank or empty extent"));
+        }
+        let strides = Self::vector(n, "strides", vec![1; rank], rank)?;
+        let dilations = if dilation {
+            Self::vector(n, "dilations", vec![1; rank], rank)?
+        } else {
+            vec![1; rank]
+        };
+        if strides.contains(&0) || dilations.contains(&0) {
+            return Err(invalid("zero stride/dilation"));
+        }
+        let explicit = n.attrs.contains_key("pads");
+        let mut pads = Self::vector(n, "pads", vec![0; rank * 2], rank * 2)?;
+        let auto = Compiler::string(n, "auto_pad", "NOTSET")?;
+        if auto != "NOTSET"
+            && (explicit || !matches!(auto.as_str(), "VALID" | "SAME_UPPER" | "SAME_LOWER"))
+        {
+            return Err(invalid("conflicting or unsupported automatic padding"));
+        }
+        let mut output = Vec::with_capacity(rank);
+        for i in 0..rank {
+            let effective = (kernel[i] - 1)
+                .checked_mul(dilations[i])
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| invalid("effective kernel overflow"))?;
+            if auto.starts_with("SAME_") {
+                let size = input[i].div_ceil(strides[i]);
+                let covered = (size - 1)
+                    .checked_mul(strides[i])
+                    .and_then(|v| v.checked_add(effective))
+                    .ok_or_else(|| invalid("automatic padding overflow"))?;
+                let total = covered.saturating_sub(input[i]);
+                pads[i] = if auto == "SAME_LOWER" {
+                    total - total / 2
+                } else {
+                    total / 2
+                };
+                pads[i + rank] = total - pads[i];
+                output.push(size);
+            } else {
+                let padded = add(add(input[i], pads[i])?, pads[i + rank])?;
+                let remainder = padded as i128 - effective as i128;
+                let stride = strides[i] as i128;
+                let steps = if ceil {
+                    -(-remainder).div_euclid(stride)
+                } else {
+                    remainder.div_euclid(stride)
+                };
+                let mut size = usize::try_from((steps + 1).max(0))
+                    .map_err(|_| invalid("window output overflow"))?;
+                // Ceil-mode windows starting entirely in the trailing padding
+                // are not part of the output (ONNX pooling schema).
+                if ceil {
+                    size = size.min(add(input[i], pads[i])?.div_ceil(strides[i]));
+                }
+                if size == 0 {
+                    return Err(invalid("empty forward window output unsupported"));
+                }
+                output.push(size);
+            }
+        }
+        Ok(Self {
+            input: input.to_vec(),
+            kernel,
+            strides,
+            dilations,
+            pads,
+            output,
+        })
+    }
+    /// Returns input spatial offset and whether a position is within explicit
+    /// padding. The latter matters for average pooling's divisor in ceil mode.
+    fn sample(&self, mut output_index: usize, mut kernel_index: usize) -> (Option<usize>, bool) {
+        let mut offset = 0;
+        let mut step = 1;
+        let mut inside = true;
+        let mut padded = true;
+        for i in (0..self.input.len()).rev() {
+            let o = output_index % self.output[i];
+            output_index /= self.output[i];
+            let k = kernel_index % self.kernel[i];
+            kernel_index /= self.kernel[i];
+            let coord = o as i128 * self.strides[i] as i128 + k as i128 * self.dilations[i] as i128
+                - self.pads[i] as i128;
+            let valid = coord >= 0 && coord < self.input[i] as i128;
+            inside &= valid;
+            padded &= coord >= -(self.pads[i] as i128)
+                && coord < self.input[i] as i128 + self.pads[i + self.input.len()] as i128;
+            if valid {
+                offset += coord as usize * step;
+            }
+            step *= self.input[i];
+        }
+        (inside.then_some(offset), padded)
+    }
+}
+impl Compiler<'_> {
+    fn window_index_budget(&self, elements: usize) -> Result<()> {
+        // One i64 map and one floating materialization. Additional node
+        // outputs are separately charged by emit/record.
+        self.checked_vector(elements, DType::I64)?;
+        let bytes = elements
+            .checked_mul(16)
+            .ok_or_else(|| invalid("window allocation overflow"))?;
+        count(
+            add(self.logical_bytes, bytes)?,
+            self.l.max_logical_bytes,
+            "window workspace budget",
+        )
+    }
+    fn window_flat(
+        &mut self,
+        input: &str,
+        shape: &[usize],
+        dt: DType,
+        pad: f64,
+    ) -> Result<(String, usize)> {
+        let size = spatial_product(shape)?;
+        let flat = self.reshape_value(input.to_string(), vec![size])?;
+        let pad = self.float(dt, vec![1], vec![pad])?;
+        Ok((self.tmp(vec![flat, pad], Op::Concat { axis: 0 })?, size))
+    }
+    /// Grouped convolution lowered as one im2col gather and GEMM per group.
+    /// Windows are shared across all output channels of a group, rather than
+    /// materializing a separate product for every output channel.
+    pub(super) fn lower_conv(&mut self, mut n: Node, a: tg::ValueInfo) -> Result<()> {
+        Self::arity(&n, 2, 3)?;
+        let rank = a
+            .shape
+            .len()
+            .checked_sub(2)
+            .ok_or_else(|| invalid("Conv rank"))?;
+        let w = self.info(&n.inputs[1])?.clone();
+        if !a.dtype.is_float()
+            || w.dtype != a.dtype
+            || w.shape.len() != a.shape.len()
+            || !(1..=3).contains(&rank)
+        {
+            return Err(invalid("Conv rank/type"));
+        }
+        let groups = usize::try_from(Self::take_int(&mut n, "group", Some(1))?)
+            .map_err(|_| invalid("Conv group"))?;
+        let (batch, channels, outputs) = (a.shape[0], a.shape[1], w.shape[0]);
+        if groups == 0
+            || batch == 0
+            || channels == 0
+            || outputs == 0
+            || !channels.is_multiple_of(groups)
+            || !outputs.is_multiple_of(groups)
+            || w.shape[1] != channels / groups
+        {
+            return Err(invalid("Conv channel/group geometry"));
+        }
+        let kernel = ForwardWindows::vector(&mut n, "kernel_shape", w.shape[2..].to_vec(), rank)?;
+        if kernel != w.shape[2..] {
+            return Err(invalid("Conv kernel_shape mismatch"));
+        }
+        let g = ForwardWindows::parse(&mut n, &a.shape[2..], kernel, true, false)?;
+        Self::no_attrs(&n)?;
+        if let Some(bias) = Self::optional(&n, 2) {
+            let b = self.info(bias)?;
+            if b.dtype != a.dtype || b.shape != [outputs] {
+                return Err(invalid("Conv bias shape/type"));
+            }
+        }
+        let (spatial, positions, kernel_size) = (
+            spatial_product(&g.input)?,
+            spatial_product(&g.output)?,
+            spatial_product(&g.kernel)?,
+        );
+        let (cin, cout) = (channels / groups, outputs / groups);
+        let rows = spatial_product(&[batch, positions])?;
+        let columns = spatial_product(&[cin, kernel_size])?;
+        let samples = spatial_product(&[rows, columns])?;
+        self.window_index_budget(spatial_product(&[samples, groups])?)?;
+        let (flat, sentinel) = self.window_flat(&n.inputs[0], &a.shape, a.dtype, 0.)?;
+        let mut pieces = Vec::new();
+        for group in 0..groups {
+            let mut indices = Vec::new();
+            indices
+                .try_reserve_exact(samples)
+                .map_err(|_| invalid("Conv index allocation failed"))?;
+            for b in 0..batch {
+                for o in 0..positions {
+                    for c in 0..cin {
+                        let base = (b * channels + group * cin + c) * spatial;
+                        for k in 0..kernel_size {
+                            indices.push(g.sample(o, k).0.map_or(sentinel, |i| base + i) as i64);
+                        }
+                    }
+                }
+            }
+            let map = self.i64_constant(vec![rows, columns], indices)?;
+            let patches = self.tmp(vec![flat.clone(), map], Op::GatherAxis { axis: 0 })?;
+            let weight = self.tmp(
+                vec![n.inputs[1].clone()],
+                Op::Slice {
+                    axis: 0,
+                    start: group * cout,
+                    end: (group + 1) * cout,
+                    step: 1,
+                },
+            )?;
+            let weight = self.reshape_value(weight, vec![cout, columns])?;
+            let weight = self.tmp(vec![weight], Op::Permute { axes: vec![1, 0] })?;
+            let result = self.tmp(vec![patches, weight], Op::FloatMatmul)?;
+            let result = self.reshape_value(result, vec![batch, positions, cout])?;
+            pieces.push(self.tmp(
+                vec![result],
+                Op::Permute {
+                    axes: vec![0, 2, 1],
+                },
+            )?);
+        }
+        let out = if pieces.len() == 1 {
+            pieces.remove(0)
+        } else {
+            self.tmp(pieces, Op::Concat { axis: 1 })?
+        };
+        let shape = [vec![batch, outputs], g.output].concat();
+        let out = self.reshape_value(out, shape.clone())?;
+        if let Some(bias) = Self::optional(&n, 2) {
+            let mut bshape = vec![1; rank + 2];
+            bshape[1] = outputs;
+            let bias = self.reshape_value(bias.to_string(), bshape)?;
+            self.emit(
+                n.output,
+                vec![out, bias],
+                Op::FloatBinary { op: Binary::Add },
+            )?;
+        } else {
+            self.emit(n.output, vec![out], Op::Reshape { shape })?;
+        }
+        Ok(())
+    }
+
+    /// Native pooling including asymmetric padding, explicit divisors,
+    /// and row-major MaxPool argmax indices with stable first-winner ties.
+    pub(super) fn lower_pool(&mut self, mut n: Node, a: tg::ValueInfo) -> Result<()> {
+        Self::arity(&n, 1, 1)?;
+        let rank = a
+            .shape
+            .len()
+            .checked_sub(2)
+            .ok_or_else(|| invalid("Pool rank"))?;
+        if !a.dtype.is_float() || !(1..=3).contains(&rank) || a.shape.contains(&0) {
+            return Err(invalid("Pool rank/type/extent"));
+        }
+        let average = n.op.contains("Average");
+        let argmax = n.op == "MaxPool" && n.outputs.get(1).is_some_and(|id| !id.is_empty());
+        let global = n.op.starts_with("Global");
+        if global {
+            Self::no_attrs(&n)?;
+            self.emit(
+                n.output,
+                n.inputs,
+                Op::FloatReduceAxes {
+                    op: if average {
+                        FloatReduce::Mean
+                    } else {
+                        FloatReduce::Max
+                    },
+                    axes: (2..rank + 2).collect(),
+                    keepdim: true,
+                },
+            )?;
+            return Ok(());
+        }
+        let kernel = ForwardWindows::vector(&mut n, "kernel_shape", vec![], rank)?;
+        let ceil = Self::flag(&mut n, "ceil_mode", false)?;
+        let include_pad = if average {
+            Self::flag(&mut n, "count_include_pad", false)?
+        } else {
+            if Self::take_int(&mut n, "storage_order", Some(0))? != 0 {
+                return Err(invalid("MaxPool storage_order unsupported"));
+            }
+            false
+        };
+        let g = ForwardWindows::parse(
+            &mut n,
+            &a.shape[2..],
+            kernel,
+            !average || self.opset >= 19,
+            ceil,
+        )?;
+        Self::no_attrs(&n)?;
+        let (spatial, positions, terms) = (
+            spatial_product(&g.input)?,
+            spatial_product(&g.output)?,
+            spatial_product(&g.kernel)?,
+        );
+        let outer = spatial_product(&a.shape[..2])?;
+        let rows = spatial_product(&[outer, positions])?;
+        let samples = spatial_product(&[rows, terms])?;
+        self.window_index_budget(samples)?;
+        let (flat, sentinel) = self.window_flat(
+            &n.inputs[0],
+            &a.shape,
+            a.dtype,
+            if average { 0. } else { f64::NEG_INFINITY },
+        )?;
+        let mut indices = Vec::new();
+        indices
+            .try_reserve_exact(samples)
+            .map_err(|_| invalid("Pool window allocation failed"))?;
+        let mut denominators = Vec::new();
+        if average {
+            self.checked_vector(positions, a.dtype)?;
+            denominators
+                .try_reserve_exact(positions)
+                .map_err(|_| invalid("Pool divisor allocation failed"))?;
+        }
+        for f in 0..outer {
+            for o in 0..positions {
+                let mut denom = 0usize;
+                let mut present = false;
+                for k in 0..terms {
+                    let (idx, padded) = g.sample(o, k);
+                    present |= idx.is_some();
+                    indices.push(idx.map_or(sentinel, |i| f * spatial + i) as i64);
+                    denom += usize::from(if include_pad { padded } else { idx.is_some() });
+                }
+                if argmax && !present {
+                    return Err(invalid("MaxPool argmax window has no valid input"));
+                }
+                if average && f == 0 {
+                    if denom == 0 {
+                        return Err(invalid("AveragePool window has no divisor"));
+                    }
+                    denominators.push(denom as f64);
+                }
+            }
+        }
+        let map = self.i64_constant(vec![rows, terms], indices)?;
+        let windows = self.tmp(vec![flat, map.clone()], Op::GatherAxis { axis: 0 })?;
+        let out = self.tmp(
+            vec![windows.clone()],
+            Op::FloatReduceAxes {
+                op: if average {
+                    FloatReduce::Sum
+                } else {
+                    FloatReduce::Max
+                },
+                axes: vec![1],
+                keepdim: argmax,
+            },
+        )?;
+        let shape = [a.shape[..2].to_vec(), g.output].concat();
+        if argmax {
+            let end = self.i64_constant(vec![], vec![sentinel as i64])?;
+            let valid = self.cmp(map.clone(), end.clone(), Compare::Lt)?;
+            let winner = self.cmp(windows, out.clone(), Compare::Eq)?;
+            let eligible = self.logic(valid, winner, Logical::And)?;
+            let candidates = self.select(eligible, map, end)?;
+            let chosen = self.tmp(
+                vec![candidates],
+                Op::IntegerReduceAxes {
+                    op: IntegerReduce::Min,
+                    axes: vec![1],
+                    keepdim: false,
+                    overflow: Overflow::Checked,
+                },
+            )?;
+            self.emit(
+                n.outputs[1].clone(),
+                vec![chosen],
+                Op::Reshape {
+                    shape: shape.clone(),
+                },
+            )?;
+        }
+        let out = self.reshape_value(out, vec![outer, positions])?;
+        let out = if average {
+            let denom = self.float(a.dtype, vec![positions], denominators)?;
+            self.floating(out, denom, Binary::Div)?
+        } else {
+            out
+        };
+        self.emit(n.output, vec![out], Op::Reshape { shape })?;
+        Ok(())
+    }
+}
+
+impl Compiler<'_> {
+    /// Pad-13/18/19 with signed cropping, optional axis subset, and a runtime
+    /// constant fill. Geometry is specialized; all data movement is a native
+    /// gather, including exact I64 and bool values.
+    pub(super) fn lower_pad(&mut self, mut n: Node, a: tg::ValueInfo) -> Result<()> {
+        Self::arity(&n, 2, if self.opset >= 18 { 4 } else { 3 })?;
+        let mode = Self::string(&mut n, "mode", "constant")?;
+        if !matches!(mode.as_str(), "constant" | "reflect" | "edge" | "wrap")
+            || mode == "wrap" && self.opset < 19
+        {
+            return Err(invalid("unsupported Pad mode/version"));
+        }
+        Self::no_attrs(&n)?;
+        let rank = a.shape.len();
+        if rank == 0 || a.shape.contains(&0) {
+            return Err(invalid("Pad requires nonempty non-scalar input"));
+        }
+        let axes = if let Some(ids) = Self::optional(&n, 3) {
+            self.const_ints(ids)?
+                .into_iter()
+                .map(|axis| Self::axis(axis, rank))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            (0..rank).collect()
+        };
+        let specified = self.const_ints(&n.inputs[1])?;
+        if specified.len() != 2 * axes.len() {
+            return Err(invalid("Pad pads/axes length mismatch"));
+        }
+        let mut pads = vec![(0i64, 0i64); rank];
+        let mut seen = BTreeSet::new();
+        for (i, &axis) in axes.iter().enumerate() {
+            if !seen.insert(axis) {
+                return Err(invalid("duplicate Pad axis"));
+            }
+            pads[axis] = (specified[i], specified[i + axes.len()]);
+        }
+        let mut shape = Vec::with_capacity(rank);
+        let mut crop = Vec::with_capacity(rank);
+        for (axis, &(left, right)) in pads.iter().enumerate() {
+            let start = (-(left as i128)).max(0);
+            let end = a.shape[axis] as i128 - (-(right as i128)).max(0);
+            if end <= start {
+                return Err(invalid("Pad would crop away the entire axis"));
+            }
+            let len = end - start;
+            let positive_left = (left as i128).max(0);
+            let out = usize::try_from(len + positive_left + (right as i128).max(0))
+                .map_err(|_| invalid("Pad output extent overflow"))?;
+            count(out, self.l.max_elements, "Pad output axis")?;
+            shape.push(out);
+            crop.push((start, len, positive_left));
+        }
+        let elements = spatial_product(&shape)?;
+        self.window_index_budget(elements)?;
+        let size = spatial_product(&a.shape)?;
+        let mut flat = self.reshape_value(n.inputs[0].clone(), vec![size])?;
+        if mode == "constant" {
+            let fill = if let Some(id) = Self::optional(&n, 2) {
+                let info = self.info(id)?;
+                if info.dtype != a.dtype || !info.shape.is_empty() {
+                    return Err(invalid("Pad constant_value must match scalar data dtype"));
+                }
+                self.reshape_value(id.to_string(), vec![1])?
+            } else {
+                let zero = match a.dtype {
+                    DType::F32 => Data::F32(vec![FloatScalar::from_value(0.)]),
+                    DType::F64 => Data::F64(vec![FloatScalar::from_value(0.)]),
+                    DType::I32 => Data::I32(vec![0]),
+                    DType::I64 => Data::I64(vec![0]),
+                    DType::U8 => Data::U8(vec![0]),
+                    DType::Bool => Data::Bool(vec![false]),
+                };
+                self.literal(vec![1], zero)?
+            };
+            flat = self.tmp(vec![flat, fill], Op::Concat { axis: 0 })?;
+        } else if let Some(id) = Self::optional(&n, 2) {
+            // The value is unused outside constant mode, but must still be
+            // a well-typed scalar per the schema.
+            let info = self.info(id)?;
+            if info.dtype != a.dtype || !info.shape.is_empty() {
+                return Err(invalid("Pad unused constant_value dtype/shape"));
+            }
+        }
+        let mut map = Vec::new();
+        map.try_reserve_exact(elements)
+            .map_err(|_| invalid("Pad index allocation failed"))?;
+        for mut index in 0..elements {
+            let mut source = 0usize;
+            let mut step = 1usize;
+            let mut outside = false;
+            for axis in (0..rank).rev() {
+                let (start, len, before) = crop[axis];
+                let mut q = (index % shape[axis]) as i128 - before;
+                index /= shape[axis];
+                if q < 0 || q >= len {
+                    q = match mode.as_str() {
+                        "constant" => {
+                            outside = true;
+                            0
+                        }
+                        "edge" => q.clamp(0, len - 1),
+                        "wrap" => q.rem_euclid(len),
+                        "reflect" if len == 1 => 0,
+                        "reflect" => {
+                            let period = 2 * (len - 1);
+                            let z = q.rem_euclid(period);
+                            z.min(period - z)
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+                source += (start + q) as usize * step;
+                step *= a.shape[axis];
+            }
+            map.push(if outside { size } else { source } as i64);
+        }
+        let indices = self.i64_constant(shape.clone(), map)?;
+        self.emit(n.output, vec![flat, indices], Op::GatherAxis { axis: 0 })?;
+        Ok(())
+    }
+}
+
+impl Compiler<'_> {
+    /// Native channel-wise normalization, using two-pass population moments.
+    /// BatchNormalization-15 training outputs use the configured momentum;
+    /// inference reads supplied statistics without mutating them.
+    pub(super) fn lower_channel_norm(&mut self, mut n: Node, a: tg::ValueInfo) -> Result<()> {
+        let batch = n.op == "BatchNormalization";
+        Self::arity(&n, if batch { 5 } else { 3 }, if batch { 5 } else { 3 })?;
+        let rank = a.shape.len();
+        if !a.dtype.is_float() || rank < 2 || a.shape.contains(&0) || !batch && rank < 3 {
+            return Err(invalid("channel normalization rank/type"));
+        }
+        let epsilon = Self::real_attr(&mut n, "epsilon", 1e-5)?;
+        if epsilon < 0. {
+            return Err(invalid("negative normalization epsilon"));
+        }
+        let training = if batch && self.opset >= 14 {
+            Self::flag(&mut n, "training_mode", false)?
+        } else {
+            false
+        };
+        let momentum = if batch {
+            Self::real_attr(&mut n, "momentum", 0.9)?
+        } else {
+            0.
+        };
+        if !(0.0..=1.0).contains(&momentum) {
+            return Err(invalid("BatchNormalization momentum"));
+        }
+        if training && (self.opset < 15 || n.outputs.len() != 3)
+            || !training && n.outputs.len() != 1
+        {
+            return Err(invalid("normalization output count or training opset"));
+        }
+        Self::no_attrs(&n)?;
+        let channels = a.shape[1];
+        let mut cshape = vec![1; rank];
+        cshape[1] = channels;
+        for id in &n.inputs[1..] {
+            let v = self.info(id)?;
+            if v.dtype != a.dtype || v.shape != [channels] {
+                return Err(invalid("normalization channel parameter shape/type"));
+            }
+        }
+        let x = n.inputs[0].clone();
+        let scale = self.reshape_value(n.inputs[1].clone(), cshape.clone())?;
+        let bias = self.reshape_value(n.inputs[2].clone(), cshape.clone())?;
+        let (center, var, new_mean) = if batch && !training {
+            let mean = self.reshape_value(n.inputs[3].clone(), cshape.clone())?;
+            let var = self.reshape_value(n.inputs[4].clone(), cshape.clone())?;
+            (self.floating(x, mean, Binary::Sub)?, var, None)
+        } else {
+            let axes: Vec<_> = if batch {
+                (0..rank).filter(|&v| v != 1).collect()
+            } else {
+                (2..rank).collect()
+            };
+            let mean = self.tmp(
+                vec![x.clone()],
+                Op::FloatReduceAxes {
+                    op: FloatReduce::Mean,
+                    axes: axes.clone(),
+                    keepdim: true,
+                },
+            )?;
+            let centered = self.floating(x, mean.clone(), Binary::Sub)?;
+            let squared = self.floating(centered.clone(), centered.clone(), Binary::Mul)?;
+            let var = self.tmp(
+                vec![squared],
+                Op::FloatReduceAxes {
+                    op: FloatReduce::Mean,
+                    axes,
+                    keepdim: true,
+                },
+            )?;
+            (centered, var, Some(mean))
+        };
+        if training {
+            let mean = self.reshape_value(
+                new_mean.ok_or_else(|| invalid("missing training mean"))?,
+                vec![channels],
+            )?;
+            let variance = self.reshape_value(var.clone(), vec![channels])?;
+            let old = self.scalar(a.dtype, momentum)?;
+            let new = self.scalar(a.dtype, 1. - momentum)?;
+            for (output, current, prior) in [
+                (n.outputs[1].clone(), mean, n.inputs[3].clone()),
+                (n.outputs[2].clone(), variance, n.inputs[4].clone()),
+            ] {
+                let previous = self.floating(prior, old.clone(), Binary::Mul)?;
+                let current = self.floating(current, new.clone(), Binary::Mul)?;
+                self.emit(
+                    output,
+                    vec![previous, current],
+                    Op::FloatBinary { op: Binary::Add },
+                )?;
+            }
+        }
+        let eps = self.scalar(a.dtype, epsilon)?;
+        let stabilized = self.floating(var, eps, Binary::Add)?;
+        let denom = self.tmp(
+            vec![stabilized],
+            Op::FloatUnary {
+                op: tg::FloatUnary::Sqrt,
+            },
+        )?;
+        let norm = self.floating(center, denom, Binary::Div)?;
+        let scaled = self.floating(norm, scale, Binary::Mul)?;
+        self.emit(
+            n.output,
+            vec![scaled, bias],
+            Op::FloatBinary { op: Binary::Add },
+        )?;
         Ok(())
     }
 }

@@ -4,6 +4,8 @@ pub mod advanced;
 pub mod bert;
 mod execution;
 pub mod hybrid;
+#[cfg(feature = "vulkan-model")]
+pub mod layer_offload;
 mod load;
 pub mod mla;
 pub mod native_prompt;
@@ -16,7 +18,10 @@ pub mod t5;
 pub mod vulkan_adapter;
 #[cfg(feature = "vulkan-model")]
 pub mod vulkan_model;
-pub use execution::{BatchLimits, BatchOutput, BatchStats, ContextShiftReport, Session};
+pub use execution::{
+    BatchLimits, BatchOutput, BatchStats, ContextShiftReport, LayerPrefillOptions,
+    LayerPrefillOutput, Session,
+};
 pub use load::{
     load, load_allow_text_metadata, load_gemma, load_llama, load_llama_safetensors, load_qwen2,
     load_qwen3, load_shards, Limits, Model, StandardFamily, WeightReport,

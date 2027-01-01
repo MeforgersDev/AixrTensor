@@ -60,8 +60,8 @@ mod packed_optimizer;
 mod spatial_window;
 pub use ggml_gpu::{GgmlWorkLimit, GpuGgmlMatrix};
 pub use packed_kv::{
-    validate_packed_kv_bytes, GpuPackedKv, GpuPagedPackedKv, PackedKvFormat,
-    PackedPageAttentionReport,
+    validate_packed_kv_bytes, GpuPackedKv, GpuPagedPackedKv, PackedArenaAttentionReport,
+    PackedArenaPage, PackedArenaStats, PackedKvArena, PackedKvFormat, PackedPageAttentionReport,
 };
 pub use packed_optimizer::{PackedGpuAlgorithm, PackedGpuOptimizer, PackedGpuSlot, PackedGpuStep};
 pub use spatial_window::*;
@@ -89,9 +89,9 @@ pub use typed_async_native::{
     SignedFenceStatus, SignedFenceValues,
 };
 pub use typed_gpu::{
-    ArgsortPlan, ArgsortResult, GpuTypedTensor, GpuTypedView, IndirectPrefixResult,
-    TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLayout, TypedLogical,
-    TypedMatmulAccumulator, TypedMatmulAlgorithm, TypedOverflow, TypedPackedStrategy,
+    ArgsortPlan, ArgsortResult, F32FusionOp, GpuTypedTensor, GpuTypedView, IndirectPrefixResult,
+    TopKPlan, TopKResult, TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLayout,
+    TypedLogical, TypedMatmulAccumulator, TypedMatmulAlgorithm, TypedOverflow, TypedPackedStrategy,
     TypedReduction, TypedReductionAlgorithm, TypedReductionLimits, TypedReductionPreference,
     TypedReuse, TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor,
 };

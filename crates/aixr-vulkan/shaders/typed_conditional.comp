@@ -1,0 +1,80 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Compare IEEE bit representations without floating arithmetic (including
+// NaNs, signed zero, subnormals). Select and concatenate copy exact bits.
+#include "typed_word_arithmetic.glsl"
+#include "typed_small_storage.glsl"
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X {uint words[];} x;
+layout(set=0,binding=1,std430) readonly buffer Y {uint words[];} y;
+layout(set=0,binding=2,std430) buffer Z {uint words[];} z;
+layout(set=0,binding=3,std430) buffer Status {uint flags;} status;
+layout(set=0,binding=4,std430) readonly buffer Params {uint words[];} p;
+layout(set=0,binding=5,std430) readonly buffer C {uint words[];} c;
+bool wide(uint dt){return dt==3u||dt==4u||dt==6u;}
+uvec2 read_x(uint i,uint dt){
+    return wide(dt)?uvec2(x.words[2u*i],x.words[2u*i+1u]):uvec2(lane_read(x.words[i/scalar_lanes(dt)],i,dt),0u);
+}
+uvec2 read_y(uint i,uint dt){
+    return wide(dt)?uvec2(y.words[2u*i],y.words[2u*i+1u]):uvec2(lane_read(y.words[i/scalar_lanes(dt)],i,dt),0u);
+}
+void store_value(uint i,uvec2 v,uint dt){
+    if(wide(dt)){z.words[2u*i]=v.x;z.words[2u*i+1u]=v.y;return;}
+    uint n=scalar_lanes(dt);
+    if(n==1u)z.words[i]=v.x;
+    else atomicOr(z.words[i/n],(v.x&scalar_mask(dt))<<lane_shift(i,dt));
+}
+bool is_nan(uvec2 v,uint dt){
+    if(dt==5u)return (v.x&0x7fffffffu)>0x7f800000u;
+    uint hi=v.y&0x7fffffffu;
+    return hi>0x7ff00000u||(hi==0x7ff00000u&&v.x!=0u);
+}
+bool is_zero(uvec2 v,uint dt){
+    return dt==5u?(v.x&0x7fffffffu)==0u:((v.y&0x7fffffffu)==0u&&v.x==0u);
+}
+bool unsigned_lt(uvec2 a,uvec2 b){
+    return a.y<b.y||(a.y==b.y&&a.x<b.x);
+}
+bool ieee_compare(uint op,uvec2 a,uvec2 b,uint dt){
+    if(is_nan(a,dt)||is_nan(b,dt))return op==10u;
+    bool eq=all(equal(a,b))||(is_zero(a,dt)&&is_zero(b,dt));
+    bool sa=((dt==5u?a.x:a.y)&0x80000000u)!=0u;
+    bool sb=((dt==5u?b.x:b.y)&0x80000000u)!=0u;
+    bool lt=!eq&&(sa!=sb?sa:(sa?unsigned_lt(b,a):unsigned_lt(a,b)));
+    switch(op){
+        case 9u:return eq;
+        case 10u:return !eq;
+        case 11u:return lt;
+        case 12u:return lt||eq;
+        case 13u:return !lt&&!eq;
+        case 14u:return !lt;
+    }
+    return false;
+}
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=p.words[0])return;
+    uint op=p.words[1],dt=p.words[3],rank=p.words[4];
+    uint ai=0u,bi=0u,ci=0u,pos=i;
+    if(op==1u){
+        // Packed row-major concatenate, two checked operands.
+        uint left=p.words[5],right=p.words[6],inner=p.words[7],width=left+right;
+        uint row=i/(width*inner),axis=(i/inner)%width,tail=i%inner;
+        uvec2 v=axis<left?read_x((row*left+axis)*inner+tail,dt):
+            read_y((row*right+axis-left)*inner+tail,dt);
+        store_value(i,v,dt);return;
+    }
+    for(uint k=0u;k<rank;k++){
+        uint base=5u+4u*k,dim=p.words[base],coord=pos%dim;
+        pos/=dim;
+        ai+=coord*p.words[base+1u];
+        bi+=coord*p.words[base+2u];
+        ci+=coord*p.words[base+3u];
+    }
+    if(op==0u){
+        bool select_x=((c.words[ci/4u]>>((ci%4u)*8u))&255u)!=0u;
+        store_value(i,select_x?read_x(ai,dt):read_y(bi,dt),dt);
+    }else{
+        store_value(i,uvec2(uint(ieee_compare(op,read_x(ai,dt),read_y(bi,dt),dt)),0u),2u);
+    }
+}

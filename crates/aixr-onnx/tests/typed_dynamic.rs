@@ -3671,8 +3671,9 @@ fn w22_native_software_vulkan_resize_nearest_and_split() {
     }
     cases += 1;
     dispatches += report.stats.dispatches;
-    // Linear lowering includes strict-unsupported Select and floating compare.
-    // Refuse the entire graph before uploading/dispatching any prefix.
+    // Linear lowering now uses native Select and floating comparison.
+    // Check the original geometry against both ORT and an independent
+    // half-pixel interpolation oracle, including clamped border samples.
     let model = w22_model(
         vec![
             w22_decl(11, "X", tg::DType::F32, &[3, 4]),
@@ -3691,12 +3692,63 @@ fn w22_native_software_vulkan_resize_nearest_and_split() {
         .unwrap()
         .specialize(&input, &BTreeMap::new())
         .unwrap();
+    let expected = reference_case(&driver, &model, &bytes);
+    let report = tg::execute_vulkan(&graph, &input, &limits, &gpu, 1 << 20).unwrap();
+    assert!(!report.fallback_used && report.stats.dispatches > 0);
+    let got = match &report.outputs["Y"].data {
+        tg::Data::F32(v) => v.iter().map(|x| x.value()).collect::<Vec<_>>(),
+        _ => panic!("native dtype"),
+    };
+    let ort = w22_values(&expected["Y"]);
+    assert_eq!(got.len(), 35);
+    assert_eq!(ort.len(), got.len());
+    for (index, (&actual, &reference)) in got.iter().zip(&ort).enumerate() {
+        let y = (((index / 7) as f64 + 0.5) * 3.0 / 5.0 - 0.5).clamp(0.0, 2.0);
+        let x = (((index % 7) as f64 + 0.5) * 4.0 / 7.0 - 0.5).clamp(0.0, 3.0);
+        // X[r,c] = 4*r+c, so bilinear interpolation has this closed form.
+        let analytic = 4.0 * y + x;
+        assert!(
+            (actual - analytic).abs() <= 2e-6,
+            "index {index}: {actual} vs {analytic}"
+        );
+        assert!(
+            (actual - reference).abs() <= 2e-6,
+            "index {index}: {actual} vs ORT {reference}"
+        );
+    }
+    dispatches += report.stats.dispatches;
+    // Preserve the preflight guarantee for a genuinely unsupported graph.
+    // F64 Sin has a CPU and ORT implementation but no native double kernel.
+    let shape = [2, 3];
+    let dtype = tg::DType::F64;
+    let fixture = w22_model(
+        vec![
+            w22_decl(11, "A", dtype, &shape),
+            node("Add", &["A", "A"], "prefix", vec![]),
+            node("Sin", &["prefix"], "Y", vec![]),
+            w22_decl(12, "Y", dtype, &shape),
+        ],
+        13,
+    );
+    let sin_input = tg::TensorSet::from([(
+        "A".into(),
+        tg::Literal {
+            shape: shape.to_vec(),
+            data: tg::Data::F64(vec![tg::FloatScalar::from_value(0.0); 6]),
+        },
+    )]);
+    let binaries =
+        tg::BinaryTensorSet::from([("A".into(), tensor_nums(dtype, shape.to_vec(), &[0; 6]))]);
+    let sin_graph = import_typed(&fixture, &limits)
+        .unwrap()
+        .specialize(&sin_input, &BTreeMap::new())
+        .unwrap();
+    let cpu = tg::execute_binary(&sin_graph, &binaries, &limits).unwrap();
+    assert_eq!(cpu["Y"], reference_case(&driver, &fixture, &binaries)["Y"]);
     let before = gpu.stats();
-    assert!(tg::execute_vulkan(&graph, &input, &limits, &gpu, 1 << 20).is_err());
-    let after = gpu.stats();
-    assert_eq!(before.dispatches, after.dispatches);
-    assert_eq!(before.tensor_upload_bytes, after.tensor_upload_bytes);
-    println!("W22 native software Vulkan {cases} same-file ORT cases {scalars} exact values, {dispatches} dispatches; unsupported linear rejected before traffic");
+    assert!(tg::execute_vulkan(&sin_graph, &sin_input, &limits, &gpu, 1 << 20).is_err());
+    assert_eq!(before, gpu.stats());
+    println!("Native software Vulkan {cases} nearest/split ORT cases {scalars} exact values, 35 independent linear/ORT values, {dispatches} dispatches; F64 Sin rejected before traffic");
 }
 
 #[test]
@@ -5435,4 +5487,1534 @@ fn w25_shape_slice_and_reshape_allowzero_versions() {
         }
     }
     println!("W25 Shape15 and Reshape14 17 cases {count} exact shape scalars");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan device"]
+fn native_topk_vulkan_paired_dynamic_k() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let dev = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu =
+        VulkanBackend::new_expected_uuid(dev.index, dev.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let shape = [2, 5, 3];
+    let limits = tg::Limits::default();
+    let mut cases = 0;
+    let mut scalars = 0;
+    for dtype in [
+        tg::DType::F32,
+        tg::DType::F64,
+        tg::DType::I32,
+        tg::DType::I64,
+        tg::DType::U8,
+    ] {
+        for axis in 0..shape.len() {
+            for largest in [false, true] {
+                let mut output_shape: Vec<_> = shape.iter().map(|&d| D::N(d as i64)).collect();
+                output_shape[axis] = D::S("K");
+                let m = w22_model(
+                    vec![
+                        w22_decl(11, "X", dtype, &shape),
+                        w22_decl(11, "K", tg::DType::I64, &[1]),
+                        w22_multi(
+                            "TopK",
+                            &["X", "K"],
+                            &["V", "I"],
+                            vec![
+                                attr("axis", axis as i64 - shape.len() as i64),
+                                attr("largest", i64::from(largest)),
+                                attr("sorted", 0),
+                            ],
+                        ),
+                        value(12, "V", onnx_type(dtype), &output_shape),
+                        value(12, "I", 7, &output_shape),
+                    ],
+                    13,
+                );
+                let model = import_typed(&m, &limits).unwrap();
+                let data = (0..30)
+                    .map(|i| match dtype {
+                        tg::DType::I64 => i64::MIN + (i * 7 % 11),
+                        tg::DType::I32 => i64::from(i32::MAX) - (i * 7 % 11),
+                        _ => i * 7 % 11,
+                    })
+                    .collect::<Vec<_>>();
+                fn literal(dt: tg::DType, shape: Vec<usize>, v: &[i64]) -> tg::Literal {
+                    let data = match dt {
+                        tg::DType::F32 => tg::Data::F32(
+                            v.iter()
+                                .map(|&x| tg::FloatScalar::from_value(x as f64))
+                                .collect(),
+                        ),
+                        tg::DType::F64 => tg::Data::F64(
+                            v.iter()
+                                .map(|&x| tg::FloatScalar::from_value(x as f64))
+                                .collect(),
+                        ),
+                        tg::DType::I32 => tg::Data::I32(v.iter().map(|&x| x as i32).collect()),
+                        tg::DType::I64 => tg::Data::I64(v.to_vec()),
+                        tg::DType::U8 => tg::Data::U8(v.iter().map(|&x| x as u8).collect()),
+                        _ => unreachable!(),
+                    };
+                    tg::Literal { shape, data }
+                }
+                for k in [1, shape[axis]] {
+                    let inputs = tg::TensorSet::from([
+                        ("X".into(), literal(dtype, shape.to_vec(), &data)),
+                        ("K".into(), literal(tg::DType::I64, vec![1], &[k as i64])),
+                    ]);
+                    let before = gpu.stats();
+                    let got = model
+                        .run_topk_vulkan(&inputs, &BTreeMap::new(), &gpu, 1024)
+                        .unwrap();
+                    assert!(gpu.stats().dispatches > before.dispatches);
+                    let (vals, ids) = w22_topk_oracle(&shape, axis, k, &data, largest);
+                    let mut out = shape.to_vec();
+                    out[axis] = k;
+                    assert_eq!(
+                        serde_json::to_value(&got["V"]).unwrap(),
+                        serde_json::to_value(literal(dtype, out.clone(), &vals)).unwrap()
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&got["I"]).unwrap(),
+                        serde_json::to_value(literal(tg::DType::I64, out, &ids)).unwrap()
+                    );
+                    let before = gpu.stats();
+                    assert!(model
+                        .run_topk_vulkan(&inputs, &BTreeMap::new(), &gpu, 0)
+                        .is_err());
+                    assert_eq!(gpu.stats(), before);
+                    cases += 1;
+                    scalars += vals.len() + ids.len();
+                }
+            }
+        }
+    }
+    println!("Native ONNX TopK {cases} models and K variants, {scalars} paired exact independent scalars.");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan backend"]
+fn native_compiled_einsum_graph_contractions() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let dev = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu =
+        VulkanBackend::new_expected_uuid(dev.index, dev.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let fixtures = [
+        (
+            "...i,...i->...",
+            vec![vec![2, 1, 3], vec![1, 2, 3]],
+            vec![vec![1., 2., 3., 4., 5., 6.], vec![2., 3., 4., 3., 4., 5.]],
+            vec![2, 2],
+            vec![20., 26., 47., 62.],
+            true,
+        ),
+        (
+            "ij,jk->ki",
+            vec![vec![2, 3], vec![3, 2]],
+            vec![vec![1., 2., 3., 4., 5., 6.], vec![1., 2., 3., 4., 5., 6.]],
+            vec![2, 2],
+            vec![22., 49., 28., 64.],
+            true,
+        ),
+        (
+            "ij,j,k->ik",
+            vec![vec![2, 2], vec![2], vec![3]],
+            vec![vec![1., 2., 3., 4.], vec![5., 6.], vec![2., 4., 6.]],
+            vec![2, 3],
+            vec![34., 68., 102., 78., 156., 234.],
+            false,
+        ),
+        (
+            "ii->i",
+            vec![vec![3, 3]],
+            vec![vec![1., 2., 3., 4., 5., 6., 7., 8., 9.]],
+            vec![3],
+            vec![1., 5., 9.],
+            false,
+        ),
+    ];
+    for dt in [tg::DType::F32, tg::DType::F64] {
+        for (eq, shapes, data, out, want, gemm) in &fixtures {
+            let names = ["A", "B", "C"];
+            let mut fields = shapes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| w22_decl(11, names[i], dt, s))
+                .collect::<Vec<_>>();
+            fields.push(node(
+                "Einsum",
+                &names[..shapes.len()],
+                "Y",
+                vec![w22_str_attr("equation", eq)],
+            ));
+            fields.push(w22_decl(12, "Y", dt, out));
+            let m = w22_model(fields, 13);
+            let parsed = import_typed(&m, &tg::Limits::default()).unwrap();
+            let input =
+                tg::TensorSet::from_iter(shapes.iter().zip(data).enumerate().map(|(i, (s, d))| {
+                    let values = d.iter().map(|&x| tg::FloatScalar::from_value(x)).collect();
+                    (
+                        names[i].into(),
+                        tg::Literal {
+                            shape: s.clone(),
+                            data: if dt == tg::DType::F32 {
+                                tg::Data::F32(values)
+                            } else {
+                                tg::Data::F64(values)
+                            },
+                        },
+                    )
+                }));
+            let graph = parsed.specialize(&input, &BTreeMap::new()).unwrap();
+            if *gemm {
+                assert!(graph
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.op, tg::Op::FloatMatmul)));
+                assert!(!graph
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.op, tg::Op::GatherAxis { .. })));
+            }
+            let r = parsed
+                .run_vulkan_graph(&input, &BTreeMap::new(), &gpu, 1 << 22)
+                .unwrap();
+            assert!(!r.fallback_used);
+            assert!(r.stats.dispatches > 0);
+            assert_eq!(r.outputs["Y"].shape, *out);
+            let actual = match &r.outputs["Y"].data {
+                tg::Data::F32(v) | tg::Data::F64(v) => {
+                    v.iter().map(|x| x.value()).collect::<Vec<_>>()
+                }
+                _ => panic!(),
+            };
+            assert_eq!(&actual, want, "{eq}");
+        }
+    }
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan backend"]
+fn native_compiled_resize_and_recurrent_graphs() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let d = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let mut cases = 0;
+    let mut values = 0;
+    let mut max = 0.0f64;
+    for dt in [tg::DType::F32, tg::DType::F64] {
+        let literal = |shape: &[usize], v: &[f64]| {
+            let data = v.iter().map(|&x| tg::FloatScalar::from_value(x)).collect();
+            tg::Literal {
+                shape: shape.to_vec(),
+                data: if dt == tg::DType::F32 {
+                    tg::Data::F32(data)
+                } else {
+                    tg::Data::F64(data)
+                },
+            }
+        };
+        let compare = |actual: &tg::Literal, want: &[f64]| {
+            let got = match &actual.data {
+                tg::Data::F32(v) | tg::Data::F64(v) => {
+                    v.iter().map(|s| s.value()).collect::<Vec<_>>()
+                }
+                _ => panic!("expected floating output"),
+            };
+            assert_eq!(got.len(), want.len());
+            got.iter()
+                .zip(want)
+                .map(|(a, b)| {
+                    let e = (a - b).abs();
+                    assert!(
+                        e < if dt == tg::DType::F32 { 2e-5 } else { 1e-10 },
+                        "{a} != {b}"
+                    );
+                    e
+                })
+                .fold(0.0, f64::max)
+        };
+        for old in [7usize, 13] {
+            for new in [3usize, 5, 17] {
+                for mode in ["linear", "cubic"] {
+                    for exclude in [false, true] {
+                        let s = new as f64 / old as f64;
+                        let filter = s.min(1.);
+                        let data = (0..old)
+                            .map(|i| ((i * 13) % 17) as f64 / 7. - 1.)
+                            .collect::<Vec<_>>();
+                        let model = w22_model(
+                            vec![
+                                w22_decl(11, "X", dt, &[old]),
+                                c64("sizes", &[new as i64]),
+                                node(
+                                    "Resize",
+                                    &["X", "", "", "sizes"],
+                                    "Y",
+                                    vec![
+                                        w22_str_attr("mode", mode),
+                                        attr("antialias", 1),
+                                        attr("exclude_outside", i64::from(exclude)),
+                                    ],
+                                ),
+                                w22_decl(12, "Y", dt, &[new]),
+                            ],
+                            18,
+                        );
+                        let input = tg::TensorSet::from([("X".into(), literal(&[old], &data))]);
+                        let graph = import_typed(&model, &tg::Limits::default()).unwrap();
+                        let got = graph
+                            .run_vulkan_graph(&input, &BTreeMap::new(), &gpu, 1 << 24)
+                            .unwrap();
+                        assert!(!got.fallback_used && got.stats.dispatches > 0);
+                        let want = (0..new)
+                            .map(|i| {
+                                let x = (i as f64 + 0.5) / s - 0.5;
+                                let radius = (2. / filter).ceil() as i64;
+                                let mut sum = 0.;
+                                let mut norm = 0.;
+                                for p in (x.floor() as i64 - radius)..=(x.ceil() as i64 + radius) {
+                                    if exclude && (p < 0 || p >= old as i64) {
+                                        continue;
+                                    }
+                                    let z = (x - p as f64).abs() * filter;
+                                    let w = if mode == "linear" {
+                                        (1. - z).max(0.)
+                                    } else {
+                                        w22_cubic_kernel(z, -0.75)
+                                    };
+                                    sum += w * data[p.clamp(0, old as i64 - 1) as usize];
+                                    norm += w;
+                                }
+                                sum / norm
+                            })
+                            .collect::<Vec<_>>();
+                        max = max.max(compare(&got.outputs["Y"], &want));
+                        cases += 1;
+                        values += new;
+                    }
+                }
+            }
+        }
+        for op in ["GRU", "LSTM"] {
+            for seq in [1usize, 3, 5] {
+                let gate = if op == "GRU" { 3 } else { 4 };
+                let x = (0..seq).map(|i| i as f64 / 3. - 0.4).collect::<Vec<_>>();
+                let w = [0.4, -0.3, 0.5, -0.2];
+                let r = [0.3, 0.2, -0.4, 0.1];
+                let model = w22_model(
+                    vec![
+                        w22_decl(11, "X", dt, &[seq, 1, 1]),
+                        w22_decl(11, "W", dt, &[1, gate, 1]),
+                        w22_decl(11, "R", dt, &[1, gate, 1]),
+                        node(op, &["X", "W", "R"], "Y", vec![attr("hidden_size", 1)]),
+                        w22_decl(12, "Y", dt, &[seq, 1, 1, 1]),
+                    ],
+                    14,
+                );
+                let feed = tg::TensorSet::from([
+                    ("X".into(), literal(&[seq, 1, 1], &x)),
+                    ("W".into(), literal(&[1, gate, 1], &w[..gate])),
+                    ("R".into(), literal(&[1, gate, 1], &r[..gate])),
+                ]);
+                let g = import_typed(&model, &tg::Limits::default()).unwrap();
+                let got = g
+                    .run_vulkan_graph(&feed, &BTreeMap::new(), &gpu, 1 << 24)
+                    .unwrap();
+                assert!(!got.fallback_used && got.stats.dispatches > 0);
+                let (mut h, mut c) = (0., 0.);
+                let mut want = vec![];
+                for v in x {
+                    if op == "GRU" {
+                        let z = w23_sigmoid(v * w[0] + h * r[0]);
+                        let reset = w23_sigmoid(v * w[1] + h * r[1]);
+                        let candidate = (v * w[2] + reset * h * r[2]).tanh();
+                        h = (1. - z) * candidate + z * h;
+                    } else {
+                        let i = w23_sigmoid(v * w[0] + h * r[0]);
+                        let o = w23_sigmoid(v * w[1] + h * r[1]);
+                        let f = w23_sigmoid(v * w[2] + h * r[2]);
+                        c = f * c + i * (v * w[3] + h * r[3]).tanh();
+                        h = o * c.tanh();
+                    }
+                    want.push(h);
+                }
+                max = max.max(compare(&got.outputs["Y"], &want));
+                cases += 1;
+                values += seq;
+            }
+        }
+    }
+    println!("Compiled GPU antialias Resize and recurrent graphs: {cases} cases, {values} independent values, max {max:e}");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual native software Vulkan"]
+fn native_resident_nested_control_flow_no_carry_readback() {
+    use aixr_vulkan::{
+        enumerate_devices, AdapterKind, AdapterPolicy, TypedHostData as H, TypedValues,
+        VulkanBackend,
+    };
+    use tg::resident::ResidentSet;
+    let d = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let l = tg::Limits::default();
+    let region = aixr_onnx::RegionLimits {
+        max_loop_iterations: 16,
+        ..Default::default()
+    };
+    let m = aixr_onnx::import_control(&control_fixture(false), &l, region).unwrap();
+    let upload = |take: bool, choose: bool, cond: bool, trip: i64, lim: i64| -> ResidentSet {
+        ResidentSet::from([
+            (
+                "Take".into(),
+                gpu.upload_typed(H::Bool(&[take]), &[]).unwrap(),
+            ),
+            (
+                "Choose".into(),
+                gpu.upload_typed(H::Bool(&[choose]), &[]).unwrap(),
+            ),
+            (
+                "Cond".into(),
+                gpu.upload_typed(H::Bool(&[cond]), &[]).unwrap(),
+            ),
+            (
+                "Trip".into(),
+                gpu.upload_typed(H::I64(&[trip]), &[]).unwrap(),
+            ),
+            (
+                "Limit".into(),
+                gpu.upload_typed(H::I64(&[lim]), &[]).unwrap(),
+            ),
+            (
+                "Start".into(),
+                gpu.upload_typed(H::I64(&[9_007_199_254_740_993, -13]), &[2])
+                    .unwrap(),
+            ),
+        ])
+    };
+    let mut cases = 0;
+    let mut scalar_results = 0;
+    for choose in [false, true] {
+        for cond in [false, true] {
+            for trip in [0i64, 1, 4, 8] {
+                for lim in [-1i64, 1, 5] {
+                    let input = upload(true, choose, cond, trip, lim);
+                    let before = gpu.stats();
+                    let out = m
+                        .run_vulkan_resident(&input, &gpu, 1 << 24, &tg::CancellationToken::new())
+                        .unwrap();
+                    let after = gpu.stats();
+                    let rounds = if cond { trip.min((lim + 1).max(1)) } else { 0 };
+                    let sign = if choose { 1 } else { -1 };
+                    let want = vec![
+                        9_007_199_254_740_993 + rounds * 3 * sign,
+                        -13 + rounds * 7 * sign,
+                    ];
+                    assert_eq!(out.trace.loop_iterations, rounds as u64);
+                    // Only explicit scalar control and checked integer status
+                    // readbacks occurred; no final or carried tensor download.
+                    assert_eq!(out.control_readback_bytes, 16 + 8 * rounds as u64);
+                    assert_eq!(out.iteration_index_upload_bytes, 8 * rounds as u64);
+                    assert_eq!(
+                        after.download_bytes - before.download_bytes,
+                        out.control_readback_bytes + after.validation_download_bytes
+                            - before.validation_download_bytes
+                    );
+                    assert_eq!(
+                        gpu.download_typed(&out.outputs["final"]).unwrap(),
+                        TypedValues::I64(want)
+                    );
+                    cases += 1;
+                    scalar_results += 2;
+                }
+            }
+        }
+    }
+    for (take, trip) in [(false, 2), (true, 17), (true, -1)] {
+        let input = upload(take, true, true, trip, 2);
+        assert!(m
+            .run_vulkan_resident(&input, &gpu, 1 << 24, &tg::CancellationToken::new())
+            .is_err());
+    }
+    let wrong = aixr_onnx::import_control(&control_fixture(true), &l, region).unwrap();
+    let inputs = upload(true, true, true, 1, 1);
+    let before = gpu.stats();
+    assert!(wrong
+        .run_vulkan_resident(&inputs, &gpu, 1 << 24, &tg::CancellationToken::new())
+        .is_err());
+    assert_eq!(gpu.stats(), before);
+    assert!(m
+        .run_vulkan_resident(&inputs, &gpu, 1, &tg::CancellationToken::new())
+        .is_err());
+    assert_eq!(gpu.stats(), before);
+    let cancel = tg::CancellationToken::new();
+    cancel.cancel();
+    assert!(m
+        .run_vulkan_resident(&inputs, &gpu, 1 << 24, &cancel)
+        .is_err());
+    assert_eq!(gpu.stats(), before);
+    println!("Native nested GPU control {cases} independent dynamic paths, {scalar_results} exact >2^53 integer carry values, only scalar control and status readback.");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan backend"]
+fn onnx_compiled_fusion_and_float_resident_loop() {
+    use aixr_vulkan::{
+        enumerate_devices, AdapterKind, AdapterPolicy, TypedHostData as H, TypedValues,
+        VulkanBackend,
+    };
+    use tg::resident::ResidentSet;
+    let d = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let dt = tg::DType::F32;
+    let l = tg::Limits::default();
+    let literal = |shape: &[usize], values: &[f64]| tg::Literal {
+        shape: shape.to_vec(),
+        data: tg::Data::F32(
+            values
+                .iter()
+                .map(|&x| tg::FloatScalar::from_value(x))
+                .collect(),
+        ),
+    };
+    let m = w22_model(
+        vec![
+            w22_decl(11, "X", dt, &[3, 17]),
+            w22_decl(11, "Y", dt, &[1, 17]),
+            node("Add", &["X", "Y"], "A", vec![]),
+            node("Tanh", &["A"], "B", vec![]),
+            node("Mul", &["B", "X"], "C", vec![]),
+            node("Sigmoid", &["C"], "O", vec![]),
+            w22_decl(12, "O", dt, &[3, 17]),
+        ],
+        13,
+    );
+    let inputs = tg::TensorSet::from([
+        (
+            "X".into(),
+            literal(
+                &[3, 17],
+                &(0..51).map(|i| i as f64 / 16. - 1.).collect::<Vec<_>>(),
+            ),
+        ),
+        (
+            "Y".into(),
+            literal(
+                &[1, 17],
+                &(0..17).map(|i| i as f64 / 8. - 1.).collect::<Vec<_>>(),
+            ),
+        ),
+    ]);
+    let g = import_typed(&m, &l).unwrap();
+    let normal = g
+        .run_vulkan_graph(&inputs, &BTreeMap::new(), &gpu, 1 << 24)
+        .unwrap();
+    let (fused, trace) = g
+        .run_vulkan_graph_fused(
+            &inputs,
+            &BTreeMap::new(),
+            &gpu,
+            1 << 24,
+            &tg::CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(trace.fused_nodes, 4);
+    assert_eq!(fused.stats.dispatches, 1);
+    assert!(normal.stats.dispatches > fused.stats.dispatches);
+    assert_eq!(
+        serde_json::to_value(&normal.outputs).unwrap(),
+        serde_json::to_value(&fused.outputs).unwrap()
+    );
+    let n = 17usize;
+    let body = vec![
+        w22_decl(11, "iter", tg::DType::I64, &[]),
+        w22_decl(11, "keep", tg::DType::Bool, &[]),
+        w22_decl(11, "state", dt, &[n]),
+        node("Mul", &["state", "decay"], "scaled", vec![]),
+        node("Add", &["scaled", "offset"], "next", vec![]),
+        node("Less", &["iter", "limit"], "again", vec![]),
+        w22_decl(12, "again", tg::DType::Bool, &[]),
+        w22_decl(12, "next", dt, &[n]),
+    ];
+    let loop_model = w22_model(
+        vec![
+            w22_decl(11, "trip", tg::DType::I64, &[]),
+            w22_decl(11, "cond", tg::DType::Bool, &[]),
+            w22_decl(11, "initial", dt, &[n]),
+            w22_decl(11, "decay", dt, &[]),
+            w22_decl(11, "offset", dt, &[n]),
+            w22_decl(11, "limit", tg::DType::I64, &[]),
+            node(
+                "Loop",
+                &["trip", "cond", "initial"],
+                "result",
+                vec![graph_attr("body", body)],
+            ),
+            w22_decl(12, "result", dt, &[n]),
+        ],
+        13,
+    );
+    let control = aixr_onnx::import_control(
+        &loop_model,
+        &l,
+        aixr_onnx::RegionLimits {
+            max_loop_iterations: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let initial = (0..n).map(|i| i as f32 / 16. - 0.5).collect::<Vec<_>>();
+    let offset = (0..n)
+        .map(|i| ((i * 3 % 11) as f32) / 8. - 0.5)
+        .collect::<Vec<_>>();
+    let up = |x: &[f32], shape: &[usize]| {
+        gpu.upload_typed(
+            H::F32Bits(&x.iter().map(|v| v.to_bits()).collect::<Vec<_>>()),
+            shape,
+        )
+        .unwrap()
+    };
+    let mut checks = 0;
+    for trip in [0i64, 1, 5, 12] {
+        for lim in [-1i64, 2, 20] {
+            let feed = ResidentSet::from([
+                (
+                    "trip".into(),
+                    gpu.upload_typed(H::I64(&[trip]), &[]).unwrap(),
+                ),
+                (
+                    "cond".into(),
+                    gpu.upload_typed(H::Bool(&[true]), &[]).unwrap(),
+                ),
+                ("initial".into(), up(&initial, &[n])),
+                ("decay".into(), up(&[0.75], &[])),
+                ("offset".into(), up(&offset, &[n])),
+                (
+                    "limit".into(),
+                    gpu.upload_typed(H::I64(&[lim]), &[]).unwrap(),
+                ),
+            ]);
+            let before = gpu.stats();
+            let r = control
+                .run_vulkan_resident(&feed, &gpu, 1 << 24, &tg::CancellationToken::new())
+                .unwrap();
+            let after = gpu.stats();
+            let rounds = trip.min((lim + 1).max(1));
+            assert_eq!(r.control_readback_bytes, 12 + 4 * rounds as u64);
+            assert_eq!(
+                after.download_bytes - before.download_bytes,
+                r.control_readback_bytes + after.validation_download_bytes
+                    - before.validation_download_bytes
+            );
+            let mut want = initial.clone();
+            for _ in 0..rounds {
+                for (v, b) in want.iter_mut().zip(&offset) {
+                    *v = *v * 0.75 + *b;
+                }
+            }
+            assert_eq!(
+                gpu.download_typed(&r.outputs["result"]).unwrap(),
+                TypedValues::F32Bits(want.iter().map(|x| x.to_bits()).collect())
+            );
+            checks += n;
+        }
+    }
+    println!("ONNX fused 4 nodes one dispatch; native dynamic F32 loop {checks} exact carry scalars, no numerical carry readback.");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan and optional independent ONNX Runtime reference"]
+fn native_onnx_gemm_softmax_layernorm_dynamic_clip() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let d = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let dt = tg::DType::F32;
+    let mut values = 0;
+    let mut max = 0f64;
+    let mut external = 0;
+    let ref_run = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    for axis in [0, 1, -1] {
+        for input_shift in [-3., 0.5, 6.] {
+            let x = [1. + input_shift, -2., 3., 4., 0.5, -1.];
+            let w = [0.7, -0.4, 0.3, 0.2, 0.8, -0.5];
+            let bias = [0.1, -0.2];
+            let scale = [1.1, 0.7];
+            let beta = [0.25, -0.1];
+            let lo = -0.4;
+            let hi = 0.6;
+            let m = w22_model(
+                vec![
+                    w22_decl(11, "X", dt, &[2, 3]),
+                    w22_decl(11, "W", dt, &[2, 3]),
+                    w22_decl(11, "C", dt, &[2]),
+                    w22_decl(11, "scale", dt, &[2]),
+                    w22_decl(11, "beta", dt, &[2]),
+                    w22_decl(11, "lo", dt, &[]),
+                    w22_decl(11, "hi", dt, &[]),
+                    node(
+                        "Gemm",
+                        &["X", "W", "C"],
+                        "G",
+                        vec![
+                            attr("transB", 1),
+                            w22_float_attr("alpha", 0.5),
+                            w22_float_attr("beta", 0.75),
+                        ],
+                    ),
+                    node("Softmax", &["G"], "S", vec![attr("axis", axis)]),
+                    node("LogSoftmax", &["G"], "L", vec![attr("axis", axis)]),
+                    w22_multi(
+                        "LayerNormalization",
+                        &["G", "scale", "beta"],
+                        &["N", "mean", "inv"],
+                        vec![attr("axis", -1)],
+                    ),
+                    node("Clip", &["N", "lo", "hi"], "Y", vec![]),
+                    w22_decl(12, "G", dt, &[2, 2]),
+                    w22_decl(12, "S", dt, &[2, 2]),
+                    w22_decl(12, "L", dt, &[2, 2]),
+                    w22_decl(12, "N", dt, &[2, 2]),
+                    w22_decl(12, "Y", dt, &[2, 2]),
+                    w22_decl(12, "mean", dt, &[2, 1]),
+                    w22_decl(12, "inv", dt, &[2, 1]),
+                ],
+                17,
+            );
+            let arrays = [
+                ("X", vec![2, 3], x.as_slice()),
+                ("W", vec![2, 3], w.as_slice()),
+                ("C", vec![2], bias.as_slice()),
+                ("scale", vec![2], scale.as_slice()),
+                ("beta", vec![2], beta.as_slice()),
+                ("lo", vec![], std::slice::from_ref(&lo)),
+                ("hi", vec![], std::slice::from_ref(&hi)),
+            ];
+            let bins = tg::BinaryTensorSet::from_iter(
+                arrays
+                    .iter()
+                    .map(|(id, s, v)| ((*id).into(), w22_float(dt, s, v))),
+            );
+            let feeds = tg::TensorSet::from_iter(arrays.iter().map(|(id, s, v)| {
+                (
+                    (*id).into(),
+                    tg::Literal {
+                        shape: s.clone(),
+                        data: tg::Data::F32(
+                            v.iter().map(|&x| tg::FloatScalar::from_value(x)).collect(),
+                        ),
+                    },
+                )
+            }));
+            let model = import_typed(&m, &tg::Limits::default()).unwrap();
+            let got = model
+                .run_vulkan_graph(&feeds, &BTreeMap::new(), &gpu, 1 << 24)
+                .unwrap();
+            assert!(!got.fallback_used && got.stats.dispatches > 0);
+            let mut g = vec![0.; 4];
+            for i in 0..2 {
+                for j in 0..2 {
+                    g[i * 2 + j] = 0.5 * (0..3).map(|k| x[i * 3 + k] * w[j * 3 + k]).sum::<f64>()
+                        + 0.75 * bias[j];
+                }
+            }
+            let mut s = vec![0.; 4];
+            let mut log = vec![0.; 4];
+            for i in 0..2 {
+                let ids = if axis == 0 {
+                    [i, 2 + i]
+                } else {
+                    [2 * i, 2 * i + 1]
+                };
+                let maximum = g[ids[0]].max(g[ids[1]]);
+                let denom = ids.iter().map(|&j| (g[j] - maximum).exp()).sum::<f64>();
+                for j in ids {
+                    log[j] = g[j] - maximum - denom.ln();
+                    s[j] = log[j].exp();
+                }
+            }
+            let mut means = vec![];
+            let mut invs = vec![];
+            let mut norm = vec![];
+            for row in g.as_chunks::<2>().0 {
+                let mean = (row[0] + row[1]) / 2.;
+                let inv = 1.
+                    / (((row[0] - mean).powi(2) + (row[1] - mean).powi(2)) / 2.
+                        + f64::from(1e-5f32))
+                    .sqrt();
+                means.push(mean);
+                invs.push(inv);
+                norm.extend((0..2).map(|i| (row[i] - mean) * inv * scale[i] + beta[i]));
+            }
+            let y = norm.iter().map(|v| v.clamp(lo, hi)).collect::<Vec<_>>();
+            let cpu = w22_run(&m, &bins);
+            for (id, want) in [
+                ("G", g),
+                ("S", s),
+                ("L", log),
+                ("N", norm),
+                ("Y", y),
+                ("mean", means),
+                ("inv", invs),
+            ] {
+                let data = match &got.outputs[id].data {
+                    tg::Data::F32(v) => v.iter().map(|v| v.value()).collect::<Vec<_>>(),
+                    _ => panic!(),
+                };
+                max = max.max(w22_close(&data, &want, 1e-4));
+                max = max.max(w22_close(&data, &w22_values(&cpu[id]), 1e-4));
+                values += data.len();
+            }
+            if let Some(ref r) = ref_run {
+                let ext = reference_case(r, &m, &bins);
+                for (id, output) in &got.outputs {
+                    let data = match &output.data {
+                        tg::Data::F32(v) => v.iter().map(|v| v.value()).collect::<Vec<_>>(),
+                        _ => panic!(),
+                    };
+                    max = max.max(w22_close(&data, &w22_values(&ext[id]), 1e-4));
+                    external += data.len();
+                }
+            }
+        }
+    }
+    println!("Native compiled ONNX Gemm/Softmax/LogSoftmax/LayerNormalization/Clip {values} independent oracle values, {external} actual ORT, max {max:e}.");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan and optional independent ONNX Runtime reference"]
+fn native_onnx_forward_convolution_and_pooling() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    fn decode(mut i: usize, shape: &[usize]) -> Vec<usize> {
+        let mut coords = vec![0; shape.len()];
+        for (coord, &dim) in coords.iter_mut().zip(shape).rev() {
+            *coord = i % dim;
+            i /= dim;
+        }
+        coords
+    }
+    fn encode(coords: &[usize], shape: &[usize]) -> usize {
+        coords.iter().zip(shape).fold(0, |v, (&i, &d)| v * d + i)
+    }
+    let d = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let driver = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    let dt = tg::DType::F32;
+    let mut cases = 0;
+    let mut values = 0;
+    let mut external = 0;
+    let mut explicit_external = 0;
+    let mut max = 0f64;
+    for rank in [1usize, 2, 3] {
+        for group in [1usize, 2, 4] {
+            for (stride, dilation, auto) in [
+                (1usize, 1usize, "NOTSET"),
+                (2, 1, "SAME_UPPER"),
+                (2, 2, "SAME_LOWER"),
+                (1, 2, "VALID"),
+            ] {
+                let spatial = (0..rank).map(|i| 4 + i % 2).collect::<Vec<_>>();
+                let kernel = vec![2; rank];
+                let mut before = vec![0; rank];
+                let mut after = vec![0; rank];
+                let outspace = (0..rank)
+                    .map(|i| {
+                        let effective = 1 + dilation * (kernel[i] - 1);
+                        if auto.starts_with("SAME") {
+                            let size = spatial[i].div_ceil(stride);
+                            let padding =
+                                ((size - 1) * stride + effective).saturating_sub(spatial[i]);
+                            before[i] = if auto == "SAME_LOWER" {
+                                padding - padding / 2
+                            } else {
+                                padding / 2
+                            };
+                            after[i] = padding - before[i];
+                            size
+                        } else {
+                            if auto == "NOTSET" {
+                                before[i] = i % 2;
+                                after[i] = 1;
+                            }
+                            (spatial[i] + before[i] + after[i] - effective) / stride + 1
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let xsh = [vec![2, 4], spatial.clone()].concat();
+                let wsh = [vec![2 * group, 4 / group], kernel.clone()].concat();
+                let ysh = [vec![2, 2 * group], outspace.clone()].concat();
+                let x = (0..xsh.iter().product())
+                    .map(|i| ((i * 17 + 1) % 23) as f64 / 8. - 1.5)
+                    .collect::<Vec<_>>();
+                let w = (0..wsh.iter().product())
+                    .map(|i| ((i * 7 + 2) % 13) as f64 / 16. - 0.375)
+                    .collect::<Vec<_>>();
+                let b = (0..2 * group)
+                    .map(|i| i as f64 / 8. - 0.25)
+                    .collect::<Vec<_>>();
+                let mut want = vec![0.; ysh.iter().product()];
+                for (i, v) in want.iter_mut().enumerate() {
+                    let yc = decode(i, &ysh);
+                    let oc = yc[1];
+                    *v = b[oc];
+                    for c in 0..wsh[1] {
+                        for k in 0..kernel.iter().product() {
+                            let kc = decode(k, &kernel);
+                            let mut xc = vec![yc[0], oc / 2 * wsh[1] + c];
+                            for axis in 0..rank {
+                                let q = (yc[axis + 2] * stride + kc[axis] * dilation) as i64
+                                    - before[axis] as i64;
+                                if q < 0 || q >= spatial[axis] as i64 {
+                                    break;
+                                }
+                                xc.push(q as usize);
+                            }
+                            if xc.len() == rank + 2 {
+                                let wc = [vec![oc, c], kc].concat();
+                                *v += x[encode(&xc, &xsh)] * w[encode(&wc, &wsh)];
+                            }
+                        }
+                    }
+                }
+                let mut at = vec![
+                    attr("group", group as i64),
+                    attrs("strides", &vec![stride as i64; rank]),
+                    attrs("dilations", &vec![dilation as i64; rank]),
+                ];
+                let explicit_pads = [before.clone(), after.clone()].concat();
+                if auto == "NOTSET" {
+                    at.push(attrs(
+                        "pads",
+                        &[before, after]
+                            .concat()
+                            .iter()
+                            .map(|&v| v as i64)
+                            .collect::<Vec<_>>(),
+                    ));
+                } else {
+                    at.push(w22_str_attr("auto_pad", auto));
+                }
+                let make_model = |at: Vec<Enc>| {
+                    w22_model(
+                        vec![
+                            w22_decl(11, "X", dt, &xsh),
+                            w22_decl(11, "W", dt, &wsh),
+                            w22_decl(11, "B", dt, &[2 * group]),
+                            node("Conv", &["X", "W", "B"], "Y", at),
+                            w22_decl(12, "Y", dt, &ysh),
+                        ],
+                        19,
+                    )
+                };
+                let explicit_reference = if dilation > 1 && auto.starts_with("SAME") {
+                    let mut explicit = at[..3].to_vec();
+                    explicit.push(attrs(
+                        "pads",
+                        &explicit_pads.iter().map(|&x| x as i64).collect::<Vec<_>>(),
+                    ));
+                    Some(make_model(explicit))
+                } else {
+                    None
+                };
+                let m = make_model(at);
+                let mut arr = vec![("X", xsh, x), ("W", wsh, w), ("B", vec![2 * group], b)];
+                let bins = tg::BinaryTensorSet::from_iter(
+                    arr.iter()
+                        .map(|(id, s, v)| ((*id).into(), w22_float(dt, s, v))),
+                );
+                let feeds = tg::TensorSet::from_iter(arr.drain(..).map(|(id, s, v)| {
+                    (
+                        id.into(),
+                        tg::Literal {
+                            shape: s,
+                            data: tg::Data::F32(
+                                v.into_iter().map(tg::FloatScalar::from_value).collect(),
+                            ),
+                        },
+                    )
+                }));
+                let model = import_typed(&m, &tg::Limits::default()).unwrap();
+                let got = model
+                    .run_vulkan_graph(&feeds, &BTreeMap::new(), &gpu, 1 << 26)
+                    .unwrap();
+                assert!(!got.fallback_used && got.stats.dispatches > 0);
+                let tg::Data::F32(v) = &got.outputs["Y"].data else {
+                    panic!()
+                };
+                let v = v.iter().map(|x| x.value()).collect::<Vec<_>>();
+                max = max.max(w22_close(&v, &want, 1e-4));
+                max = max.max(w22_close(&v, &w22_values(&w22_run(&m, &bins)["Y"]), 1e-4));
+                if let Some(ref d) = driver {
+                    let reference = explicit_reference.as_ref().unwrap_or(&m);
+                    max = max.max(w22_close(
+                        &v,
+                        &w22_values(&reference_case(d, reference, &bins)["Y"]),
+                        1e-4,
+                    ));
+                    if explicit_reference.is_some() {
+                        explicit_external += v.len();
+                    } else {
+                        external += v.len();
+                    }
+                }
+                cases += 1;
+                values += v.len();
+            }
+        }
+        for (op, include, ceil, stride) in [
+            ("AveragePool", false, false, 1usize),
+            ("AveragePool", true, false, 2),
+            ("AveragePool", false, true, 2),
+            ("MaxPool", false, false, 1),
+            ("MaxPool", false, true, 2),
+        ] {
+            let spatial = vec![4; rank];
+            let kernel = vec![3; rank];
+            let before = vec![1; rank];
+            let after = vec![0; rank];
+            let outspace =
+                vec![(4usize + 1 - 3 + (if ceil { stride - 1 } else { 0 })) / stride + 1; rank];
+            let xsh = [vec![2, 2], spatial.clone()].concat();
+            let ysh = [vec![2, 2], outspace.clone()].concat();
+            let x = (0..xsh.iter().product())
+                .map(|i| ((i * 13) % 19) as f64 / 8. - 1.5)
+                .collect::<Vec<_>>();
+            let mut want = Vec::new();
+            for i in 0..ysh.iter().product() {
+                let yc = decode(i, &ysh);
+                let mut nums = vec![];
+                for j in 0..kernel.iter().product() {
+                    let kc = decode(j, &kernel);
+                    let mut xc = vec![yc[0], yc[1]];
+                    let mut padded = true;
+                    let mut valid = true;
+                    for a in 0..rank {
+                        let q = (yc[a + 2] * stride + kc[a]) as i64 - before[a] as i64;
+                        padded &= q >= -(before[a] as i64) && q < (spatial[a] + after[a]) as i64;
+                        if q < 0 || q >= spatial[a] as i64 {
+                            valid = false;
+                        } else {
+                            xc.push(q as usize);
+                        }
+                    }
+                    if valid {
+                        nums.push(x[encode(&xc, &xsh)]);
+                    } else if include && padded {
+                        nums.push(0.);
+                    }
+                }
+                want.push(if op == "MaxPool" {
+                    nums.into_iter().fold(f64::NEG_INFINITY, f64::max)
+                } else {
+                    nums.iter().sum::<f64>() / nums.len() as f64
+                });
+            }
+            let mut at = vec![
+                attrs("kernel_shape", &vec![3; rank]),
+                attrs("strides", &vec![stride as i64; rank]),
+                attrs("pads", &[vec![1; rank], vec![0; rank]].concat()),
+                attr("ceil_mode", i64::from(ceil)),
+            ];
+            if op == "AveragePool" {
+                at.push(attr("count_include_pad", i64::from(include)));
+            }
+            let m = w22_model(
+                vec![
+                    w22_decl(11, "X", dt, &xsh),
+                    node(op, &["X"], "Y", at),
+                    w22_decl(12, "Y", dt, &ysh),
+                ],
+                19,
+            );
+            let bins = tg::BinaryTensorSet::from([("X".into(), w22_float(dt, &xsh, &x))]);
+            let feeds = tg::TensorSet::from([(
+                "X".into(),
+                tg::Literal {
+                    shape: xsh,
+                    data: tg::Data::F32(x.into_iter().map(tg::FloatScalar::from_value).collect()),
+                },
+            )]);
+            let got = import_typed(&m, &tg::Limits::default())
+                .unwrap()
+                .run_vulkan_graph(&feeds, &BTreeMap::new(), &gpu, 1 << 26)
+                .unwrap();
+            assert!(!got.fallback_used && got.stats.dispatches > 0);
+            let tg::Data::F32(v) = &got.outputs["Y"].data else {
+                panic!()
+            };
+            let v = v.iter().map(|x| x.value()).collect::<Vec<_>>();
+            max = max.max(w22_close(&v, &want, 1e-4));
+            max = max.max(w22_close(&v, &w22_values(&w22_run(&m, &bins)["Y"]), 1e-4));
+            if let Some(ref d) = driver {
+                max = max.max(w22_close(
+                    &v,
+                    &w22_values(&reference_case(d, &m, &bins)["Y"]),
+                    1e-4,
+                ));
+                external += v.len();
+            }
+            cases += 1;
+            values += v.len();
+        }
+    }
+    println!("Native ONNX forward Conv and pooling {cases} rank1/2/3 cases, {values} independent outputs, {external} exact-schema ORT, {explicit_external} equivalent explicit-padding ORT (ORT rejects dilated SAME), max error {max:e}");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan and optional independent ONNX Runtime reference"]
+fn native_onnx_dynamic_pad_modes_exact() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let d = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let driver = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    let dt = tg::DType::I64;
+    let mut cases = 0;
+    let mut count = 0;
+    let mut external = 0;
+    let raw = [
+        9007199254740993,
+        -9007199254740995,
+        7,
+        19,
+        31,
+        47,
+        63,
+        81,
+        97,
+        101,
+        113,
+        127,
+    ];
+    for (mode, pads, axes, expected_columns, expected_rows) in [
+        (
+            "constant",
+            vec![2, -1, 1, 1],
+            vec![1, 0],
+            vec![-1, -1, 0, 1, 2, 3, -1],
+            vec![1, 2, -1],
+        ),
+        (
+            "constant",
+            vec![1, 1, 2, -1],
+            vec![1, 0],
+            vec![-1, 0, 1, 2, 3, -1, -1],
+            vec![-1, 0, 1],
+        ),
+        (
+            "edge",
+            vec![2, 1],
+            vec![-1],
+            vec![0, 0, 0, 1, 2, 3, 3],
+            vec![0, 1, 2],
+        ),
+        (
+            "reflect",
+            vec![2, 1],
+            vec![1],
+            vec![2, 1, 0, 1, 2, 3, 2],
+            vec![0, 1, 2],
+        ),
+        (
+            "wrap",
+            vec![2, 1],
+            vec![-1],
+            vec![2, 3, 0, 1, 2, 3, 0],
+            vec![0, 1, 2],
+        ),
+        (
+            "reflect",
+            vec![-1, 1],
+            vec![1],
+            vec![1, 2, 3, 2],
+            vec![0, 1, 2],
+        ),
+    ] {
+        let output_shape = vec![expected_rows.len(), expected_columns.len()];
+        let fill = -77777777777777777i64;
+        let m = w22_model(
+            vec![
+                w22_decl(11, "X", dt, &[3, 4]),
+                w22_decl(11, "pads", dt, &[pads.len()]),
+                w22_decl(11, "axes", dt, &[axes.len()]),
+                w22_decl(11, "fill", dt, &[]),
+                node(
+                    "Pad",
+                    &["X", "pads", "fill", "axes"],
+                    "Y",
+                    vec![w22_str_attr("mode", mode)],
+                ),
+                w22_decl(12, "Y", dt, &output_shape),
+            ],
+            19,
+        );
+        let bins = tg::BinaryTensorSet::from([
+            ("X".into(), tensor_nums(dt, vec![3, 4], &raw)),
+            ("pads".into(), tensor_nums(dt, vec![pads.len()], &pads)),
+            ("axes".into(), tensor_nums(dt, vec![axes.len()], &axes)),
+            ("fill".into(), tensor_nums(dt, vec![], &[fill])),
+        ]);
+        let feeds = tg::TensorSet::from([
+            (
+                "X".into(),
+                tg::Literal {
+                    shape: vec![3, 4],
+                    data: tg::Data::I64(raw.to_vec()),
+                },
+            ),
+            (
+                "pads".into(),
+                tg::Literal {
+                    shape: vec![pads.len()],
+                    data: tg::Data::I64(pads),
+                },
+            ),
+            (
+                "axes".into(),
+                tg::Literal {
+                    shape: vec![axes.len()],
+                    data: tg::Data::I64(axes),
+                },
+            ),
+            (
+                "fill".into(),
+                tg::Literal {
+                    shape: vec![],
+                    data: tg::Data::I64(vec![fill]),
+                },
+            ),
+        ]);
+        let expected = expected_rows
+            .iter()
+            .flat_map(|r| {
+                expected_columns.iter().map(|c| {
+                    if *r < 0 || *c < 0 {
+                        fill
+                    } else {
+                        raw[(*r * 4 + *c) as usize]
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        let model = import_typed(&m, &tg::Limits::default()).unwrap();
+        let got = model
+            .run_vulkan_graph(&feeds, &BTreeMap::new(), &gpu, 1 << 20)
+            .unwrap();
+        assert!(!got.fallback_used && got.stats.dispatches > 0);
+        let tg::Data::I64(got) = &got.outputs["Y"].data else {
+            panic!()
+        };
+        assert_eq!(got, &expected, "{mode}");
+        assert_eq!(ints(&w22_run(&m, &bins)["Y"]), expected);
+        if let Some(ref d) = driver {
+            assert_eq!(ints(&reference_case(d, &m, &bins)["Y"]), expected);
+            external += expected.len();
+        }
+        count += expected.len();
+        cases += 1;
+    }
+    println!("Native dynamic Pad {cases} cases, {count} exact I64 outputs including >2^53, {external} actual ORT.");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan and optional independent ONNX Runtime reference"]
+fn native_onnx_pool_indices_and_global() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let d = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let driver = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    let dt = tg::DType::F32;
+    let mut checks = 0;
+    let mut external = 0;
+    for shift in [0., -7., 3.5] {
+        // Repeated maxima exercise the first input-index tie policy.
+        let x = (0..24)
+            .map(|i| ([1., 4., 4., 2., 4., -3.][i % 6]) + shift + ((i / 6) as f64) * 0.125)
+            .collect::<Vec<_>>();
+        let shape = [2, 2, 2, 3];
+        let output_shape = [2, 2, 2, 3];
+        let m = w22_model(
+            vec![
+                w22_decl(11, "X", dt, &shape),
+                w22_multi(
+                    "MaxPool",
+                    &["X"],
+                    &["Y", "I"],
+                    vec![attrs("kernel_shape", &[2, 2]), attrs("pads", &[0, 0, 1, 1])],
+                ),
+                node("GlobalAveragePool", &["X"], "A", vec![]),
+                node("GlobalMaxPool", &["X"], "M", vec![]),
+                w22_decl(12, "Y", dt, &output_shape),
+                w22_decl(12, "I", tg::DType::I64, &output_shape),
+                w22_decl(12, "A", dt, &[2, 2, 1, 1]),
+                w22_decl(12, "M", dt, &[2, 2, 1, 1]),
+            ],
+            19,
+        );
+        let bins = tg::BinaryTensorSet::from([("X".into(), w22_float(dt, &shape, &x))]);
+        let feeds = tg::TensorSet::from([(
+            "X".into(),
+            tg::Literal {
+                shape: shape.to_vec(),
+                data: tg::Data::F32(x.iter().map(|&v| tg::FloatScalar::from_value(v)).collect()),
+            },
+        )]);
+        let mut want = vec![];
+        let mut ids = vec![];
+        let mut means = vec![];
+        let mut maxima = vec![];
+        for (f, row) in x.as_chunks::<6>().0.iter().enumerate() {
+            means.push(row.iter().sum::<f64>() / 6.);
+            maxima.push(row.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            for y in 0..2 {
+                for x in 0..3 {
+                    let mut chosen = y * 3 + x;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            if y + dy < 2 && x + dx < 3 {
+                                let i = (y + dy) * 3 + x + dx;
+                                if row[i] > row[chosen] {
+                                    chosen = i;
+                                }
+                            }
+                        }
+                    }
+                    want.push(row[chosen]);
+                    ids.push((f * 6 + chosen) as i64);
+                }
+            }
+        }
+        let got = import_typed(&m, &tg::Limits::default())
+            .unwrap()
+            .run_vulkan_graph(&feeds, &BTreeMap::new(), &gpu, 1 << 22)
+            .unwrap();
+        assert!(!got.fallback_used && got.stats.dispatches > 0);
+        let tg::Data::I64(i) = &got.outputs["I"].data else {
+            panic!()
+        };
+        assert_eq!(i, &ids);
+        checks += i.len();
+        for (name, expected) in [("Y", want), ("A", means), ("M", maxima)] {
+            let tg::Data::F32(v) = &got.outputs[name].data else {
+                panic!()
+            };
+            let v = v.iter().map(|v| v.value()).collect::<Vec<_>>();
+            w22_close(&v, &expected, 1e-6);
+            checks += v.len();
+        }
+        if let Some(ref d) = driver {
+            let ext = reference_case(d, &m, &bins);
+            assert_eq!(ints(&ext["I"]), ids);
+            external += ids.len();
+            for name in ["Y", "A", "M"] {
+                let tg::Data::F32(v) = &got.outputs[name].data else {
+                    panic!()
+                };
+                let v = v.iter().map(|v| v.value()).collect::<Vec<_>>();
+                w22_close(&v, &w22_values(&ext[name]), 1e-6);
+                external += v.len();
+            }
+        }
+    }
+    println!("ONNX MaxPool stable row-major argmax and Global pooling {checks} independent outputs, {external} actual ORT.");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan and optional independent ONNX Runtime reference"]
+fn native_onnx_channel_normalization_training_and_inference() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let d = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .unwrap();
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let driver = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    let dt = tg::DType::F32;
+    let mut checks = 0;
+    let mut external = 0;
+    let mut max = 0f64;
+    for spatial in [vec![4], vec![2, 3], vec![2, 2, 3]] {
+        let count = spatial.iter().product::<usize>();
+        let xsh = [vec![2, 3], spatial].concat();
+        let x = (0..6 * count)
+            .map(|i| ((i * 17 + 3) % 31) as f64 / 8. - 2.)
+            .collect::<Vec<_>>();
+        let scale = [0.5, 1.25, -0.75];
+        let bias = [0.25, -0.5, 0.125];
+        let mean = [0.5, -0.25, 1.];
+        let var = [0.75, 2., 4.];
+        let eps = f64::from(1e-5f32);
+        let momentum = 0.75;
+        let m = w22_model(
+            vec![
+                w22_decl(11, "X", dt, &xsh),
+                w22_decl(11, "scale", dt, &[3]),
+                w22_decl(11, "bias", dt, &[3]),
+                w22_decl(11, "mean", dt, &[3]),
+                w22_decl(11, "var", dt, &[3]),
+                node(
+                    "BatchNormalization",
+                    &["X", "scale", "bias", "mean", "var"],
+                    "B",
+                    vec![],
+                ),
+                w22_multi(
+                    "BatchNormalization",
+                    &["X", "scale", "bias", "mean", "var"],
+                    &["T", "TM", "TV"],
+                    vec![
+                        attr("training_mode", 1),
+                        w22_float_attr("momentum", momentum as f32),
+                    ],
+                ),
+                node(
+                    "InstanceNormalization",
+                    &["X", "scale", "bias"],
+                    "I",
+                    vec![],
+                ),
+                w22_decl(12, "B", dt, &xsh),
+                w22_decl(12, "T", dt, &xsh),
+                w22_decl(12, "I", dt, &xsh),
+                w22_decl(12, "TM", dt, &[3]),
+                w22_decl(12, "TV", dt, &[3]),
+            ],
+            19,
+        );
+        let arrays = [
+            ("X", xsh.clone(), x.as_slice()),
+            ("scale", vec![3], scale.as_slice()),
+            ("bias", vec![3], bias.as_slice()),
+            ("mean", vec![3], mean.as_slice()),
+            ("var", vec![3], var.as_slice()),
+        ];
+        let bins = tg::BinaryTensorSet::from_iter(
+            arrays
+                .iter()
+                .map(|(id, s, v)| ((*id).into(), w22_float(dt, s, v))),
+        );
+        let feeds = tg::TensorSet::from_iter(arrays.iter().map(|(id, s, v)| {
+            (
+                (*id).into(),
+                tg::Literal {
+                    shape: s.clone(),
+                    data: tg::Data::F32(
+                        v.iter().map(|&x| tg::FloatScalar::from_value(x)).collect(),
+                    ),
+                },
+            )
+        }));
+        let mut train_mean = [0.; 3];
+        let mut train_var = [0.; 3];
+        let moments = |v: &[f64]| {
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
+            (
+                mean,
+                v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64,
+            )
+        };
+        for c in 0..3 {
+            let mut both = x[c * count..(c + 1) * count].to_vec();
+            both.extend_from_slice(&x[(3 + c) * count..(4 + c) * count]);
+            (train_mean[c], train_var[c]) = moments(&both);
+        }
+        let mut inference = vec![];
+        let mut trained = vec![];
+        let mut instance = vec![];
+        for (r, row) in x.chunks_exact(count).enumerate() {
+            let c = r % 3;
+            let (im, iv) = moments(row);
+            for &v in row {
+                inference.push((v - mean[c]) / (var[c] + eps).sqrt() * scale[c] + bias[c]);
+                trained
+                    .push((v - train_mean[c]) / (train_var[c] + eps).sqrt() * scale[c] + bias[c]);
+                instance.push((v - im) / (iv + eps).sqrt() * scale[c] + bias[c]);
+            }
+        }
+        let tm = (0..3)
+            .map(|c| momentum * mean[c] + (1. - momentum) * train_mean[c])
+            .collect::<Vec<_>>();
+        let tv = (0..3)
+            .map(|c| momentum * var[c] + (1. - momentum) * train_var[c])
+            .collect::<Vec<_>>();
+        let model = import_typed(&m, &tg::Limits::default()).unwrap();
+        let got = model
+            .run_vulkan_graph(&feeds, &BTreeMap::new(), &gpu, 1 << 24)
+            .unwrap();
+        assert!(!got.fallback_used && got.stats.dispatches > 0);
+        let cpu = w22_run(&m, &bins);
+        for (id, want) in [
+            ("B", inference),
+            ("T", trained),
+            ("I", instance),
+            ("TM", tm),
+            ("TV", tv),
+        ] {
+            let tg::Data::F32(v) = &got.outputs[id].data else {
+                panic!()
+            };
+            let v = v.iter().map(|v| v.value()).collect::<Vec<_>>();
+            max = max.max(w22_close(&v, &want, 1e-5));
+            max = max.max(w22_close(&v, &w22_values(&cpu[id]), 1e-5));
+            checks += v.len();
+        }
+        if let Some(ref d) = driver {
+            let ext = reference_case(d, &m, &bins);
+            for (id, out) in &got.outputs {
+                let tg::Data::F32(v) = &out.data else {
+                    panic!()
+                };
+                let v = v.iter().map(|v| v.value()).collect::<Vec<_>>();
+                max = max.max(w22_close(&v, &w22_values(&ext[id]), 1e-5));
+                external += v.len();
+            }
+        }
+    }
+    println!("Native channel normalization {checks} independent scalars, {external} actual ORT, max error {max:e}");
 }

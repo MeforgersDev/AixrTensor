@@ -4,13 +4,16 @@ use super::{
 };
 
 /// Validated ordered pipeline: optional transpose, mandatory bytes,
-/// optional gzip, optional CRC32C. This subset rejects reordered, repeated
+/// optional gzip, Zstandard or Numcodecs LZ4, optional CRC32C. This subset rejects reordered, repeated
 /// and unknown transforms instead of pretending compatible.
 #[derive(Clone, Debug)]
 pub struct CodecPipeline {
     pub(crate) transpose: Option<Vec<usize>>,
     pub(crate) endian: Endian,
     pub(crate) gzip: Option<u8>,
+    pub(crate) zstd: Option<zstd::ZstdOptions>,
+    pub(crate) lz4: Option<u32>,
+    pub(crate) blosc: Option<blosc::Options>,
     pub(crate) crc: bool,
 }
 impl CodecPipeline {
@@ -29,6 +32,24 @@ impl CodecPipeline {
         }
         if self.gzip.is_some_and(|level| level > 9) {
             return Err(Error::Invalid("gzip level"));
+        }
+        if let Some(zstd) = self.zstd {
+            zstd.validate()?;
+            if self.gzip.is_some() {
+                return Err(Error::Invalid("multiple compression codecs"));
+            }
+        }
+        if let Some(a) = self.lz4 {
+            lz4::validate(a)?;
+            if self.gzip.is_some() || self.zstd.is_some() {
+                return Err(Error::Invalid("multiple compression codecs"));
+            }
+        }
+        if let Some(b) = self.blosc {
+            b.validate()?;
+            if self.gzip.is_some() || self.zstd.is_some() || self.lz4.is_some() {
+                return Err(Error::Invalid("multiple compression codecs"));
+            }
         }
         Ok(())
     }
@@ -63,6 +84,12 @@ impl CodecPipeline {
             .ok_or(Error::Limit("encoded bytes"))?;
         if let Some(level) = self.gzip {
             out = gzip_encode(&out, level, cap)?;
+        } else if let Some(zstd) = self.zstd {
+            out = zstd::encode(&out, zstd, cap)?;
+        } else if let Some(a) = self.lz4 {
+            out = lz4::encode(&out, a, cap)?;
+        } else if let Some(b) = self.blosc {
+            out = blosc::encode(&out, b, cap)?;
         }
         if out.len() > cap {
             return Err(Error::Limit("encoded bytes"));
@@ -100,6 +127,12 @@ impl CodecPipeline {
         };
         let mut out = if self.gzip.is_some() {
             gzip_decode(bytes, n)?
+        } else if let Some(zstd) = self.zstd {
+            zstd::decode(bytes, n, zstd, limits.max_decoded_bytes)?
+        } else if self.lz4.is_some() {
+            lz4::decode(bytes, n)?
+        } else if let Some(b) = self.blosc {
+            blosc::decode(bytes, n, b, limits.max_decoded_bytes)?
         } else {
             if bytes.len() != n {
                 return Err(Error::Corrupt("decoded chunk size"));

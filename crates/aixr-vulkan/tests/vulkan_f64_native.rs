@@ -122,15 +122,6 @@ fn native_f64_ieee_arithmetic_broadcast_and_capability() {
         }
     }
     let before = b.stats();
-    for op in [
-        UnaryOp::Exp,
-        UnaryOp::Log,
-        UnaryOp::Tanh,
-        UnaryOp::Sigmoid,
-        UnaryOp::Silu,
-    ] {
-        assert!(b.typed_f64_unary(op, &a).is_err());
-    }
     assert!(b.typed_f64_binary(BinaryOp::Equal, &a, &c).is_err());
     assert_eq!(b.stats(), before);
     let other = gpu();
@@ -330,4 +321,91 @@ fn native_f64_matmul_batched_broadcast_and_vector_geometry() {
         .is_err());
     assert_eq!(b.stats(), before);
     println!("native F64 ordered batch matmul {checked} exact scalars max_abs={max}, scalar dot and empty K checked");
+}
+
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn native_f64_transcendentals_against_rust() {
+    let b = gpu();
+    if !supported(&b) {
+        return;
+    }
+    let mut xs = vec![
+        -0.,
+        0.,
+        -1.,
+        1.,
+        -0.000000001,
+        0.000000001,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        f64::MAX,
+        -f64::MAX,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        709.7,
+        709.78,
+        709.782712893384,
+        710.,
+        -745.13,
+        -745.2,
+        -744.,
+        -708.4,
+    ];
+    xs.extend((-1000..=1000).map(|i| i as f64 / 13.));
+    xs.extend(
+        (1..2047)
+            .step_by(11)
+            .map(|e| f64::from_bits((e as u64) << 52)),
+    );
+    let a = up(&b, &[xs.len()], &xs);
+    let mut count = 0;
+    let mut max = 0.0f64;
+    for op in [
+        UnaryOp::Exp,
+        UnaryOp::Log,
+        UnaryOp::Tanh,
+        UnaryOp::Sigmoid,
+        UnaryOp::Silu,
+    ] {
+        let before = b.stats();
+        let out = b.typed_f64_unary(op, &a).unwrap();
+        assert_eq!(b.stats().download_bytes, before.download_bytes);
+        let vs = down(&b, &out);
+        for (&x, &v) in xs.iter().zip(&vs) {
+            let sig = if x >= 0. {
+                1. / (1. + (-x).exp())
+            } else {
+                let t = x.exp();
+                t / (1. + t)
+            };
+            let want = match op {
+                UnaryOp::Exp => x.exp(),
+                UnaryOp::Log => x.ln(),
+                UnaryOp::Tanh => x.tanh(),
+                UnaryOp::Sigmoid => sig,
+                UnaryOp::Silu => x * sig,
+                _ => unreachable!(),
+            };
+            if want.is_nan() || want.is_infinite() || want == 0. {
+                equal(v, want);
+            } else {
+                let error = (v - want).abs();
+                let rel = error / want.abs();
+                // Subnormal results may differ by one least representable bit.
+                let tol = (6e-14 * want.abs()).max(f64::from_bits(1));
+                assert!(
+                    error <= tol,
+                    "{op:?}({x:e}) = {v:e}, expected {want:e}, relative error {rel:e}"
+                );
+                if want.is_normal() {
+                    max = max.max(rel);
+                }
+            }
+            count += 1;
+        }
+    }
+    println!("Native F64 elementary functions: {count} independent scalar checks, max normal relative error {max:e}");
 }

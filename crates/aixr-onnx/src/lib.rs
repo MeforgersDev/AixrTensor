@@ -15,6 +15,8 @@ pub use sequence::{
 };
 mod typed_proto;
 mod wire;
+#[cfg(feature = "vulkan-coverage")]
+pub use typed::ResidentRegionReport;
 pub use typed::{
     import_control, load_control, RegionLimits, RegionOptimizationTrace, RegionReport, RegionTrace,
     TypedControlModel,
