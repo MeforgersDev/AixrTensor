@@ -47,13 +47,14 @@ impl Directory {
         for _ in 0..32 {
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!("aixr-activation-{}-{serial}", std::process::id()));
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let created = {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&path) {
+                fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&path);
+            match created {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::Io(e)),

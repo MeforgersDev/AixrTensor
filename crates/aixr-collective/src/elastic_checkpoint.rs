@@ -75,19 +75,16 @@ fn decode(path: &Path, magic: &[u8; 8], count: usize) -> Result<Vec<u64>> {
         .map(|x| u64::from_le_bytes(*x))
         .collect())
 }
+#[cfg(unix)]
 fn sync_dir(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        File::open(path).and_then(|f| f.sync_all()).map_err(err)?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        return Err(Error::Invalid(
-            "durable directory sync not qualified on this platform",
-        ));
-    }
-    Ok(())
+    File::open(path).and_then(|f| f.sync_all()).map_err(err)
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) -> Result<()> {
+    Err(Error::Invalid(
+        "durable directory sync not qualified on this platform",
+    ))
 }
 fn write_new(path: &Path, b: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new()
