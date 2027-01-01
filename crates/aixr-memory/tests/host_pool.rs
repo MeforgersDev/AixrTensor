@@ -60,7 +60,7 @@ fn checked_range_and_alignment() {
     ));
     assert!(matches!(b.read(15, 2), Err(Error::Bounds { .. })));
     assert!(b.write(17, &[]).is_err());
-    assert_eq!(b.read(16, 0).unwrap(), &[]);
+    assert!(b.read(16, 0).unwrap().is_empty());
     assert!(b.copy_within(14, 2, 15).is_err());
     assert!(b.view(16, 1).is_err());
     check(&p);

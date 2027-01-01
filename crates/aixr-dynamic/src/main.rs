@@ -16,11 +16,27 @@ fn main() -> std::process::ExitCode {
 }
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let a: Vec<_> = std::env::args_os().skip(1).collect();
-    if a.len() != 3 {
-        return Err("usage: aixr-dynamic specialize|run|verify GRAPH INPUTS".into());
+    let guarded = a.first().and_then(|s| s.to_str()) == Some("guarded-run");
+    if (guarded && !(3..=1026).contains(&a.len())) || (!guarded && a.len() != 3) {
+        return Err("usage: aixr-dynamic specialize|run|verify GRAPH INPUTS; guarded-run GRAPH INPUTS [INPUTS ...]".into());
     }
     let l = Limits::default();
     let g = aixr_dynamic::parse(&read_bounded(Path::new(&a[1]), l.graph_file_bytes)?, &l)?;
+    if guarded {
+        let artifact = aixr_dynamic::GuardedArtifact::compile(&g, &l)?;
+        for path in &a[2..] {
+            let input = load_inputs(Path::new(path), &l)?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "symbol_count": artifact.symbol_count(),
+                    "guard_instructions": artifact.instruction_count(),
+                    "report": artifact.run(&input)?
+                }))?
+            );
+        }
+        return Ok(true);
+    }
     let inputs = load_inputs(Path::new(&a[2]), &l)?;
     let s = aixr_dynamic::specialize(&g, &inputs, &l)?;
     match a[0].to_str() {

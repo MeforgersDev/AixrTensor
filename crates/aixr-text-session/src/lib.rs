@@ -1,7 +1,14 @@
 //! Data-only resumable generation. Checkpoints store history, not KV
 //! bytes; restore replays native model tokens with deterministic verification.
 mod batch;
+mod beam;
+pub use beam::{BeamConfig, BeamHypothesis, BeamResult};
+mod cfg;
 mod grammar;
+pub use cfg::{
+    CfgGrammar, CfgLimits, CfgMaskMode, CfgProduction, CfgSession, CfgState, CfgSymbol,
+    JsonGrammarSchema,
+};
 pub use grammar::{ByteGrammar, ConstrainedSession, GrammarLimits, Transition};
 mod continuous;
 mod continuous_prefix;
@@ -19,6 +26,8 @@ pub use speculative::{
     Distribution, Outcome, Proposal, RejectionSampler, SpeculativeLimits, SpeculativeSession,
     Verification,
 };
+pub mod disaggregate;
+pub mod http;
 mod state;
 use aixr_compact_decoder::{Model, Session as Decoder};
 use aixr_tokenizer::{EncodeSpecial, Piece, TokenId, Tokenizer};

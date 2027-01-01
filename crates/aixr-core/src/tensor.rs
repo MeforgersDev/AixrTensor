@@ -290,6 +290,16 @@ impl Tensor {
         Ok(out)
     }
 
+    pub(crate) fn checked_storage_view(&self, layout: &Layout) -> Result<Self> {
+        let checked = Layout::new(
+            layout.shape(),
+            layout.strides(),
+            layout.offset(),
+            self.storage.len(),
+        )?;
+        Ok(self.with_layout(checked))
+    }
+
     fn with_layout(&self, layout: Layout) -> Self {
         Self {
             storage: self.storage.clone(),
@@ -360,4 +370,58 @@ fn reserved_vec<T>(numel: usize) -> Result<Vec<T>> {
     data.try_reserve_exact(numel)
         .map_err(|err| Error::Allocation(format!("{bytes} bytes: {err}")))?;
     Ok(data)
+}
+
+impl Tensor {
+    /// Rebuild a saved activation from logical data and checked original
+    /// layout. Unaddressed backing positions are zero; repeated addresses must
+    /// agree bit-for-bit. No original storage is shared or disclosed.
+    pub fn restore_saved_layout(
+        logical: &Tensor,
+        layout: &Layout,
+        storage_len: usize,
+    ) -> Result<Self> {
+        if logical.shape() != layout.shape() {
+            return Err(Error::Shape("saved layout shape mismatch".into()));
+        }
+        let layout = Layout::new(
+            layout.shape(),
+            layout.strides(),
+            layout.offset(),
+            storage_len,
+        )?;
+        let mut seen = reserved_vec::<bool>(storage_len)?;
+        seen.resize(storage_len, false);
+        let base = match logical.dtype() {
+            DType::F32 => {
+                let mut data = reserved_vec::<f32>(storage_len)?;
+                data.resize(storage_len, 0.);
+                for (i, v) in layout.logical_offsets().zip(logical.to_vec_f32()?) {
+                    if seen[i] && data[i].to_bits() != v.to_bits() {
+                        return Err(Error::InvalidArgument(
+                            "inconsistent repeated activation".into(),
+                        ));
+                    }
+                    seen[i] = true;
+                    data[i] = v;
+                }
+                Self::from_f32(data, &[storage_len])?
+            }
+            DType::F64 => {
+                let mut data = reserved_vec::<f64>(storage_len)?;
+                data.resize(storage_len, 0.);
+                for (i, v) in layout.logical_offsets().zip(logical.to_vec_f64()?) {
+                    if seen[i] && data[i].to_bits() != v.to_bits() {
+                        return Err(Error::InvalidArgument(
+                            "inconsistent repeated activation".into(),
+                        ));
+                    }
+                    seen[i] = true;
+                    data[i] = v;
+                }
+                Self::from_f64(data, &[storage_len])?
+            }
+        };
+        Ok(base.with_layout(layout))
+    }
 }

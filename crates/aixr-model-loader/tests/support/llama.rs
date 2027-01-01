@@ -299,6 +299,16 @@ impl Fixture {
     /// Scalar F64, layer-major full causal reference. No decoder, tensor
     /// runtime, native matmul, native RoPE, or native KV state is used.
     pub fn oracle(&self, tokens: &[usize], apply_rotary: bool) -> Vec<Vec<f64>> {
+        self.oracle_with_kv(tokens, apply_rotary, |_| {})
+    }
+    /// Independent reference allowing per-head K/V storage rounding without
+    /// changing any model projection, nonlinear activation or attention math.
+    pub fn oracle_with_kv(
+        &self,
+        tokens: &[usize],
+        apply_rotary: bool,
+        mut kv: impl FnMut(&mut [f64]),
+    ) -> Vec<Vec<f64>> {
         let arch = match &self.meta["general.architecture"] {
             Meta::S(s) => s.as_str(),
             _ => unreachable!(),
@@ -397,12 +407,17 @@ impl Fixture {
                 .enumerate()
                 .map(|(pos, n)| rotate(head_normalize(projection(n, "attn_q"), "attn_q"), pos))
                 .collect();
-            let keys: Vec<_> = normalized
+            let mut keys: Vec<_> = normalized
                 .iter()
                 .enumerate()
                 .map(|(pos, n)| rotate(head_normalize(projection(n, "attn_k"), "attn_k"), pos))
                 .collect();
-            let values: Vec<_> = normalized.iter().map(|n| projection(n, "attn_v")).collect();
+            let mut values: Vec<_> = normalized.iter().map(|n| projection(n, "attn_v")).collect();
+            for row in keys.iter_mut().chain(values.iter_mut()) {
+                for head in row.chunks_exact_mut(khd) {
+                    kv(head);
+                }
+            }
             for pos in 0..rows.len() {
                 let mut attn = vec![];
                 for h in 0..Q {

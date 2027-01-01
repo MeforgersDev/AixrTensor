@@ -1,10 +1,14 @@
 //! Native explicit prompt projection and architecture-bound resident KV.
-//! No tokenizer/image decoder/provider wrappers or implicit architecture fallback.
+//! Explicit codec entrypoints; no provider or implicit architecture fallback.
 use crate::pages::{Cache, PAGE_TOKENS};
 use crate::{add, finite, mul, zeros, Error, Model, Result, Session};
 use aixr_gguf::{Gguf, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+pub mod image_tiles;
+pub mod jpeg;
+pub mod marker_splice;
+pub mod png;
 pub mod siglip;
 
 #[derive(Clone, Copy, Debug)]

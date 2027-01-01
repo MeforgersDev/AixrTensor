@@ -1,0 +1,19 @@
+#version 450
+// One invocation converts a device-computed element count into a safe
+// VkDispatchIndirectCommand. Host never reads the requested count.
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std430) readonly buffer Count { uint value; } input_count;
+layout(set=0,binding=1,std430) writeonly buffer Args { uint x; uint y; uint z; } args;
+layout(set=0,binding=2,std430) writeonly buffer Status { uint accepted; uint rejected; } status;
+layout(set=0,binding=3,std430) readonly buffer Params { uint capacity; uint mask; } params;
+void main() {
+    uint n = input_count.value;
+    bool valid = n <= params.capacity;
+    // Avoid overflow even for the maximum 32-bit input.
+    uint count = valid ? n : 0u;
+    args.x = count / 64u + uint((count % 64u) != 0u);
+    args.y = 1u;
+    args.z = 1u;
+    status.accepted = count;
+    status.rejected = valid ? 0u : 1u;
+}

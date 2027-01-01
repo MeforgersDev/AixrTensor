@@ -851,3 +851,230 @@ fn actual_pixel_unshuffle_padding_and_geometry() {
     assert!(merge_patches(&[1.], 1, 1, 1, 0).is_err());
     assert!(merge_patches(&[f32::NAN], 1, 1, 1, 2).is_err());
 }
+
+#[path = "support/vision_fixture.rs"]
+mod vision_fixture;
+
+#[test]
+fn native_image_tile_marker_splice_and_decoder_oracle() {
+    use aixr_compact_decoder::native_prompt::{
+        image_tiles as it, marker_splice as ms, siglip::VisionModel,
+    };
+    let w = vision_fixture::vision_weights(D);
+    let vm = VisionModel::load(&w, Default::default()).unwrap();
+    let lim = it::ImageLimits::default();
+    let ml = ms::MarkerLimits::default();
+    let mut count = 0;
+    let mut max = 0f64;
+    for seed in 0..8 {
+        let make = |salt: usize| {
+            let mut b = b"P6\n4 4\n255\n".to_vec();
+            b.extend((0..48).map(|i| ((i * 31 + salt * 19) % 256) as u8));
+            it::decode_ppm(&b, lim).unwrap()
+        };
+        let encode = |img: it::Image| {
+            let tiled = it::tile(&img, 4, 4, lim).unwrap();
+            let projected = it::encode(&vm, &tiled, lim, || false).unwrap();
+            ms::collect_tile_embeddings(projected, D, ml).unwrap()
+        };
+        let a = encode(make(seed));
+        let b = encode(make(seed + 13));
+        assert_eq!(a.len(), 2);
+        assert_eq!(b.len(), 2);
+        let marker = 8;
+        let tokens = [1, marker, marker, 3, marker, marker, 4];
+        let expected = [
+            PromptItem::Token(1),
+            PromptItem::Media(a[0].clone()),
+            PromptItem::Media(a[1].clone()),
+            PromptItem::Token(3),
+            PromptItem::Media(b[0].clone()),
+            PromptItem::Media(b[1].clone()),
+            PromptItem::Token(4),
+            PromptItem::Token(7),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| Positioned {
+            item,
+            position: [i; 3],
+        })
+        .collect::<Vec<_>>();
+        let f = fixture(false, if seed % 2 == 0 { K } else { Q });
+        let bytes = f.encode();
+        let model = load_llama(&bytes, &Default::default()).unwrap();
+        let mut session = model.session().unwrap();
+        let (logits, report) = session
+            .append_marked(&tokens, marker, &[&a, &b], ml, || false)
+            .unwrap();
+        assert_eq!(
+            report,
+            ms::MarkerReport {
+                image_runs: 2,
+                text_tokens: 3,
+                replaced_tokens: 4,
+                embedding_scalars: 4 * D
+            }
+        );
+        assert_eq!(session.position(), 7);
+        let mut all = logits.clone();
+        all.push(session.decode(7).unwrap());
+        let error = compare(&all, &oracle(&f, &expected, &[0, 1]));
+        max = max.max(error);
+        count += all.len() * V;
+        // Split execution and immutable fork produce exact same resident logits.
+        let mut staged = model.session().unwrap();
+        let first = staged
+            .append_marked(&tokens[..3], marker, &[&a], ml, || false)
+            .unwrap()
+            .0;
+        assert_eq!(first, logits[..3]);
+        let mut fork = staged.fork().unwrap();
+        let before = staged.cache_bytes().unwrap();
+        assert!(staged
+            .append_marked(&tokens[3..], marker, &[&b], ml, || true)
+            .is_err());
+        assert!(staged
+            .append_marked(&tokens[3..], marker, &[&a, &b], ml, || false)
+            .is_err());
+        assert_eq!(staged.position(), 3);
+        assert_eq!(staged.cache_bytes().unwrap(), before);
+        assert_eq!(
+            staged
+                .append_marked(&tokens[3..], marker, &[&b], ml, || false)
+                .unwrap()
+                .0,
+            logits[3..]
+        );
+        assert_eq!(
+            fork.append_marked(&tokens[3..], marker, &[&b], ml, || false)
+                .unwrap()
+                .0,
+            logits[3..]
+        );
+        assert_eq!(staged.decode(7).unwrap(), all[7]);
+        assert_eq!(fork.decode(7).unwrap(), all[7]);
+        // Unmarked token lookup (including marker's own vocab row) is a different computation.
+        let mut plain = model.session().unwrap();
+        assert_ne!(plain.append(&tokens).unwrap(), logits);
+        let mut malformed = b.clone();
+        malformed[0].values[0] = f32::NAN;
+        for (t, groups) in [
+            (&tokens[..], vec![&a[..], &malformed[..]]),
+            (&tokens[..], vec![&a[..1], &b[..]]),
+            (&[1, 9][..], vec![]),
+        ] {
+            let mut guard = model.session().unwrap();
+            assert!(guard
+                .append_marked(t, marker, &groups, ml, || false)
+                .is_err());
+            assert_eq!(guard.position(), 0);
+        }
+        assert!(ms::splice_markers(
+            &tokens,
+            marker,
+            &[&a, &b],
+            ms::MarkerGeometry {
+                vocab: V,
+                width: D,
+                start: 0,
+                max_position: T
+            },
+            ms::MarkerLimits {
+                max_embedding_scalars: 1,
+                ..ml
+            }
+        )
+        .is_err());
+    }
+    eprintln!("native full synthetic image tile -> marker -> decoder: {count} independent F64 logits, max={max:e}");
+}
+
+#[test]
+#[ignore = "requires pinned actual SmolVLM-256M text and mmproj GGUF"]
+fn actual_smolvlm_crop_marker_text_decoder() {
+    use aixr_compact_decoder::native_prompt::{
+        image_tiles as it, marker_splice as ms, siglip::VisionModel,
+    };
+    use aixr_compact_decoder::Limits as DecoderLimits;
+    let text = std::fs::read(std::env::var_os("AIXR_SMOL_TEXT").unwrap()).unwrap();
+    let vis = std::fs::read(std::env::var_os("AIXR_SMOL_VISION").unwrap()).unwrap();
+    let parsed = aixr_gguf::parse(&text, &Default::default()).unwrap();
+    let marker = match &parsed.metadata["tokenizer.ggml.tokens"] {
+        Value::Array { items, .. } => {
+            let ids = items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| matches!(v,Value::String(s) if *s=="<image>").then_some(i))
+                .collect::<Vec<_>>();
+            assert_eq!(ids.len(), 1);
+            ids[0]
+        }
+        _ => panic!("token metadata"),
+    };
+    drop(parsed);
+    let model = load_llama(
+        &text,
+        &DecoderLimits {
+            loader: aixr_model_loader::Limits {
+                max_sequence: 32768,
+                max_weight_elements: 600_000_000,
+                max_cache_elements: 600_000_000,
+                ..Default::default()
+            },
+            max_dot_terms: 4_000_000_000,
+        },
+    )
+    .unwrap();
+    let vision = VisionModel::load(
+        &vis,
+        Limits {
+            max_weights: 120_000_000,
+            max_work: 2_000_000_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vision.geometry().output_width, model.config().width);
+    let mut bytes = b"P6\n64 64\n255\n".to_vec();
+    bytes.extend((0..64 * 64 * 3).map(|i| ((i * 13 + i / 64) % 256) as u8));
+    let image = it::decode_ppm(&bytes, it::ImageLimits::default()).unwrap();
+    let v = vision.encode_crop(image.view(), [0, 0], || false).unwrap();
+    assert_eq!(v.embeddings.len(), 1);
+    let tokens = [1, marker, 3];
+    let ml = ms::MarkerLimits::default();
+    let mut a = model.session().unwrap();
+    let (logits, report) = a
+        .append_marked(&tokens, marker, &[&v.embeddings], ml, || false)
+        .unwrap();
+    assert_eq!(report.replaced_tokens, 1);
+    let mut b = model.session().unwrap();
+    let explicit = [
+        Positioned {
+            item: PromptItem::Token(1),
+            position: [0; 3],
+        },
+        Positioned {
+            item: PromptItem::Media(v.embeddings[0].clone()),
+            position: [1; 3],
+        },
+        Positioned {
+            item: PromptItem::Token(3),
+            position: [2; 3],
+        },
+    ];
+    assert_eq!(b.append_positioned(&explicit, || false).unwrap(), logits);
+    let next = logits
+        .last()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .unwrap()
+        .0;
+    let step = a.decode(next).unwrap();
+    assert_eq!(step, b.decode(next).unwrap());
+    assert!(step.iter().all(|v| v.is_finite()));
+    let n = logits.iter().map(Vec::len).sum::<usize>() + step.len();
+    eprintln!("actual pretrained vision crop and text decoder with token metadata marker={marker}, width={}, next_token={next}, {n} bit-exact marker vs explicit embedding continuation logits",model.config().width);
+}

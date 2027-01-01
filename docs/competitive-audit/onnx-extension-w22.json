@@ -1,0 +1,236 @@
+{
+  "schema_version": 1,
+  "baseline": "cc8bb6fc72c8fa7409595186a924d66cca1e2663",
+  "scope": "Selected distinct ONNX/native operator and importer gaps beyond frozen W15 and W19 expanded index. No denominator changes, no claim of exhaustive runtime equivalence; source paths read independently, no upstream code copied. Selected for native execution and actual independent reference gates.",
+  "reference_license_sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+  "total_rows": 10,
+  "total_relative_effort_points": 164,
+  "rows": [
+    {
+      "id": "A21-ONX01",
+      "capability": "Versioned ONNX multi-output native graph import",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/math/top_k.cc",
+          "symbol": "TopK::Compute (457+, 556+) / paired value-index outputs",
+          "sha256": "17b98785f4adcd03cf5a38e8b047c23180d311a7ad22b3e4cf3bc4aadf43e393",
+          "license": "MIT"
+        },
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/rnn/deep_cpu_lstm.cc",
+          "symbol": "DeepCpuLstmOp::Compute (278)",
+          "sha256": "6668e5e641a95c04cbb159b34e1e2ad4454ae76b30102f069d78b5fd891f1c11",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "aixr-onnx/src/typed_proto.rs:35,363 and proto.rs:33,350 require single node output; typed.rs check_structure supports a selected opset13 list. Native internal custom tuple rules are not general ONNX multi-output import.",
+      "acceptance": "Native SSA importer preserves all named outputs/optional empty slots, versioned operator schemas and shape/dtype inference, shared compute and explicit liveness per result; actual same-file ORT multi-output comparison including optional/malformed IDs and old opset regression.",
+      "status": "PARTIAL",
+      "evidence": "docs/W22_ONNX_MULTIOUT_SPATIAL.md; actual versioned multi-output SSA opset13..17, native resize and GridSample, ORT same-file comparisons, strict software GPU nearest/Split 17 cases/572 exact. Remaining broader schema/strict linear+GridSample GPU path; six same-size ROI ORT divergences explicitly not accepted."
+    },
+    {
+      "id": "A21-ONX02",
+      "capability": "Native multidimensional Resize coordinate and interpolation operators",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/tensor/resize.cc",
+          "symbol": "ONNX runtime Resize kernel version/dtype registration",
+          "sha256": "1495bf4d06ec4a8e434e0369b72713db423fd4f97e96958f22da19e84f0e109c",
+          "license": "MIT"
+        },
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/tensor/upsample.h",
+          "symbol": "SetupUpsampleBilinear (73), UpsampleBilinear (85), integer path (224+)",
+          "sha256": "55eee95cfa07bf3e37b584ee7fe939e5017f6668ae49b5311f886c46f387a67b",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "No Resize in typed import supported list; aixr-spatial-sequence existing public API conv/pool/unfold only at W20.",
+      "acceptance": "Native nearest and linear spatial/rank resize, scales or sizes, coordinate transform and rounding modes, edge/ROI and version bounds, gradient where defined; actual same-file ORT result across odd/degenerate sizes, actual native typed graph/import and explicit unsupported cubic/antialias if not implemented.",
+      "status": "PARTIAL",
+      "w21_verified": "W21-SPATIAL02: actual native CPU NCHW Resize2D nearest/linear coordinate modes and input adjoints; actual ORT1.22 same serialized input. Native importer, broader ranks/cubic/antialias/physical GPU remain open.",
+      "evidence": "docs/W22_ONNX_MULTIOUT_SPATIAL.md; actual versioned multi-output SSA opset13..17, native resize and GridSample, ORT same-file comparisons, strict software GPU nearest/Split 17 cases/572 exact. Remaining broader schema/strict linear+GridSample GPU path; six same-size ROI ORT divergences explicitly not accepted."
+    },
+    {
+      "id": "A21-ONX03",
+      "capability": "Native GridSample with coordinate gradients and ONNX lowering",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/tensor/grid_sample.cc",
+          "symbol": "GridSample<T>::Compute (163), coordinate/padding logic",
+          "sha256": "d96add026636bda1bb10edfbe03f60d7594a7601e1631828e63b9abd67299a77",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "W20 spatial/graph/typed importer has no GridSample. Distinct from patch extraction for model vision.",
+      "acceptance": "Native bilinear/nearest NCHW grid sampling with align_corners, zeros/border/reflection, checked finite/shape, actual input and grid adjoints with independent analytic/finite-difference tests, actual same-file ORT and native importer; no unsupported silent fallback.",
+      "status": "PARTIAL",
+      "w21_verified": "W21-SPATIAL01: actual native CPU NCHW GridSample bilinear/nearest, padding and grid/input adjoints; actual ORT1.22 F32 native C same-file. Native importer and device lowering remain open; F64 ORT binary probe unsupported, independent F64 math separately verified.",
+      "evidence": "docs/W22_ONNX_MULTIOUT_SPATIAL.md; actual versioned multi-output SSA opset13..17, native resize and GridSample, ORT same-file comparisons, strict software GPU nearest/Split 17 cases/572 exact. Remaining broader schema/strict linear+GridSample GPU path; six same-size ROI ORT divergences explicitly not accepted."
+    },
+    {
+      "id": "A21-ONX04",
+      "capability": "Native transposed convolution and backward, grouped/dilated",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/nn/conv_transpose.cc",
+          "symbol": "ConvTranspose<T>::Compute (126)",
+          "sha256": "31a68a0a67a86a9e136c88f35cae6cb51f575d8cebd3461e5419406a21c69fb1",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "Existing conv1d/conv2d, pool/unfold and spatial Vulkan are forward convolution only; no ConvTranspose in typed ONNX importer or native spatial API.",
+      "acceptance": "Native transposed convolution with groups, stride/dilation/padding/output padding and shape inference, backward input/weight/bias independently checked, actual same-file ORT and native CPU/software device route with unsupported capability errors.",
+      "status": "OPEN"
+    },
+    {
+      "id": "A21-ONX05",
+      "capability": "Native general Einsum contraction parser and optimized execution",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/math/einsum.cc",
+          "symbol": "Einsum::Compute (20), equation and contraction dispatch",
+          "sha256": "c3b0074745b5c29243b6ad924eae0384324cc352280cd8c034cca4f88d5f8e88",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "Native matmul, broadcast and reduction exist; no general equation parser, repeated diagonal axes, ellipsis or contraction plan in typed ONNX import.",
+      "acceptance": "Parse/validate explicit and implicit outputs, ellipsis/diagonals/reductions, bounded contraction path cost/memory and native execution, independent index oracle and actual ORT same-file multioperand/rank tests including invalid dimensions.",
+      "status": "OPEN"
+    },
+    {
+      "id": "A21-ONX06",
+      "capability": "Native tensor TopK paired values and indices",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/math/top_k.cc",
+          "symbol": "TopK::Compute (457+,556+), output shapes (342/391)",
+          "sha256": "17b98785f4adcd03cf5a38e8b047c23180d311a7ad22b3e4cf3bc4aadf43e393",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "Native text sampler top-k does not provide a general tensor-axis TopK ONNX op or multi-output typed result.",
+      "acceptance": "Native rank/axis top-k, sorted and unsorted contract, deterministic tie indices, dynamic K and bounds, native typed multi-output import, actual ORT and independent stable sort oracle, not merely decoder sampling.",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_ONNX_MULTIOUT_SPATIAL.md; dynamic K stable paired value/index native rank/axis TopK, sorted and unsorted, 210 native cases/5,660 exact, 84 ORT +2 unsorted; explicit strict GPU rejection on current unsupported route."
+    },
+    {
+      "id": "A21-ONX07",
+      "capability": "Native detection NonMaxSuppression",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/object_detection/non_max_suppression.cc",
+          "symbol": "NonMaxSuppression::Compute (121)",
+          "sha256": "9f28007045f4f733dbdc174d4afb288c110690fe249c1d008321071582c48bb7",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "No native detection NMS op in spatial/typed importer, distinct from token selection or scalar top-k.",
+      "acceptance": "Native batched class-aware box selection with corner/center format, score/IoU thresholds, max count, stable ties, empty/degenerate boxes and checked geometry, actual ORT exact selected triplet IDs and native import.",
+      "status": "OPEN"
+    },
+    {
+      "id": "A21-ONX08",
+      "capability": "ONNX recurrent multi-output GRU/LSTM with actual sequence contracts",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/rnn/deep_cpu_lstm.cc",
+          "symbol": "DeepCpuLstmOp::Compute (278)",
+          "sha256": "6668e5e641a95c04cbb159b34e1e2ad4454ae76b30102f069d78b5fd891f1c11",
+          "license": "MIT"
+        },
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/rnn/deep_cpu_gru.cc",
+          "symbol": "DeepCpuGruOp::Compute (341), ComputeImpl (359), UniDirectionalGru::Compute (615+)",
+          "sha256": "1e477ad37b6d29cf297f2bcca77e5bbf6a5c5a8405678c0a635873a84195d20c",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "Existing aixr-spatial-sequence/src/recurrent.rs native GRU/LSTM and W20 hybrid state, but no actual ONNX recurrent op import with sequence_lens, reverse/bidirectional outputs and optional ports.",
+      "acceptance": "Native ONNX recurrent lowering with standard gate ordering, ONNX layout and activations, explicit sequence lengths and optional initial/final state, paired outputs and reverse/bidirectional, same-file real ORT per-output checks and independent recurrent equations.",
+      "status": "OPEN"
+    },
+    {
+      "id": "A21-ONX09",
+      "capability": "Native sequence-valued graph execution and exchange",
+      "priority": "P2",
+      "relative_effort_points": 20,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/providers/cpu/sequence/sequence_ops.cc",
+          "symbol": "SequenceLength::Compute (32), SequenceAt (84), SequenceInsert (210), SequenceConstruct (308), SplitToSequence (352)",
+          "sha256": "3be0b950c46989d9d5dc13432768a7012f2e460f15843dfa67b68915e3b61a74",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "Current typed graph values and port contracts are tensor-only; region tuple and scheduler requests do not establish first-class ONNX sequence values.",
+      "acceptance": "Native typed owned tensor sequence and optional empty state, construct/length/at/insert/erase/split/concat with variable element shape and checked dtype, bounded sequence effects, lifetime and native same-file ORT tests including invalid indices.",
+      "status": "OPEN"
+    },
+    {
+      "id": "A21-ONX10",
+      "capability": "Native ONNX external tensor data and secure bounded loading",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "sources": [
+        {
+          "repo": "microsoft/onnxruntime",
+          "commit": "f217402897f40ebba457e2421bc0a4702771968e",
+          "path": "onnxruntime/core/framework/tensorprotoutils.cc",
+          "symbol": "ReadExternalDataForTensor (172), GetExternalDataInfo (233)",
+          "sha256": "25e94ec68264c552015bd5cdd1b6d4c2da00b9fb1334e2517f88ec2d8f2e79d1",
+          "license": "MIT"
+        }
+      ],
+      "baseline_gap": "Native GGUF/safetensors mapped/sharded input exists, but inline ONNX initializer parser does not expose ONNX model-relative external data, length/offset and secure mapping semantics.",
+      "acceptance": "Explicit caller-owned source root, no traversal or symlink escape, bounded offset/length/dtype/shape and checksum/identity as declared, checked file mapping without unbounded copies, actual ORT same-file external initializer parity, malformed path/offset/truncated data rejection before execution.",
+      "status": "OPEN"
+    }
+  ],
+  "acceptance_note": "No complete credit yet. Two native CPU operator slices implemented and verified, but complete broader importer/operator rows remain open. Distinct third index, not retroactive change to prior counts.",
+  "previous": "onnx-extension-w21.json",
+  "completed_rows": 1,
+  "remaining_rows": 9,
+  "completed_relative_effort_points": 8,
+  "remaining_relative_effort_points": 156
+}

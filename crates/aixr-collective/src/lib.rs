@@ -6,11 +6,49 @@
 //! or distributed performance claim is made by this implementation.
 mod compute;
 mod expert;
+pub mod spmd;
 pub use expert::{
     execute_expert_parallel, ExpertLimits, ExpertOutput, ExpertPlacement, ExpertRankInput,
     ExpertRankStats, ExpertReplica, ExpertRoute, ExpertWeights, RoutedExpert,
 };
+pub mod elastic_checkpoint;
+mod fsdp;
+pub mod fsdp_model;
+mod optimizer_offload;
+mod packed_optimizer;
+pub mod pipeline_training;
+pub mod tensor_parallel;
+pub use optimizer_offload::{
+    reopen_offload_generation, OffloadLimits, OffloadStats, OffloadTicket, OffloadUpdate,
+    OptimizerOffload, OptimizerTier,
+};
+pub use packed_optimizer::{
+    PackedAlgorithm, PackedGradient, PackedMemoryPlan, PackedOptimizer, PackedOptimizerLimits,
+    PackedParameter, PackedStep, PackedStepOptions, PackedTensorInfo,
+};
+mod gradient_buckets;
+mod gradient_consensus;
+pub use fsdp::{
+    load_fsdp_checkpoint, reshard_layer, save_fsdp_checkpoint, FsdpConfig, FsdpLayer, FsdpLimits,
+    FsdpMemory, FsdpShard, FsdpStep,
+};
+pub use gradient_buckets::{
+    BucketLimits, BucketOutcome, BucketPlan, BucketStats, GradientSlot, ReadyBuckets,
+};
+mod sample_order;
+mod zero_adam;
+pub use sample_order::{
+    GlobalBatch, GlobalSampler, SamplerCheckpoint, SamplerConfig, SamplerLimits,
+};
+pub use zero_adam::{
+    Partition, ZeroAdam, ZeroAdamConfig, ZeroLimits, ZeroMemory, ZeroStage, ZeroStep,
+    ZeroStepMetrics,
+};
 mod loopback;
+pub use gradient_consensus::{
+    global_gradient_clip, sharded_sgd_step, ClipConsensus, DynamicLossScaler, GradientClip,
+    GradientConsensus, ShardedSgdConfig, ShardedStep,
+};
 mod point_to_point;
 use aixr_core::Tensor;
 pub use loopback::{LoopbackConfig, LoopbackCoordinator, LoopbackRank, LoopbackStatistics};

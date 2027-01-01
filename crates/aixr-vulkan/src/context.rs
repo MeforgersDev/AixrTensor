@@ -29,6 +29,7 @@ pub(crate) struct Context {
     pub(crate) session_id: u64,
     pub(crate) compute_profile: Mutex<Option<crate::backend::compute_profile::Profiler>>,
     pub(crate) native_cache: Mutex<Option<crate::pipeline_cache::NativePipelineCache>>,
+    pub(crate) transient: Mutex<crate::transient_pool::TransientPool>,
     pub(crate) ledger: Arc<crate::ledger::MemoryLedger>,
     // Instance retained until device/dispatch-table destruction.
     pub(crate) instance: Option<Arc<InstanceState>>,
@@ -220,6 +221,7 @@ impl Context {
             session_id,
             compute_profile: Mutex::new(None),
             native_cache: Mutex::new(None),
+            transient: Mutex::new(crate::transient_pool::TransientPool::default()),
             ledger,
             instance: Some(instance),
             device,
@@ -269,12 +271,20 @@ impl Context {
     fn recover_submit_failure(&self, err: vk::Result) {
         if err == vk::Result::ERROR_DEVICE_LOST {
             self.health.store(LOST, Ordering::Release);
+            self.transient
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(self);
             return;
         }
         match unsafe { self.device.device_wait_idle() } {
             Ok(()) => {}
             Err(e) if e == vk::Result::ERROR_DEVICE_LOST => {
-                self.health.store(LOST, Ordering::Release)
+                self.health.store(LOST, Ordering::Release);
+                self.transient
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain(self);
             }
             Err(_) => self.health.store(UNKNOWN, Ordering::Release),
         }
@@ -380,6 +390,12 @@ impl Drop for Context {
         if let Some(p) = profile {
             p.destroy(self);
         }
+        let mut transient = std::mem::take(
+            self.transient
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        transient.drain(self);
         unsafe {
             // Every synchronous submission awaited its fence. Async event owners
             // retain Context until they drain. Device-lost is
@@ -407,8 +423,10 @@ impl Drop for Context {
 pub(crate) struct NativeSubmission {
     ctx: Arc<Context>,
     pool: vk::CommandPool,
+    command: vk::CommandBuffer,
     fence: vk::Fence,
     armed: bool,
+    completed: bool,
     submitted_at: Instant,
 }
 
@@ -422,34 +440,64 @@ impl Context {
             .info
             .compute_queue_family
             .ok_or_else(|| Error::Internal("missing compute queue".into()))?;
-        let pool = unsafe {
-            self.device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(family)
-                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                None,
-            )
-        }
-        .map_err(|e| Error::vk("vkCreateCommandPool", e))?;
-        let mut submission = NativeSubmission {
-            ctx: self.clone(),
-            pool,
-            fence: vk::Fence::null(),
-            armed: false,
-            submitted_at: Instant::now(),
+        let recycled = self
+            .transient
+            .lock()
+            .map_err(|_| Error::Internal("transient pool poisoned".into()))?
+            .command();
+        let mut submission = if let Some(slot) = recycled {
+            NativeSubmission {
+                ctx: self.clone(),
+                pool: slot.pool,
+                command: slot.command,
+                fence: slot.fence,
+                armed: false,
+                completed: false,
+                submitted_at: Instant::now(),
+            }
+        } else {
+            let pool = unsafe {
+                self.device.create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(family)
+                        .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                    None,
+                )
+            }
+            .map_err(|e| Error::vk("vkCreateCommandPool", e))?;
+            let mut submission = NativeSubmission {
+                ctx: self.clone(),
+                pool,
+                command: vk::CommandBuffer::null(),
+                fence: vk::Fence::null(),
+                armed: false,
+                completed: false,
+                submitted_at: Instant::now(),
+            };
+            self.transient
+                .lock()
+                .map_err(|_| Error::Internal("transient pool poisoned".into()))?
+                .new_command();
+            submission.command = unsafe {
+                self.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+            }
+            .map_err(|e| Error::vk("vkAllocateCommandBuffers", e))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Internal("empty command allocation".into()))?;
+            submission.fence = unsafe {
+                self.device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            }
+            .map_err(|e| Error::vk("vkCreateFence", e))?;
+            submission
         };
-        let command = unsafe {
-            self.device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-        }
-        .map_err(|e| Error::vk("vkAllocateCommandBuffers", e))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::Internal("empty command allocation".into()))?;
+        let command = submission.command;
         unsafe {
             self.device.begin_command_buffer(
                 command,
@@ -461,11 +509,6 @@ impl Context {
         record(command);
         unsafe { self.device.end_command_buffer(command) }
             .map_err(|e| Error::vk("vkEndCommandBuffer", e))?;
-        submission.fence = unsafe {
-            self.device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-        }
-        .map_err(|e| Error::vk("vkCreateFence", e))?;
         let buffers = [command];
         let submits = [vk::SubmitInfo::default().command_buffers(&buffers)];
         let _queue_guard = self
@@ -532,6 +575,7 @@ impl NativeSubmission {
             Ok(false) => Ok(None),
             Ok(true) => {
                 self.armed = false;
+                self.completed = true;
                 Ok(Some(self.submitted_at.elapsed()))
             }
             Err(err) => {
@@ -558,14 +602,18 @@ impl Drop for NativeSubmission {
                 break;
             }
         }
-        if self.ctx.may_destroy() {
-            unsafe {
-                if self.fence != vk::Fence::null() {
-                    self.ctx.device.destroy_fence(self.fence, None);
-                }
-                self.ctx.device.destroy_command_pool(self.pool, None);
-            }
-        }
+        // Even on a poisoned bookkeeping mutex the existing resource
+        // safety contract is retained. Never cache a failed or unobserved slot.
+        let slot = crate::transient_pool::CommandSlot {
+            pool: self.pool,
+            command: self.command,
+            fence: self.fence,
+        };
+        self.ctx
+            .transient
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .return_command(&self.ctx, slot, self.completed);
     }
 }
 
@@ -692,6 +740,43 @@ mod native_event_tests {
     }
 
     #[test]
+    #[ignore = "actual Vulkan objects with injected idle device-loss classification"]
+    fn actual_transient_idle_slots_retired_after_injected_device_lost() {
+        let ctx = Context::new(
+            AdapterSelector::Index(0),
+            AdapterPolicy::AnyVulkan,
+            crate::MemoryBudget::UNLIMITED,
+        )
+        .unwrap();
+        ctx.transient
+            .lock()
+            .unwrap()
+            .configure(
+                &ctx,
+                crate::TransientPoolConfig {
+                    max_idle_commands: 2,
+                    max_idle_descriptors: 2,
+                },
+            )
+            .unwrap();
+        let mut work = ctx.submit_native(|_| {}).unwrap();
+        assert!(matches!(work.observe(Duration::MAX), Ok(Some(_))));
+        drop(work);
+        let before = ctx.transient.lock().unwrap().stats();
+        assert_eq!(before.idle_commands, 1);
+        // No actual device loss is caused: the real driver is idle, and we
+        // exercise the production terminal-state classification.
+        ctx.recover_submit_failure(vk::Result::ERROR_DEVICE_LOST);
+        let after = ctx.transient.lock().unwrap().stats();
+        assert_eq!(after.idle_commands, 0);
+        assert_eq!(after.command_destroyed, before.command_destroyed + 1);
+        assert!(matches!(
+            ctx.submit_native(|_| {}),
+            Err(Error::UnusableDevice)
+        ));
+    }
+
+    #[test]
     #[ignore = "requires actual Vulkan ICD"]
     fn actual_unsignalled_fence_observation_and_timeout() {
         let index = std::env::var("AIXR_VULKAN_DEVICE").map_or(0, |v| v.parse().unwrap());
@@ -724,8 +809,10 @@ mod native_event_tests {
         let mut event = NativeSubmission {
             ctx: ctx.clone(),
             pool,
+            command: vk::CommandBuffer::null(),
             fence,
             armed: true,
+            completed: false,
             submitted_at: Instant::now(),
         };
         let polled = event.observe(Duration::ZERO);

@@ -1,0 +1,36 @@
+#version 450
+// Merge per-page online-softmax summaries with independent normalization.
+// Data layout [page][query][width+2], last entries maximum and exponential
+// mass. No K/V payload, repeated quantization, or dense score matrix here.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer A {uint values[];} a;
+layout(set=0,binding=1,std430) readonly buffer B {uint unused[];} b;
+layout(set=0,binding=2,std430) writeonly buffer O {uint values[];} out_data;
+layout(set=0,binding=3,std430) readonly buffer P {uint values[];} p;
+void main(){
+    uint pages=p.values[0], queries=p.values[1],width=p.values[2];
+    uint index=gl_GlobalInvocationID.x;
+    if(index>=queries*width)return;
+    uint query=index/width,column=index%width,stride=width+2u;
+    float maximum=0.,mass=0.,average=0.;
+    for(uint page=0u;page<pages;++page){
+        uint src=(page*queries+query)*stride;
+        float local_average=uintBitsToFloat(a.values[src+column]);
+        float local_max=uintBitsToFloat(a.values[src+width]);
+        float local_mass=uintBitsToFloat(a.values[src+width+1u]);
+        if(isnan(local_average)||isinf(local_average)||isnan(local_max)||isinf(local_max)
+            ||isnan(local_mass)||isinf(local_mass)||local_mass<=0.){
+            out_data.values[index]=0x7fc00000u;return;
+        }
+        if(page==0u){maximum=local_max;mass=local_mass;average=local_average;}
+        else {
+            float next_max=max(maximum,local_max);
+            float old_mass=mass*exp(maximum-next_max);
+            float new_mass=local_mass*exp(local_max-next_max);
+            mass=old_mass+new_mass;
+            average=average*(old_mass/mass)+local_average*(new_mass/mass);
+            maximum=next_max;
+        }
+    }
+    out_data.values[index]=floatBitsToUint(average);
+}

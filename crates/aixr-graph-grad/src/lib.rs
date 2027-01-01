@@ -31,10 +31,18 @@ mod advanced;
 mod checkpoint;
 mod lowering;
 mod rematerialize;
+mod scan;
 pub use accumulation::{HalfAppend, HalfExecutionLimits, HalfStatistics, HalfWindowTrainer};
 pub use accumulation::{WindowDatasetProgress, WindowDatasetTrainer, WindowDatasetUpdate};
 pub use advanced::Expansion;
-pub use rematerialize::{RecomputeConfig, RecomputeStatistics, RecomputedGradients};
+pub use rematerialize::{
+    OffloadConfig, OffloadStatistics, OffloadedGradients, RecomputeConfig, RecomputeStatistics,
+    RecomputedGradients,
+};
+pub use scan::{
+    CarryBinding, PredicateGraph, ScanForward, ScanInput, ScanLimits, ScanOutput, ScanPlan,
+    ScanRegion, ScanSpec, ScanStatistics,
+};
 mod trainer;
 pub use trainer::{SgdConfig, Step, Trainer};
 

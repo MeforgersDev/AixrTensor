@@ -1,0 +1,45 @@
+#version 450
+// Persistent workgroups claim distinct (output tile,K panel) tasks from a
+// resident integer atomic ticket. Each partial plane has exclusive writers.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer X { float values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Y { float values[]; } y;
+layout(set=0,binding=2,std430) buffer Ticket {uint next;} queue_ticket;
+layout(set=0,binding=3,std430) writeonly buffer Partial { float values[]; } partial;
+layout(set=0,binding=4,std430) readonly buffer Params { uint values[]; } params;
+shared float tile_a[8][8];
+shared float tile_b[8][8];
+shared uint ticket;
+void main() {
+    uint m=params.values[0], k=params.values[1], n=params.values[2], partitions=params.values[3];
+    uint tx=params.values[4],ty=params.values[5],tasks=params.values[6];
+    uint lx=gl_LocalInvocationID.x, ly=gl_LocalInvocationID.y;
+    for(;;){
+        if(lx==0u && ly==0u)ticket=atomicAdd(queue_ticket.next,1u);
+        barrier();
+        if(ticket>=tasks)break;
+        uint task=ticket;
+        uint p=task/(tx*ty);
+        uint tile=task%(tx*ty);
+    uint q=k/partitions, r=k%partitions;
+    uint begin=p*q+min(p,r);
+    uint length=q+uint(p<r);
+    uint row=(tile/tx)*8u+ly, col=(tile%tx)*8u+lx;
+    precise float acc=0.0;
+    uint tiles=length/8u+uint(length%8u!=0u);
+    for(uint t=0u;t<tiles;++t) {
+        uint ka=t*8u+lx, kb=t*8u+ly;
+        tile_a[ly][lx]=0.0;
+        tile_b[ly][lx]=0.0;
+        if(row<m && ka<length) tile_a[ly][lx]=x.values[row*k+begin+ka];
+        if(col<n && kb<length) tile_b[ly][lx]=y.values[(begin+kb)*n+col];
+        barrier();
+        for(uint j=0u;j<8u;++j) {
+            if(t*8u+j<length) acc += tile_a[ly][j]*tile_b[j][lx];
+        }
+        barrier();
+    }
+    if(row<m && col<n) partial.values[p*m*n+row*n+col]=acc;
+    barrier(); // all invocations finished using the shared ticket/tiles
+    }
+}

@@ -114,6 +114,9 @@ impl Tokenizer {
         if bytes.is_empty() {
             return Ok(());
         }
+        if let Some(unigram) = &self.unigram {
+            return unigram.segment(self, bytes, result, work);
+        }
         work.charge(bytes.len())?;
         let mut nodes = Vec::new();
         nodes

@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "spatial_common.glsl"
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Input { uint values[]; } src;
+layout(set=0,binding=1,std430) readonly buffer Weights { uint values[]; } weights;
+layout(set=0,binding=2,std430) readonly buffer Bias { uint values[]; } bias;
+layout(set=0,binding=3,std430) writeonly buffer Output { uint values[]; } outbuf;
+layout(set=0,binding=4,std430) readonly buffer Params { uint values[]; } p;
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=p.values[0])return;
+    uint ci=p.values[1],ih=p.values[2],iw=p.values[3],co=p.values[4],oh=p.values[5],ow=p.values[6];
+    uint gi=p.values[7],go=p.values[8],kh=p.values[9],kw=p.values[10],sy=p.values[11],sx=p.values[12];
+    uint dy=p.values[13],dx=p.values[14],py=p.values[15],px=p.values[16];
+    uint ox=i%ow,oy=(i/ow)%oh,oc=(i/ow/oh)%co,batch=i/ow/oh/co;
+    uint first=(oc/go)*gi,sum=0u;
+    for(uint ic=0u;ic<gi;++ic){
+        for(uint ky=0u;ky<kh;++ky){
+            uint yy=oy+py,dd=ky*dy;
+            if(yy<dd||(yy-dd)%sy!=0u||(yy-dd)/sy>=ih)continue;
+            uint y=(yy-dd)/sy;
+            for(uint kx=0u;kx<kw;++kx){
+                uint xx=ox+px,df=kx*dx;
+                if(xx<df||(xx-df)%sx!=0u||(xx-df)/sx>=iw)continue;
+                uint x=(xx-df)/sx;
+                uint a=((batch*ci+first+ic)*ih+y)*iw+x;
+                uint b=(((first+ic)*go+oc%go)*kh+ky)*kw+kx;
+                sum=sum_bits(sum,product_bits(src.values[a],weights.values[b]));
+            }
+        }
+    }
+    if(p.values[17]!=0u)sum=sum_bits(sum,bias.values[oc]);
+    outbuf.values[i]=sum;
+}

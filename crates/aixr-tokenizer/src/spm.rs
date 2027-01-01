@@ -250,6 +250,7 @@ pub fn from_llama_gguf(g: &Gguf<'_>, limits: Limits) -> Result<Tokenizer> {
             normal,
         }),
         ranked_bpe: None,
+        unigram: None,
     })
 }
 

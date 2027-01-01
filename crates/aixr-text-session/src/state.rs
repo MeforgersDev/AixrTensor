@@ -32,6 +32,9 @@ fn decode_status(x: u8) -> Result<Status> {
 }
 impl Session<'_, '_> {
     pub fn checkpoint(&self) -> Result<Vec<u8>> {
+        self.checkpoint_with_cap(self.engine.limits.max_checkpoint_bytes)
+    }
+    fn checkpoint_with_cap(&self, cap: usize) -> Result<Vec<u8>> {
         let count = add(self.prompt.len(), self.generated.len())?;
         let version = match self.sampling() {
             Sampling::Greedy => GREEDY_VERSION,
@@ -44,7 +47,7 @@ impl Session<'_, '_> {
             _ => add(add(HEADER, SAMPLE_BYTES)?, ADVANCED_BYTES)?,
         };
         let size = add(header, mul(count, 4)?)?;
-        if size > self.engine.limits.max_checkpoint_bytes {
+        if size > cap {
             return Err(Error::Limit("checkpoint bytes"));
         }
         let mut v = Vec::new();
@@ -276,9 +279,12 @@ impl Session<'_, '_> {
     /// sampler state, not the legacy replay-verified history-only format.
     /// Snapshot integrity cannot authenticate who supplied the state.
     pub fn checkpoint_native(&self) -> Result<Vec<u8>> {
+        self.checkpoint_native_with_cap(self.engine.limits.max_checkpoint_bytes)
+    }
+    pub(crate) fn checkpoint_native_with_cap(&self, requested_cap: usize) -> Result<Vec<u8>> {
         use sha2::{Digest, Sha256};
-        let history = self.checkpoint()?;
-        let cap = self.engine.limits.max_checkpoint_bytes;
+        let cap = self.engine.limits.max_checkpoint_bytes.min(requested_cap);
+        let history = self.checkpoint_with_cap(cap)?;
         let logits_len = mul(self.logits.len(), 4)?;
         let overhead = add(
             add(add(NATIVE_HEADER, history.len())?, logits_len)?,

@@ -1,0 +1,34 @@
+#version 450
+// One invocation per head/token row. Input finite F32, scale is one
+// float word per row; following words are symmetric packed codes.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer A {uint values[];} a;
+layout(set=0,binding=1,std430) readonly buffer B {uint unused[];} b;
+layout(set=0,binding=2,std430) writeonly buffer O {uint values[];} out_data;
+layout(set=0,binding=3,std430) readonly buffer P {uint values[];} p;
+void main(){
+    uint row=gl_GlobalInvocationID.x;
+    uint rows=p.values[0], width=p.values[1], bits=p.values[2], stride=p.values[3];
+    if(row>=rows)return;
+    uint start=row*width, dst=row*stride, per=32u/bits;
+    float maximum=0.;
+    for(uint j=0u;j<width;++j)maximum=max(maximum,abs(uintBitsToFloat(a.values[start+j])));
+    float bound=bits==8u?127.:7.;
+    // Clamping the scale above denormal range is part of the wire contract.
+    // A zero row stores 1.0 as its scale and all zero signed codes.
+    float scale=maximum==0.?1.:max(maximum/bound,1.17549435e-38);
+    if(isinf(scale*bound))scale=uintBitsToFloat(floatBitsToUint(scale)-1u);
+    out_data.values[dst]=floatBitsToUint(scale);
+    uint mask=(1u<<bits)-1u;
+    for(uint w=1u;w<stride;++w){
+        uint packed=0u;
+        for(uint lane=0u;lane<per;++lane){
+            uint j=(w-1u)*per+lane;
+            if(j<width){
+                int code=int(roundEven(clamp(uintBitsToFloat(a.values[start+j])/scale,-bound,bound)));
+                packed|=(uint(code)&mask)<<(lane*bits);
+            }
+        }
+        out_data.values[dst+w]=packed;
+    }
+}

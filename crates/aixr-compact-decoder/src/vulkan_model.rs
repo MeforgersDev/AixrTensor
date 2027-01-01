@@ -13,13 +13,16 @@ use aixr_gguf_matmul::Matrix;
 use aixr_precision::{CompactTensor, FloatFormat};
 use aixr_vulkan::{
     AttentionOptions, AttentionShape, AxisShape, BinaryOp, GgmlWorkLimit, GpuBuffer,
-    GpuCompactOperand, GpuCompactTensor, GpuGgmlMatrix, GpuIndices, RowReduction, TransferBudget,
-    UnaryOp, VulkanBackend,
+    GpuCompactOperand, GpuCompactTensor, GpuGgmlMatrix, GpuIndices, GpuPagedPackedKv,
+    PackedKvFormat, RowReduction, TransferBudget, UnaryOp, VulkanBackend,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+mod cache_snapshot;
+mod continuous;
 mod request_batch;
+pub use continuous::*;
 pub use request_batch::{
     append_grouped_requests, append_grouped_requests_device, GroupedBatchLimits, GroupedBatchReport,
 };
@@ -673,6 +676,7 @@ pub struct VulkanModel {
     base_projection_terms: usize,
     hd: usize,
     limits: Limits,
+    default_cache_format: CacheFormat,
     layers: Vec<DeviceLayer>,
     embedding: Arc<DeviceMatrix>,
     output: Arc<DeviceMatrix>,
@@ -685,6 +689,16 @@ pub struct VulkanModel {
 }
 impl VulkanModel {
     pub fn upload(model: &Model<'_>, gpu: VulkanBackend, limits: Limits) -> Result<Self> {
+        Self::upload_for_cache(model, gpu, limits, CacheFormat::F32)
+    }
+    /// Admit a model against its selected resident KV wire format rather than
+    /// requiring a dense cache budget even when only packed execution is used.
+    pub fn upload_for_cache(
+        model: &Model<'_>,
+        gpu: VulkanBackend,
+        limits: Limits,
+        cache_format: CacheFormat,
+    ) -> Result<Self> {
         gpu.check_health()?;
         let c = &model.config;
         if model.gemma_fp16_gelu {
@@ -766,13 +780,8 @@ impl VulkanModel {
             )?,
             checked_add(report.vector_bytes, report.immutable_rope_and_index_bytes)?,
         )?;
-        let max_cache = checked_mul(
-            checked_mul(
-                checked_mul(checked_mul(c.layers, c.max_sequence)?, kv_width)?,
-                2,
-            )?,
-            4,
-        )?;
+        let max_cache =
+            cache_format.geometry_payload(c.layers, c.kv_heads, model.head_dim, c.max_sequence)?;
         if report.resident_logical_bytes > limits.max_resident_bytes {
             return Err(Error::Limit("resident weights/table"));
         }
@@ -847,6 +856,7 @@ impl VulkanModel {
             base_projection_terms: projection_terms,
             hd: model.head_dim,
             limits,
+            default_cache_format: cache_format,
             layers,
             embedding,
             output,
@@ -860,6 +870,9 @@ impl VulkanModel {
     }
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    pub fn default_cache_format(&self) -> CacheFormat {
+        self.default_cache_format
     }
     pub fn identity(&self) -> [u8; 32] {
         self.identity
@@ -1025,6 +1038,13 @@ impl VulkanModel {
         })
     }
     pub fn session_with_adapter(&self, lease: AdapterLease) -> Result<Session<'_>> {
+        self.session_with_adapter_and_cache_format(lease, self.default_cache_format)
+    }
+    pub fn session_with_adapter_and_cache_format(
+        &self,
+        lease: AdapterLease,
+        cache_format: CacheFormat,
+    ) -> Result<Session<'_>> {
         if lease.0.owner != self.gpu.session_id()
             || lease.0.base != self.base_identity
             || self.identity != self.base_identity
@@ -1036,11 +1056,18 @@ impl VulkanModel {
         {
             return Err(Error::Limit("request adapter budget"));
         }
-        let mut s = self.session()?;
+        let mut s = self.session_with_cache_format(cache_format)?;
         s.request_adapter = Some(lease);
         Ok(s)
     }
     pub fn session(&self) -> Result<Session<'_>> {
+        self.session_with_cache_format(self.default_cache_format)
+    }
+    pub fn session_with_cache_format(&self, cache_format: CacheFormat) -> Result<Session<'_>> {
+        let capacity = cache_format.payload_bytes(self, self.config.max_sequence)?;
+        if capacity > self.limits.max_cache_bytes {
+            return Err(Error::Limit("configured maximum cache format"));
+        }
         let mut cache = reserve(self.layers.len())?;
         for _ in &self.layers {
             let mut heads = reserve(self.config.kv_heads)?;
@@ -1050,16 +1077,146 @@ impl VulkanModel {
         Ok(Session {
             model: self,
             request_adapter: None,
+            cache_format,
             cache,
             position: 0,
             report: DecodeReport::default(),
         })
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheFormat {
+    F32,
+    Packed(PackedKvFormat),
+}
+/// Bounded host page-table entries; each complete device page owns its
+/// exact packed payload. No global cross-request allocator is implied.
+pub const NATIVE_PACKED_PAGE_ROWS: usize = 32;
+impl CacheFormat {
+    fn geometry_payload(
+        self,
+        layers: usize,
+        heads: usize,
+        hd: usize,
+        position: usize,
+    ) -> Result<usize> {
+        let row = match self {
+            Self::F32 => checked_mul(hd, 4)?,
+            Self::Packed(fmt) => {
+                if position.div_ceil(NATIVE_PACKED_PAGE_ROWS) > 4096 {
+                    return Err(Error::Limit("native packed cache page table"));
+                }
+                fmt.row_bytes(hd)?
+            }
+        };
+        checked_mul(
+            checked_mul(checked_mul(checked_mul(position, layers)?, heads)?, row)?,
+            2,
+        )
+    }
+    fn payload_bytes(self, model: &VulkanModel, position: usize) -> Result<usize> {
+        self.geometry_payload(
+            model.config.layers,
+            model.config.kv_heads,
+            model.hd,
+            position,
+        )
+    }
+    fn prefix_copy_bytes(self, model: &VulkanModel, position: usize) -> Result<usize> {
+        self.payload_bytes(
+            model,
+            match self {
+                Self::F32 => position,
+                Self::Packed(_) => position % NATIVE_PACKED_PAGE_ROWS,
+            },
+        )
+    }
+}
 #[derive(Clone)]
-struct HeadCache {
-    key: GpuBuffer,
-    value: GpuBuffer,
+enum HeadCache {
+    F32 {
+        key: GpuBuffer,
+        value: GpuBuffer,
+    },
+    Packed {
+        key: GpuPagedPackedKv,
+        value: GpuPagedPackedKv,
+    },
+}
+impl HeadCache {
+    fn allocation_bytes(&self) -> Result<u64> {
+        let (key, value) = match self {
+            Self::F32 { key, value } => (key.allocation_bytes(), value.allocation_bytes()),
+            Self::Packed { key, value } => (key.allocation_bytes()?, value.allocation_bytes()?),
+        };
+        key.checked_add(value).ok_or(Error::Overflow)
+    }
+    fn payload_bytes(&self) -> Result<u64> {
+        let (key, value) = match self {
+            Self::F32 { key, value } => (key.logical_bytes(), value.logical_bytes()),
+            Self::Packed { key, value } => (key.payload_bytes()?, value.payload_bytes()?),
+        };
+        key.checked_add(value).ok_or(Error::Overflow)
+    }
+    fn prefix(&self, gpu: &VulkanBackend, position: usize, hd: usize) -> Result<Self> {
+        Ok(match self {
+            Self::F32 { key, value } => {
+                let len = checked_mul(position, hd)?;
+                Self::F32 {
+                    key: gpu
+                        .copy_device_buffer(key, 0..len, TransferBudget::UNLIMITED)?
+                        .0,
+                    value: gpu
+                        .copy_device_buffer(value, 0..len, TransferBudget::UNLIMITED)?
+                        .0,
+                }
+            }
+            Self::Packed { key, value } => Self::Packed {
+                key: gpu.prefix_paged_kv(key, position)?,
+                value: gpu.prefix_paged_kv(value, position)?,
+            },
+        })
+    }
+    fn attention(
+        &self,
+        gpu: &VulkanBackend,
+        query: &GpuBuffer,
+        group: usize,
+        rows: usize,
+        hd: usize,
+        scale: f32,
+    ) -> Result<GpuBuffer> {
+        Ok(match self {
+            Self::F32 { key, value } => gpu.scaled_dot_product_attention_buffers(
+                query,
+                key,
+                value,
+                AttentionShape {
+                    batches: 1,
+                    query_rows: group,
+                    key_rows: rows,
+                    head_width: hd,
+                    value_width: hd,
+                },
+                AttentionOptions {
+                    causal: false,
+                    mask: None,
+                    scale: Some(scale),
+                },
+            )?,
+            Self::Packed { key, value } => {
+                if key.rows() != rows
+                    || value.rows() != rows
+                    || key.width() != hd
+                    || value.width() != hd
+                {
+                    return Err(Error::Invalid("packed model cache geometry"));
+                }
+                gpu.paged_packed_kv_attention(query, key, value, group, scale)?
+                    .0
+            }
+        })
+    }
 }
 type Cache = Vec<Vec<Option<HeadCache>>>;
 
@@ -1076,6 +1233,7 @@ struct RunOutput {
 pub struct Session<'a> {
     model: &'a VulkanModel,
     request_adapter: Option<AdapterLease>,
+    cache_format: CacheFormat,
     cache: Cache,
     position: usize,
     report: DecodeReport,
@@ -1087,22 +1245,76 @@ impl Session<'_> {
     pub fn report(&self) -> DecodeReport {
         self.report
     }
+    pub fn cache_format(&self) -> CacheFormat {
+        self.cache_format
+    }
     pub fn cache_payload_bytes(&self) -> Result<usize> {
-        checked_mul(
-            checked_mul(
-                checked_mul(
-                    checked_mul(self.position, self.model.config.layers)?,
-                    self.model.config.kv_heads,
-                )?,
-                self.model.hd,
-            )?,
-            8,
-        )
+        let expected = self.cache_format.payload_bytes(self.model, self.position)?;
+        let actual = self
+            .cache
+            .iter()
+            .flatten()
+            .flatten()
+            .try_fold(0u64, |sum, h| {
+                sum.checked_add(h.payload_bytes()?).ok_or(Error::Overflow)
+            })?;
+        if usize::try_from(actual).map_err(|_| Error::Overflow)? != expected {
+            return Err(Error::Invalid("cache payload accounting"));
+        }
+        Ok(expected)
+    }
+    /// Sum of native allocation accounting for this session's backing.
+    /// Shared fork allocations may also be charged to other sessions.
+    pub fn cache_allocation_bytes(&self) -> Result<u64> {
+        self.cache
+            .iter()
+            .flatten()
+            .flatten()
+            .try_fold(0u64, |sum, h| {
+                sum.checked_add(h.allocation_bytes()?)
+                    .ok_or(Error::Overflow)
+            })
+    }
+    pub fn packed_cache_pages(&self) -> Result<usize> {
+        self.cache
+            .iter()
+            .flatten()
+            .flatten()
+            .try_fold(0usize, |sum, h| {
+                if let HeadCache::Packed { key, value } = h {
+                    checked_add(checked_add(sum, key.page_count())?, value.page_count())
+                } else {
+                    Ok(sum)
+                }
+            })
+    }
+    pub fn shared_packed_cache_pages(&self, other: &Self) -> Result<usize> {
+        if !std::ptr::eq(self.model, other.model)
+            || self.cache_format != other.cache_format
+            || self.adapter_identity() != other.adapter_identity()
+        {
+            return Err(Error::Invalid("packed cache sharing identity"));
+        }
+        self.cache
+            .iter()
+            .flatten()
+            .zip(other.cache.iter().flatten())
+            .try_fold(0usize, |sum, (a, b)| match (a, b) {
+                (
+                    Some(HeadCache::Packed { key: a, value: av }),
+                    Some(HeadCache::Packed { key: b, value: bv }),
+                ) => checked_add(
+                    checked_add(sum, a.shared_page_count(b))?,
+                    av.shared_page_count(bv),
+                ),
+                _ => Ok(sum),
+            })
     }
     pub fn fork(&self) -> Self {
         Self {
             model: self.model,
             request_adapter: self.request_adapter.clone(),
+            cache_format: self.cache_format,
             cache: self.cache.clone(),
             position: self.position,
             report: DecodeReport::default(),
@@ -1116,6 +1328,7 @@ impl Session<'_> {
     pub fn reuse_prefix_from(&mut self, source: &Self, position: usize) -> Result<()> {
         if !std::ptr::eq(self.model, source.model)
             || self.adapter_identity() != source.adapter_identity()
+            || self.cache_format != source.cache_format
         {
             return Err(Error::Invalid("adapter-keyed prefix identity"));
         }
@@ -1141,18 +1354,7 @@ impl Session<'_> {
                     continue;
                 }
                 let old = head.as_ref().ok_or(Error::Invalid("missing cache head"))?;
-                let len = checked_mul(position, self.model.hd)?;
-                let key = self
-                    .model
-                    .gpu
-                    .copy_device_buffer(&old.key, 0..len, TransferBudget::UNLIMITED)?
-                    .0;
-                let value = self
-                    .model
-                    .gpu
-                    .copy_device_buffer(&old.value, 0..len, TransferBudget::UNLIMITED)?
-                    .0;
-                *head = Some(HeadCache { key, value });
+                *head = Some(old.prefix(&self.model.gpu, position, self.model.hd)?);
             }
         }
         self.cache = new;
@@ -1245,6 +1447,7 @@ impl Session<'_> {
                 &mut working,
                 token,
                 position,
+                self.cache_format,
                 &mut scalar_validation,
                 self.request_adapter.as_ref().map(|a| a.0.as_ref()),
             )?;
@@ -1253,13 +1456,7 @@ impl Session<'_> {
             }
             prefix_copy = checked_add(
                 prefix_copy,
-                checked_mul(
-                    checked_mul(
-                        checked_mul(checked_mul(position, m.config.layers)?, m.config.kv_heads)?,
-                        m.hd,
-                    )?,
-                    8,
-                )?,
+                self.cache_format.prefix_copy_bytes(m, position)?,
             )?;
             if download {
                 let row = m.gpu.download(&logits)?;
@@ -1387,14 +1584,33 @@ fn append_head(
     v: GpuBuffer,
     position: usize,
     hd: usize,
+    format: CacheFormat,
 ) -> Result<HeadCache> {
-    match old {
-        None if position == 0 => Ok(HeadCache { key: k, value: v }),
-        Some(old) if position > 0 => Ok(HeadCache {
-            key: gpu.concat_axis_buffers(&old.key, &k, axis(position, hd), 1)?,
-            value: gpu.concat_axis_buffers(&old.value, &v, axis(position, hd), 1)?,
+    match (format, old) {
+        (CacheFormat::F32, None) if position == 0 => Ok(HeadCache::F32 { key: k, value: v }),
+        (CacheFormat::F32, Some(HeadCache::F32 { key, value })) if position > 0 => {
+            Ok(HeadCache::F32 {
+                key: gpu.concat_axis_buffers(key, &k, axis(position, hd), 1)?,
+                value: gpu.concat_axis_buffers(value, &v, axis(position, hd), 1)?,
+            })
+        }
+        (CacheFormat::Packed(fmt), None) if position == 0 => Ok(HeadCache::Packed {
+            key: gpu.pack_paged_kv_rows(&k, 1, hd, fmt, NATIVE_PACKED_PAGE_ROWS)?,
+            value: gpu.pack_paged_kv_rows(&v, 1, hd, fmt, NATIVE_PACKED_PAGE_ROWS)?,
         }),
-        _ => Err(Error::Invalid("KV state position")),
+        (CacheFormat::Packed(fmt), Some(HeadCache::Packed { key, value }))
+            if position > 0
+                && key.rows() == position
+                && value.rows() == position
+                && key.format() == fmt
+                && value.format() == fmt =>
+        {
+            Ok(HeadCache::Packed {
+                key: gpu.append_paged_kv_row(key, &k)?,
+                value: gpu.append_paged_kv_row(value, &v)?,
+            })
+        }
+        _ => Err(Error::Invalid("KV state position or format")),
     }
 }
 fn native_step(
@@ -1402,6 +1618,7 @@ fn native_step(
     cache: &mut Cache,
     token: usize,
     position: usize,
+    cache_format: CacheFormat,
     validation: &mut u64,
     adapter: Option<&RequestWeights>,
 ) -> Result<(GpuBuffer, GpuBuffer)> {
@@ -1482,31 +1699,22 @@ fn native_step(
             let hv = gpu
                 .copy_device_buffer(&v, start..end, TransferBudget::UNLIMITED)?
                 .0;
-            let next = append_head(gpu, head.as_ref(), hk, hv, position, hd)?;
+            let next = append_head(gpu, head.as_ref(), hk, hv, position, hd, cache_format)?;
             let q_start = h * group * hd;
             let q_end = q_start + group * hd;
             let query = gpu
                 .copy_device_buffer(&q, q_start..q_end, TransferBudget::UNLIMITED)?
                 .0;
-            let attended = gpu.scaled_dot_product_attention_buffers(
+            let attended = next.attention(
+                gpu,
                 &query,
-                &next.key,
-                &next.value,
-                AttentionShape {
-                    batches: 1,
-                    query_rows: group,
-                    key_rows: position + 1,
-                    head_width: hd,
-                    value_width: hd,
-                },
-                AttentionOptions {
-                    causal: false,
-                    mask: None,
-                    scale: Some(if model.gemma.is_some() {
-                        1.
-                    } else {
-                        1. / (hd as f32).sqrt()
-                    }),
+                group,
+                position + 1,
+                hd,
+                if model.gemma.is_some() {
+                    1.
+                } else {
+                    1. / (hd as f32).sqrt()
                 },
             )?;
             *head = Some(next);

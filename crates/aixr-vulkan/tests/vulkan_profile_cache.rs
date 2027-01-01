@@ -46,9 +46,25 @@ fn actual_driver_pipeline_cache_fresh_reopen() {
     let cold = Instant::now();
     let n = execute(&b);
     let cold = cold.elapsed();
-    b.save_pipeline_cache_new(&file).unwrap();
+    let export = b.save_pipeline_cache_new_report(&file).unwrap();
     let packet = fs::read(&file).unwrap();
+    assert_eq!(packet, export.packet);
     assert_eq!(packet, b.pipeline_cache_bytes().unwrap());
+    assert_eq!(export.persisted_native_bytes, packet.len() - 80);
+    match export.disposition {
+        PipelineCacheDisposition::ValidatedNative => {
+            assert_eq!(export.driver_bytes, export.persisted_native_bytes)
+        }
+        PipelineCacheDisposition::DriverEmpty => assert_eq!(export.driver_bytes, 0),
+        PipelineCacheDisposition::DriverMalformedHeader => {
+            assert!(export.driver_bytes > 0);
+            assert_eq!(export.persisted_native_bytes, 0);
+        }
+    }
+    println!(
+        "actual driver export: disposition={:?} driver={} persisted={}",
+        export.disposition, export.driver_bytes, export.persisted_native_bytes
+    );
     assert!(b.save_pipeline_cache_new(&file).is_err());
     assert_eq!(packet, fs::read(&file).unwrap());
     let uuid = b.info().uuid;
@@ -64,7 +80,7 @@ fn actual_driver_pipeline_cache_fresh_reopen() {
     assert_eq!(restored.initial_native_bytes, packet.len() - 80);
     if restored.initial_native_bytes == 0 {
         println!(
-            "driver exported no cache payload; reopened native empty cache, no warm-cache claim"
+            "no valid native cache payload persisted; reopened native empty cache, no warm-cache claim"
         );
     }
     assert_eq!(restored.pipeline_cache_uuid, info.pipeline_cache_uuid);
@@ -453,6 +469,7 @@ fn actual_empty_native_cache_import_does_not_fabricate_header() {
     assert_eq!(restored.initial_native_bytes, 0);
     let reopened = execute(&b);
     assert_eq!(original, reopened);
-    let actual = b.pipeline_cache_bytes().unwrap();
-    println!("explicit empty-envelope native import: {} exact scalars, initial 0 bytes, current driver exported {} bytes after execution; 31 nonzero short envelopes rejected",original+reopened,actual.len()-80);
+    let actual = b.pipeline_cache_export().unwrap();
+    assert_eq!(actual.packet.len(), 80 + actual.persisted_native_bytes);
+    println!("explicit empty-envelope native import: {} exact scalars, initial 0 bytes, actual driver {} bytes, persisted {} bytes, {:?}; 31 nonzero short envelopes rejected",original+reopened,actual.driver_bytes,actual.persisted_native_bytes,actual.disposition);
 }

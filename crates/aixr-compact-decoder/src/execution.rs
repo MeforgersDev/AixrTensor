@@ -4,8 +4,11 @@ use std::sync::Arc;
 #[path = "batch.rs"]
 mod batch;
 pub use batch::{BatchLimits, BatchOutput, BatchStats};
+#[path = "context_shift.rs"]
+mod context_shift;
 #[path = "snapshot.rs"]
 mod snapshot;
+pub use context_shift::ContextShiftReport;
 pub struct Session<'model, 'data> {
     pub(crate) model: &'model Model<'data>,
     pub(crate) cache: Vec<Cache>,

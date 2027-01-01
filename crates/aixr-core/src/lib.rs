@@ -9,6 +9,8 @@ mod error;
 mod layout;
 mod tensor;
 
+pub mod eager_capture;
+pub mod functionalize;
 pub mod ops;
 
 pub use dtype::{DType, DeviceId};

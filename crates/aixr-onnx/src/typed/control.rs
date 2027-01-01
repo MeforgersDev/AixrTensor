@@ -77,6 +77,9 @@ pub fn import_control(
         return Err(invalid("invalid ONNX region execution limits"));
     }
     let model = typed_proto::model(bytes, limits)?;
+    if model.opset != 13 {
+        return Err(invalid("control profile requires opset13"));
+    }
     let mut budget = 0usize;
     check_nested(&model, 0, &region, &mut budget, limits.max_nodes)?;
     Ok(TypedControlModel {
@@ -397,6 +400,9 @@ fn compile(
         p.cost = p.cost.plus(info_cost(p.scope.info(id)?))?;
     }
     for n in &m.nodes {
+        if n.outputs.len() != 1 {
+            return Err(invalid("control profile requires single-output nodes"));
+        }
         if p.scope.meta.contains_key(&n.output) {
             return Err(invalid("duplicate regional output name"));
         }

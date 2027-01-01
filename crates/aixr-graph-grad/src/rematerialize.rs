@@ -4,7 +4,9 @@
 //! Temporary CPU kernel scratch and gradient backing are not called activation
 //! memory. Graph nodes are re-evaluated only from validated immutable feeds.
 use super::*;
+mod offload;
 use crate::TrainingCancellation;
+pub use offload::{OffloadConfig, OffloadStatistics, OffloadedGradients};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]

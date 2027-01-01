@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "spatial_common.glsl"
+// Implicit GEMM: each workgroup maps one batch/group, 8 output channels
+// and 8 flattened spatial outputs. Patch values are generated on demand;
+// no global im2col allocation or multiply with a padding sentinel.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer Input {uint values[];} src;
+layout(set=0,binding=1,std430) readonly buffer Weight {uint values[];} weights;
+layout(set=0,binding=2,std430) readonly buffer Bias {uint values[];} bias;
+layout(set=0,binding=3,std430) writeonly buffer Output {uint values[];} outbuf;
+layout(set=0,binding=4,std430) readonly buffer Params {uint values[];} p;
+shared uint patch_tile[8][8];
+shared uint valid_patch[8][8];
+shared uint weight_tile[8][8];
+void main(){
+    uint ci=p.values[1],ih=p.values[2],iw=p.values[3],co=p.values[4],oh=p.values[5],ow=p.values[6];
+    uint gi=p.values[7],go=p.values[8],kh=p.values[9],kw=p.values[10];
+    uint sy=p.values[11],sx=p.values[12],dy=p.values[13],dx=p.values[14],py=p.values[15],px=p.values[16];
+    uint groups=ci/gi,batch=gl_WorkGroupID.z/groups,group=gl_WorkGroupID.z%groups;
+    uint cs=gl_GlobalInvocationID.x,channel=gl_GlobalInvocationID.y, lx=gl_LocalInvocationID.x,ly=gl_LocalInvocationID.y;
+    uint spatial=oh*ow, taps=gi*kh*kw, tiles=taps/8u+uint(taps%8u!=0u);
+    uint sum=0u;
+    for(uint t=0u;t<tiles;++t){
+        uint kt=t*8u+ly;
+        patch_tile[ly][lx]=0u;valid_patch[ly][lx]=0u;
+        if(cs<spatial && kt<taps){
+            uint ic=kt/(kh*kw), ky=kt/kw%kh, kx=kt%kw;
+            uint padded_y=(cs/ow)*sy+ky*dy,padded_x=(cs%ow)*sx+kx*dx;
+            if(padded_y>=py && padded_y-py<ih && padded_x>=px && padded_x-px<iw){
+                uint ix=((batch*ci+group*gi+ic)*ih+padded_y-py)*iw+padded_x-px;
+                patch_tile[ly][lx]=src.values[ix];valid_patch[ly][lx]=1u;
+            }
+        }
+        uint wt=t*8u+lx;
+        weight_tile[ly][lx]=0u;
+        if(channel<go && wt<taps) weight_tile[ly][lx]=weights.values[(group*go+channel)*taps+wt];
+        barrier();
+        for(uint k=0u;k<8u;++k){
+            if(t*8u+k<taps && valid_patch[k][lx]!=0u) sum=sum_bits(sum,product_bits(patch_tile[k][lx],weight_tile[ly][k]));
+        }
+        barrier();
+    }
+    if(cs<spatial && channel<go){
+        uint oc=group*go+channel;
+        if(p.values[17]!=0u) sum=sum_bits(sum,bias.values[oc]);
+        outbuf.values[(batch*co+oc)*spatial+cs]=sum;
+    }
+}

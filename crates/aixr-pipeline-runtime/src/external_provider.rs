@@ -59,6 +59,7 @@ struct Step {
 }
 pub struct ExternalPlan {
     lease: Lease,
+    property_generation: u64,
     feeds: BTreeMap<String, tg::ValueInfo>,
     steps: Vec<Step>,
     outputs: Vec<String>,
@@ -67,6 +68,7 @@ pub fn compile(lease: Lease, g: &tg::Graph, l: &tg::Limits) -> Result<ExternalPl
     if !lease.is_active() {
         return Err(bad("external provider released"));
     }
+    let property_generation = lease.property_generation();
     let v = tg::validate(g, l).map_err(ext)?;
     let cap = lease.capabilities();
     let mut feeds = BTreeMap::new();
@@ -146,8 +148,14 @@ pub fn compile(lease: Lease, g: &tg::Graph, l: &tg::Limits) -> Result<ExternalPl
             op,
         });
     }
+    if lease.property_generation() != property_generation || !lease.is_active() {
+        return Err(bad(
+            "external provider configuration changed during compile",
+        ));
+    }
     Ok(ExternalPlan {
         lease,
+        property_generation,
         feeds,
         steps,
         outputs: g.outputs.clone(),
@@ -159,8 +167,8 @@ impl ExternalPlan {
         feeds: &tg::BinaryTensorSet,
         cancel: &AtomicBool,
     ) -> Result<tg::BinaryTensorSet> {
-        if !self.lease.is_active() {
-            return Err(bad("external provider released"));
+        if !self.lease.is_active() || self.lease.property_generation() != self.property_generation {
+            return Err(bad("external provider lease/configuration stale"));
         }
         if cancel.load(Ordering::Acquire) {
             return Err(bad("external graph cancelled"));
@@ -177,6 +185,9 @@ impl ExternalPlan {
             values.insert(id.clone(), from_binary(input)?);
         }
         for n in &self.steps {
+            if self.lease.property_generation() != self.property_generation {
+                return Err(bad("external provider configuration changed"));
+            }
             let output = self
                 .lease
                 .execute(
@@ -188,8 +199,8 @@ impl ExternalPlan {
                 .map_err(ext)?;
             values.insert(n.id.clone(), output);
         }
-        if !self.lease.is_active() {
-            return Err(bad("external provider released"));
+        if !self.lease.is_active() || self.lease.property_generation() != self.property_generation {
+            return Err(bad("external provider lease/configuration stale"));
         }
         if cancel.load(Ordering::Acquire) {
             return Err(bad("external graph cancelled"));
@@ -199,5 +210,53 @@ impl ExternalPlan {
             .iter()
             .map(|id| (id.clone(), into_binary(values[id].clone())))
             .collect())
+    }
+}
+
+/// An ONNX custom-domain model is admitted only through caller-supplied
+/// registry handles and a preloaded native lease. The model cannot name
+/// a library, obtain a lease, or grant itself a schema. The exact native
+/// lowered graph runs on the C provider, not a host fallback.
+pub struct ExternalOnnxPlan {
+    model: Vec<u8>,
+    grants: Vec<aixr_onnx::CustomHandle>,
+    plan: ExternalPlan,
+}
+pub fn compile_custom_onnx(
+    registry: &aixr_onnx::CustomRegistry,
+    grants: &[aixr_onnx::CustomHandle],
+    bytes: &[u8],
+    exemplar: &tg::TensorSet,
+    lease: Lease,
+    limits: &tg::Limits,
+) -> Result<ExternalOnnxPlan> {
+    if grants.is_empty() {
+        return Err(bad("custom ONNX native grants required"));
+    }
+    let imported = registry.import(bytes, grants).map_err(ext)?;
+    let graph = imported
+        .specialize(exemplar, &BTreeMap::new())
+        .map_err(ext)?;
+    let plan = compile(lease, &graph, limits)?;
+    Ok(ExternalOnnxPlan {
+        model: bytes.to_vec(),
+        grants: grants.to_vec(),
+        plan,
+    })
+}
+impl ExternalOnnxPlan {
+    /// Recheck schema generations on every execution. C provider plan
+    /// separately checks its own lease and native property revision.
+    pub fn execute(
+        &self,
+        registry: &aixr_onnx::CustomRegistry,
+        inputs: &tg::BinaryTensorSet,
+        cancel: &AtomicBool,
+    ) -> Result<tg::BinaryTensorSet> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(bad("external ONNX graph cancelled"));
+        }
+        registry.import(&self.model, &self.grants).map_err(ext)?;
+        self.plan.execute(inputs, cancel)
     }
 }

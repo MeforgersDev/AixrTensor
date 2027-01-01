@@ -13,6 +13,9 @@ pub(crate) enum Kernel {
     NormRows,
     BatchedMatmul,
     Attention,
+    AttentionPartition,
+    AttentionPartitionMerge,
+    AttentionPartitionTiled,
     QuantizedMatmul,
     CheckFinite,
     CompactMatmul,
@@ -21,6 +24,7 @@ pub(crate) enum Kernel {
     Indexing,
     ScatterAdd,
     Conv2d,
+    Conv2dImplicitGemm,
     Pool2d,
     NormRowsAffine,
     TypedWords,
@@ -34,6 +38,20 @@ pub(crate) enum Kernel {
     SparseMatmul,
     GgmlPacked,
     AddressReplay,
+    IndirectPrepare,
+    IndirectApply,
+    SplitKPartial,
+    SplitKReduce,
+    StreamKPartial,
+    ArgsortInit,
+    ArgsortMerge,
+    PackedKvPack,
+    PackedKvDecode,
+    PackedKvAttention,
+    PackedKvMerge,
+    PackedOptimizer,
+    Resample2d,
+    ConvTranspose2d,
 }
 impl Kernel {
     pub(crate) fn name(self) -> &'static str {
@@ -47,6 +65,9 @@ impl Kernel {
             Self::NormRows => "NormRows",
             Self::BatchedMatmul => "BatchedMatmul",
             Self::Attention => "Attention",
+            Self::AttentionPartition => "AttentionPartition",
+            Self::AttentionPartitionMerge => "AttentionPartitionMerge",
+            Self::AttentionPartitionTiled => "AttentionPartitionTiled",
             Self::QuantizedMatmul => "QuantizedMatmul",
             Self::CheckFinite => "CheckFinite",
             Self::CompactMatmul => "CompactMatmul",
@@ -55,6 +76,7 @@ impl Kernel {
             Self::Indexing => "Indexing",
             Self::ScatterAdd => "ScatterAdd",
             Self::Conv2d => "Conv2d",
+            Self::Conv2dImplicitGemm => "Conv2dImplicitGemm",
             Self::Pool2d => "Pool2d",
             Self::NormRowsAffine => "NormRowsAffine",
             Self::TypedWords => "TypedWords",
@@ -68,6 +90,20 @@ impl Kernel {
             Self::SparseMatmul => "SparseMatmul",
             Self::GgmlPacked => "GgmlPacked",
             Self::AddressReplay => "AddressReplay",
+            Self::IndirectPrepare => "IndirectPrepare",
+            Self::IndirectApply => "IndirectApply",
+            Self::SplitKPartial => "SplitKPartial",
+            Self::SplitKReduce => "SplitKReduce",
+            Self::StreamKPartial => "StreamKPartial",
+            Self::ArgsortInit => "ArgsortInit",
+            Self::ArgsortMerge => "ArgsortMerge",
+            Self::PackedKvPack => "PackedKvPack",
+            Self::PackedKvDecode => "PackedKvDecode",
+            Self::PackedKvAttention => "PackedKvAttention",
+            Self::PackedKvMerge => "PackedKvMerge",
+            Self::PackedOptimizer => "PackedOptimizer",
+            Self::Resample2d => "Resample2d",
+            Self::ConvTranspose2d => "ConvTranspose2d",
         }
     }
     pub(crate) fn cache_signature(h: &mut sha2::Sha256) {
@@ -82,6 +118,9 @@ impl Kernel {
             Self::NormRows,
             Self::BatchedMatmul,
             Self::Attention,
+            Self::AttentionPartition,
+            Self::AttentionPartitionMerge,
+            Self::AttentionPartitionTiled,
             Self::QuantizedMatmul,
             Self::CheckFinite,
             Self::CompactMatmul,
@@ -90,6 +129,7 @@ impl Kernel {
             Self::Indexing,
             Self::ScatterAdd,
             Self::Conv2d,
+            Self::Conv2dImplicitGemm,
             Self::Pool2d,
             Self::NormRowsAffine,
             Self::TypedWords,
@@ -103,6 +143,20 @@ impl Kernel {
             Self::SparseMatmul,
             Self::GgmlPacked,
             Self::AddressReplay,
+            Self::IndirectPrepare,
+            Self::IndirectApply,
+            Self::SplitKPartial,
+            Self::SplitKReduce,
+            Self::StreamKPartial,
+            Self::ArgsortInit,
+            Self::ArgsortMerge,
+            Self::PackedKvPack,
+            Self::PackedKvDecode,
+            Self::PackedKvAttention,
+            Self::PackedKvMerge,
+            Self::PackedOptimizer,
+            Self::Resample2d,
+            Self::ConvTranspose2d,
         ] {
             h.update(kernel.binding_count().to_le_bytes());
             h.update((kernel.code().len() as u64).to_le_bytes());
@@ -122,6 +176,15 @@ impl Kernel {
             Self::NormRows => include_bytes!("../shaders/spv/norm_rows.comp.spv"),
             Self::BatchedMatmul => include_bytes!("../shaders/spv/batched_matmul.comp.spv"),
             Self::Attention => include_bytes!("../shaders/spv/attention.comp.spv"),
+            Self::AttentionPartition => {
+                include_bytes!("../shaders/spv/attention_partition.comp.spv")
+            }
+            Self::AttentionPartitionTiled => {
+                include_bytes!("../shaders/spv/attention_partition_tiled.comp.spv")
+            }
+            Self::AttentionPartitionMerge => {
+                include_bytes!("../shaders/spv/attention_partition_merge.comp.spv")
+            }
             Self::QuantizedMatmul => include_bytes!("../shaders/spv/quantized_matmul.comp.spv"),
             Self::CheckFinite => include_bytes!("../shaders/spv/check_finite.comp.spv"),
             Self::CompactMatmul => include_bytes!("../shaders/spv/compact_matmul.comp.spv"),
@@ -130,6 +193,9 @@ impl Kernel {
             Self::Indexing => include_bytes!("../shaders/spv/indexing.comp.spv"),
             Self::ScatterAdd => include_bytes!("../shaders/spv/scatter_add.comp.spv"),
             Self::Conv2d => include_bytes!("../shaders/spv/conv2d.comp.spv"),
+            Self::Conv2dImplicitGemm => {
+                include_bytes!("../shaders/spv/conv2d_implicit_gemm.comp.spv")
+            }
             Self::Pool2d => include_bytes!("../shaders/spv/pool2d.comp.spv"),
             Self::NormRowsAffine => include_bytes!("../shaders/spv/norm_rows_affine.comp.spv"),
             Self::TypedWords => include_bytes!("../shaders/spv/typed_words.comp.spv"),
@@ -149,14 +215,34 @@ impl Kernel {
             Self::SparseMatmul => include_bytes!("../shaders/spv/sparse_matmul.comp.spv"),
             Self::GgmlPacked => include_bytes!("../shaders/spv/ggml_packed.comp.spv"),
             Self::AddressReplay => include_bytes!("../shaders/spv/address_replay.comp.spv"),
+            Self::IndirectPrepare => include_bytes!("../shaders/spv/indirect_prepare.comp.spv"),
+            Self::IndirectApply => include_bytes!("../shaders/spv/indirect_apply.comp.spv"),
+            Self::SplitKPartial => include_bytes!("../shaders/spv/split_k_partial.comp.spv"),
+            Self::SplitKReduce => include_bytes!("../shaders/spv/split_k_reduce.comp.spv"),
+            Self::StreamKPartial => include_bytes!("../shaders/spv/stream_k_partial.comp.spv"),
+            Self::ArgsortInit => include_bytes!("../shaders/spv/argsort_init.comp.spv"),
+            Self::ArgsortMerge => include_bytes!("../shaders/spv/argsort_merge.comp.spv"),
+            Self::PackedKvPack => include_bytes!("../shaders/spv/packed_kv_pack.comp.spv"),
+            Self::PackedKvDecode => include_bytes!("../shaders/spv/packed_kv_decode.comp.spv"),
+            Self::PackedKvAttention => {
+                include_bytes!("../shaders/spv/packed_kv_attention.comp.spv")
+            }
+            Self::PackedKvMerge => include_bytes!("../shaders/spv/packed_kv_merge.comp.spv"),
+            Self::PackedOptimizer => include_bytes!("../shaders/spv/packed_optimizer.comp.spv"),
+            Self::Resample2d => include_bytes!("../shaders/spv/resample2d.comp.spv"),
+            Self::ConvTranspose2d => include_bytes!("../shaders/spv/conv_transpose2d.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {
         match self {
-            Self::Attention | Self::TypedScatter | Self::SparseMatmul => 6,
-            Self::QuantizedMatmul => 5,
-            Self::ScatterAdd => 5,
-            Self::Conv2d => 5,
+            Self::Attention
+            | Self::AttentionPartition
+            | Self::AttentionPartitionTiled
+            | Self::TypedScatter
+            | Self::SparseMatmul => 6,
+            Self::QuantizedMatmul | Self::PackedKvAttention => 5,
+            Self::ScatterAdd | Self::StreamKPartial => 5,
+            Self::Conv2d | Self::Conv2dImplicitGemm | Self::ConvTranspose2d => 5,
             Self::NormRowsAffine
             | Self::TypedWords
             | Self::TypedReduce
@@ -351,19 +437,36 @@ impl Pipeline {
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(self.binding_count)];
-        let pool = unsafe {
-            self.ctx.device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
-                    .pool_sizes(&sizes),
-                None,
-            )
-        }
-        .map_err(|e| Error::vk("vkCreateDescriptorPool", e))?;
+        let cached = self
+            .ctx
+            .transient
+            .lock()
+            .map_err(|_| Error::Internal("transient pool poisoned".into()))?
+            .descriptor(self.binding_count);
+        let pool = if let Some(pool) = cached {
+            pool
+        } else {
+            let pool = unsafe {
+                self.ctx.device.create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&sizes),
+                    None,
+                )
+            }
+            .map_err(|e| Error::vk("vkCreateDescriptorPool", e))?;
+            self.ctx
+                .transient
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .new_descriptor();
+            pool
+        };
         let mut desc = Descriptors {
             ctx: self.ctx.clone(),
             pool,
             set: vk::DescriptorSet::null(),
+            binding_count: self.binding_count,
         };
         let layouts = [self.set_layout];
         let sets = unsafe {
@@ -433,12 +536,15 @@ pub(crate) struct Descriptors {
     ctx: Arc<Context>,
     pool: vk::DescriptorPool,
     pub(crate) set: vk::DescriptorSet,
+    binding_count: u32,
 }
 impl Drop for Descriptors {
     fn drop(&mut self) {
-        if self.ctx.may_destroy() {
-            unsafe { self.ctx.device.destroy_descriptor_pool(self.pool, None) }
-        }
+        self.ctx
+            .transient
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .return_descriptor(&self.ctx, self.binding_count, self.pool);
     }
 }
 #[cfg(test)]

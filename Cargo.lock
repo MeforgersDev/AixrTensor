@@ -48,10 +48,12 @@ dependencies = [
  "aixr-decoder",
  "aixr-gguf",
  "aixr-gguf-matmul",
+ "aixr-memory",
  "aixr-model-loader",
  "aixr-precision",
  "aixr-training-runtime",
  "aixr-vulkan",
+ "jpeg-decoder",
  "sha2",
 ]
 
@@ -218,6 +220,8 @@ dependencies = [
 name = "aixr-memory"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "sha2",
 ]
 
@@ -252,10 +256,13 @@ name = "aixr-onnx"
 version = "0.1.0"
 dependencies = [
  "aixr-graph",
+ "aixr-spatial-sequence",
  "aixr-typed-graph",
  "aixr-vulkan",
+ "libc",
  "serde",
  "serde_json",
+ "sha1",
 ]
 
 [[package]]
@@ -296,6 +303,7 @@ version = "0.1.0"
 dependencies = [
  "aixr-graph",
  "aixr-native-provider",
+ "aixr-onnx",
  "aixr-typed-graph",
  "aixr-vulkan",
  "serde",
@@ -398,6 +406,8 @@ dependencies = [
  "aixr-gguf",
  "aixr-text-runtime",
  "aixr-tokenizer",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 
@@ -542,6 +552,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -631,6 +647,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]

@@ -1,0 +1,74 @@
+#version 450
+// One workgroup owns a GQA query row and one 64-column value tile.
+// Lanes reduce packed-key dot products and maintain normalized online
+// weighted averages. No dense key/value or attention-score allocation.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Q {uint values[];} q;
+layout(set=0,binding=1,std430) readonly buffer K {uint values[];} k;
+layout(set=0,binding=2,std430) readonly buffer V {uint values[];} v;
+layout(set=0,binding=3,std430) writeonly buffer O {uint values[];} out_data;
+layout(set=0,binding=4,std430) readonly buffer P {uint values[];} p;
+shared float dot_parts[64];
+shared float w_old,w_new;
+int signed_code(uint word,uint lane,uint bits){
+    uint mask=(1u<<bits)-1u;
+    uint raw=(word>>(lane*bits))&mask;
+    int sign=int(1u<<(bits-1u));
+    return (int(raw)^sign)-sign;
+}
+void main(){
+    uint query_row=gl_WorkGroupID.x, column=gl_WorkGroupID.y*64u+gl_LocalInvocationID.x;
+    uint lane=gl_LocalInvocationID.x;
+    uint rows=p.values[0], width=p.values[1], bits=p.values[2], stride=p.values[3];
+    float scale=uintBitsToFloat(p.values[4]);
+    uint per=32u/bits;
+    bool summary=p.values[5]!=0u;
+    float maximum=0., total=0., average=0.;
+    for(uint r=0u;r<rows;++r){
+        uint src=r*stride;
+        float ks=uintBitsToFloat(k.values[src]);
+        float part=0.;
+        for(uint j=lane;j<width;j+=64u){
+            int code=signed_code(k.values[src+1u+j/per],j%per,bits);
+            part+=uintBitsToFloat(q.values[query_row*width+j])*(float(code)*ks);
+        }
+        dot_parts[lane]=part;
+        barrier();
+        for(uint stride_reduce=32u;stride_reduce>0u;stride_reduce>>=1u){
+            if(lane<stride_reduce)dot_parts[lane]+=dot_parts[lane+stride_reduce];
+            barrier();
+        }
+        if(lane==0u){
+            float score=dot_parts[0]*scale;
+            if(isnan(score)||isinf(score)){
+                w_old=0.;w_new=uintBitsToFloat(0x7fc00000u);
+            }else if(r==0u){
+                maximum=score;total=1.;w_old=0.;w_new=1.;
+            }else{
+                float nextmax=max(maximum,score);
+                float old_mass=total*exp(maximum-nextmax);
+                float new_mass=exp(score-nextmax);
+                total=old_mass+new_mass;
+                maximum=nextmax;
+                w_old=old_mass/total;w_new=new_mass/total;
+            }
+        }
+        barrier();
+        if(column<width){
+            float vs=uintBitsToFloat(v.values[src]);
+            float incoming=float(signed_code(v.values[src+1u+column/per],column%per,bits))*vs;
+            // If a previous score was invalid, its NaN remains visible.
+            average=average*w_old+incoming*w_new;
+        }
+        barrier();
+    }
+    uint stride_out=width+(summary?2u:0u);
+    if(column<width)out_data.values[query_row*stride_out+column]=floatBitsToUint(average);
+    // Every value tile repeats the same scores; only tile zero publishes
+    // the normalization summary, avoiding duplicate writes.
+    if(summary && gl_WorkGroupID.y==0u && lane==0u){
+        bool valid=!(isnan(average)||isinf(average));
+        out_data.values[query_row*stride_out+width]=floatBitsToUint(valid?maximum:uintBitsToFloat(0x7fc00000u));
+        out_data.values[query_row*stride_out+width+1u]=floatBitsToUint(valid?total:uintBitsToFloat(0x7fc00000u));
+    }
+}

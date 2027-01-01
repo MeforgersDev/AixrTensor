@@ -48,6 +48,7 @@ struct Lane {
     token: usize,
     position: usize,
     cache: Cache,
+    cache_format: CacheFormat,
     adapter: Option<AdapterLease>,
 }
 fn add_count(dst: &mut usize, amount: usize) -> Result<()> {
@@ -284,31 +285,30 @@ fn attention_lane(
         let hv = gpu
             .copy_device_buffer(&v, start..end, TransferBudget::UNLIMITED)?
             .0;
-        let next = append_head(gpu, head.as_ref(), hk, hv, lane.position, hd)?;
+        let next = append_head(
+            gpu,
+            head.as_ref(),
+            hk,
+            hv,
+            lane.position,
+            hd,
+            lane.cache_format,
+        )?;
         let q_start = h * group * hd;
         let q_end = q_start + group * hd;
         let query = gpu
             .copy_device_buffer(&q, q_start..q_end, TransferBudget::UNLIMITED)?
             .0;
-        let attended = gpu.scaled_dot_product_attention_buffers(
+        let attended = next.attention(
+            gpu,
             &query,
-            &next.key,
-            &next.value,
-            AttentionShape {
-                batches: 1,
-                query_rows: group,
-                key_rows: lane.position + 1,
-                head_width: hd,
-                value_width: hd,
-            },
-            AttentionOptions {
-                causal: false,
-                mask: None,
-                scale: Some(if model.gemma.is_some() {
-                    1.
-                } else {
-                    1. / (hd as f32).sqrt()
-                }),
+            group,
+            lane.position + 1,
+            hd,
+            if model.gemma.is_some() {
+                1.
+            } else {
+                1. / (hd as f32).sqrt()
             },
         )?;
         *head = Some(next);
@@ -424,7 +424,7 @@ fn native_wave(
     )
 }
 
-fn preflight(
+pub(super) fn preflight(
     sessions: &[Session<'_>],
     tokens: &[&[usize]],
     limits: GroupedBatchLimits,
@@ -525,18 +525,13 @@ fn build<'a>(
         let mut lanes = reserve(active.len())?;
         for &(i, token) in &active {
             let s = &candidates[i];
-            let prefix = checked_mul(
-                checked_mul(
-                    checked_mul(checked_mul(s.position, m.config.layers)?, m.config.kv_heads)?,
-                    m.hd,
-                )?,
-                8,
-            )?;
+            let prefix = s.cache_format.prefix_copy_bytes(m, s.position)?;
             add_count(&mut report.logical_prefix_copy_bytes, prefix)?;
             lanes.push(Lane {
                 token,
                 position: s.position,
                 cache: s.cache.clone(),
+                cache_format: s.cache_format,
                 adapter: s.request_adapter.clone(),
             });
         }

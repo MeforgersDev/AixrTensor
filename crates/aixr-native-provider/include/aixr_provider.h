@@ -61,6 +61,33 @@ typedef struct {
 /* Exported symbol receives requested ABI and table size. Table must be
  * immutable and live until library unload. Null rejects negotiation. */
 AIXR_EXPORT const aixr_provider_api_v1 *aixr_provider_get_api_v1(uint32_t,uint32_t);
+/* Optional independently negotiated factory property extension.
+ * Describe is read-only and fills caller-owned descriptor, whose size is
+ * initialized by the host. Stable IDs/names/kinds/ranges; values may change
+ * only via apply. Apply must validate all changes and publish atomically:
+ * on any failure, every prior property remains unchanged. Callbacks run
+ * under the same exclusive factory lock as query and execute. */
+#define AIXR_PROPERTY_COUNT 1u
+#define AIXR_PROPERTY_FLAG 2u
+#define AIXR_PROPERTY_FACTORY 1u
+#define AIXR_PROPERTY_MUTABLE 1u
+typedef struct {
+    uint32_t size, id, kind, scope, flags, reserved;
+    uint64_t minimum, maximum, value;
+    uint8_t name[64];
+} aixr_property_descriptor_v1;
+typedef struct {
+    uint32_t size, id, kind, reserved;
+    uint64_t value;
+} aixr_property_change_v1;
+typedef struct {
+    uint32_t size, abi, count, reserved;
+    int32_t (*describe)(void*,uint32_t,aixr_property_descriptor_v1*);
+    int32_t (*apply)(void*,const aixr_property_change_v1*,uint32_t);
+} aixr_property_api_v1;
+#ifdef AIXR_ENABLE_PROPERTY_EXTENSION
+AIXR_EXPORT const aixr_property_api_v1 *aixr_provider_get_properties_v1(uint32_t,uint32_t);
+#endif
 #ifdef __cplusplus
 }
 #endif

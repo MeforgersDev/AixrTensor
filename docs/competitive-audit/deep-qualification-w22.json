@@ -1,0 +1,490 @@
+{
+  "baseline": "46405a0c9435f4ccef6e89b5b4557d7e922f0b99",
+  "scope": "51 distinct source-audited capabilities beyond the frozen original, expanded and ONNX catalogs. Physical adapter proof is separate; bounded acceptance is not complete upstream equivalence.",
+  "priority_definitions": {
+    "P0": "foundation",
+    "P1": "primary capability",
+    "P2": "later deployment"
+  },
+  "total_rows": 51,
+  "total_relative_effort_points": 751,
+  "rows": [
+    {
+      "id": "KX01",
+      "priority": "P0",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Recorded dispatch boyutu host'ta sabitleniyor. GPU'nun ürettiği count ile indirect dispatch, sıfır/tek/tek olmayan boyut ve sınır kontrolü; host readback yok, compute-write→indirect barrier.",
+      "reference_symbol": "wgpu command.rs `dispatch_workgroups_indirect`",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_NATIVE_DEVICE_EXECUTION.md; 144 real software-Vulkan dispatches, 42,044 exact U32 values, resident checked count, no count readback; bounded native primitive."
+    },
+    {
+      "id": "KX02",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Tek graph tekrar kullanılabiliyor; farklı recording'lerde command/descriptor/fence havuzu gerekiyor. 1.000 farklı shape, gerçek fence tamamlanmadan reuse yok, cancel/device-loss retirement ve allocation sayaçları.",
+      "reference_symbol": "wgpu command.rs `begin_encoding/reset_all`",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_NATIVE_DEVICE_EXECUTION.md; 1,000 actual different DAG recordings, 78,607 exact values, 3 native command/fence slots reused 2,997 times, 1 descriptor pool reused 999 times; cancellation and cap shrink. Terminal idle device-loss classification tests are injected, not actual hardware loss."
+    },
+    {
+      "id": "KX03",
+      "priority": "P1",
+      "relative_effort_points": 3,
+      "capability_acceptance": "Mapped allocation redzone koruması: gerçek guard byte, kontrollü corruption tespiti, komşu payload'a dokunmama, host-inaccessible explicit unsupported.",
+      "reference_symbol": "VMA `VmaWriteMagicValue/ValidateMagicValue`",
+      "status": "OPEN"
+    },
+    {
+      "id": "KX04",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "GPU attention şu anda dar query tile/seri K; çoklu-query tile ve partitioned-K online softmax, m/L/O merge, GQA/ragged/all-masked ve F64 oracle, packed KV için dense host açılım yok.",
+      "reference_symbol": "llama.cpp flash_attn.comp + split_k_reduce.comp",
+      "status": "PARTIAL",
+      "evidence": "docs/W22_NATIVE_CONTINUOUS_AND_PACKED_KV.md; native finite all-visible packed GQA page summaries/online merge, 1,624 F64 comparisons, up to 513 keys; general masked prefill and multi-query tile remain."
+    },
+    {
+      "id": "KX05",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Sabit 8×8 GPU GEMM, seri K. Split-K/Stream-K iki gerçek kernel ve merge, tail/kapasite, strict accumulation korunarak opt-in tolerans.",
+      "reference_symbol": "llama.cpp mul_mat_split_k_reduce.comp / mul_mat_stream_k_fixup.comp",
+      "status": "PARTIAL",
+      "evidence": "docs/W22_NATIVE_DEVICE_EXECUTION.md; actual opt-in tiled Split-K two-stage native GEMM 63 cases/3,844 independent F64 comparisons, scratch bound; Stream-K scheduling not implemented."
+    },
+    {
+      "id": "KX06",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Direct convolution mevcut; grouped/depthwise implicit-GEMM schedule, full unfold olmadan scratch ve route ölçümü, aynı ONNX modelinde bağımsız oracle. ConvTranspose'tan ayrı.",
+      "reference_symbol": "llama.cpp conv2d_mm.comp / conv2d_dw.comp",
+      "status": "OPEN"
+    },
+    {
+      "id": "KX07",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Sampler top-k tam-axis argsort değil. Native GPU stable sort, büyük ve ragged axis, tie/NaN/signed-zero politikası, bounded scratch ve host sort yok.",
+      "reference_symbol": "llama.cpp argsort.comp",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_NATIVE_DEVICE_EXECUTION.md; stable arbitrary-axis contiguous F32 GPU argsort 46 cases/32,760 exact indices, NaN/signed-zero ties and long ragged geometry; additional dtype families separate."
+    },
+    {
+      "id": "MODEL-X01",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "CPU continuous scheduler ve grouped GPU append var ama birleşik GPU serving yok: arrival/admission/preempt/cancel, paged resident KV ve cap, bağımsız request ile aynı RNG/logit, gerçek transfer ve allocation sayacı.",
+      "reference_symbol": "vLLM Scheduler.schedule / SGLang ScheduleBatch",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_NATIVE_CONTINUOUS_AND_PACKED_KV.md; native device grouped admission/cancel/deadline/preempt/replay, resident packed pages and isolated RNG, 27 output tokens matched across F32/Q4/Q8, 13 preemptions and 36 replays each; global device addressing and physical serving qualification separate."
+    },
+    {
+      "id": "MODEL-X02",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "F32/F16/BF16 cache var; native Q8/Q4 KV per-token/head scales, packed attention, uzun context/fork/rewind/snapshot, error budget ve gerçek device bytes.",
+      "reference_symbol": "llama-kv-cache.cpp; vLLM KVQuantMode",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_NATIVE_CONTINUOUS_AND_PACKED_KV.md; actual Q4/Q8 direct packed attention, 19,120 F64 comparisons, 1,624 partition merge, 630 multi-page model logits, exact native fork/rewind/raw snapshot, measured resident bytes; physical qualification separate."
+    },
+    {
+      "id": "MODEL-X03",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Cross-layer cache alias, DeepSeek MLA değil; latent compressed K/V + ayrı RoPE, F64 expanded baseline, gerçek uyumlu model, resident bytes/fork.",
+      "reference_symbol": "llama.cpp deepseek2.cpp; vLLM MLAAttentionSpec",
+      "status": "OPEN"
+    },
+    {
+      "id": "MODEL-X04",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "DFA ByteGrammar dışında recursive CFG/GBNF/JSON schema; nested JSON, UTF-8, upstream token mask ve accept parity, resource guard.",
+      "reference_symbol": "llama-grammar.cpp, json-schema-to-grammar.cpp",
+      "status": "OPEN"
+    },
+    {
+      "id": "MODEL-X05",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "BPE/SPM BPE var; Unigram Viterbi ve WordPiece normalization, gerçek lisanslı multilingual vocabulary, token ve offset karşılaştırması.",
+      "reference_symbol": "llama-vocab.cpp WPM/UGM",
+      "status": "OPEN"
+    },
+    {
+      "id": "MODEL-X06",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Rewind var, context window shift değil: keep/discard, RoPE key rephase, COW, independent analytic comparison, retained cache bytes.",
+      "reference_symbol": "llama-kv-cache.cpp seq_add/seq_div",
+      "status": "OPEN"
+    },
+    {
+      "id": "MODEL-X07",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Gerçek SmolVLM crop encoder geçiyor; tam resim decode/resize/aspect tiling/vision marker ve embedding/logit eşlemesi eksik. Aynı orijinal görüntüden referans.",
+      "reference_symbol": "llama.cpp tools/mtmd/mtmd-image.cpp / mtmd.cpp",
+      "status": "OPEN"
+    },
+    {
+      "id": "MODEL-X08",
+      "priority": "P2",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Native ayrı prefill/decode süreç, KV aktarım ACK/backpressure/lease, seed korunumu; yerel snapshot yerine gerçekten iki process, prefix recompute yok.",
+      "reference_symbol": "SGLang disaggregation/prefill.py/decode.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "MODEL-X09",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "CLI/C var, OpenAI-compatible native HTTP/SSE yok. localhost varsayılanı, auth ve payload caps, stream kapanınca KV/lease temizliği.",
+      "reference_symbol": "SGLang http_server.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "MODEL-X10",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Pretrained bidirectional encoder BERT/SentenceTransformer, CLS/mean norm pooling; gerçek checkpoint, attention mask ve retrieval karşılaştırması.",
+      "reference_symbol": "Candle bert.rs",
+      "status": "OPEN"
+    },
+    {
+      "id": "MODEL-X11",
+      "priority": "P2",
+      "relative_effort_points": 20,
+      "capability_acceptance": "T5 encoder-decoder native cross-attention, source state ownership ve cache. Küçük gerçek pretrained fixture, reference logits, branch/fork.",
+      "reference_symbol": "Candle t5.rs",
+      "status": "OPEN"
+    },
+    {
+      "id": "MODEL-X12",
+      "priority": "P2",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Beam search native hypothesis/score, EOS/tie/length normalization ve COW. Küçük exhaustive oracle, width=1 greedy exact.",
+      "reference_symbol": "vLLM beam_search/offline.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "A-C01",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Fixed/Symbol ve concrete cache key var; sembolik eşitsizlik/affine/product/divisibility, output şekli, 30+ gerçek shape için aynı artifact; invalid guard allocation'dan önce.",
+      "reference_symbol": "JAX shape_poly.py `_DimExpr/solve_dim_vars`; PyTorch ShapeEnv",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_GUARDED_COMPILER_AND_RECORDED_AD.md; one immutable guarded artifact, 50 shapes, 6,600 bit-exact F64 actual ORT, invalid guards before execution; native CPU artifact not GPU binary."
+    },
+    {
+      "id": "A-C02",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Birinci türev ve sayısal HVP var; composition-native ikinci ve daha yüksek AD, forward-over-reverse, Hessian symmetry, analytic/FD ve custom rule.",
+      "reference_symbol": "JAX api.py jacfwd/jacrev/hessian",
+      "status": "PARTIAL",
+      "evidence": "docs/W22_GUARDED_COMPILER_AND_RECORDED_AD.md; native compositional VJP/JVP, fifth-order, Hessian and forward-over-reverse HVP, independent FD; normalization/custom-rule composition incomplete."
+    },
+    {
+      "id": "A-C03",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Bounded primal loop/tek-carry ile sınırlı. Differentiable multi-carry scan, axis, early termination, empty, branch gradient; desteklenmeyen dynamic-while backward explicit.",
+      "reference_symbol": "JAX loops.py scan/transpose/while; ORT LoopImpl",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_DIFFERENTIABLE_SCAN.md; multi-carry pathwise differentiable bounded float graph scan/loop, 726 FD gradient components, 36 actual ORT cases/585 exact outputs, predicate/early stop and zero-step; arbitrary nonfloat/unbounded loops not claimed."
+    },
+    {
+      "id": "A-C04",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Native rank collective var; genel 2×2 rank mesh + SPMD shard/replicate/reshard, contraction ve otomatik collective insertion, exact CPU multi-rank/bytes.",
+      "reference_symbol": "JAX shard_map.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "A-C05",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "W21 GPU command capture başka şey. Native eager graph capture, shape/layout guards, explicit callback/effect break ve resume; exact eager/replay parity. Python uyumluluğu hedef değil.",
+      "reference_symbol": "PyTorch Dynamo OutputGraph, guards",
+      "status": "OPEN"
+    },
+    {
+      "id": "A-C06",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Region MemorySSA açıkça sürümleniyor; eager in-place/view mutation otomatik functionalize, alias regenerate, overlap/transpose/slice, failure atomicity.",
+      "reference_symbol": "ATen FunctionalTensorWrapper.cpp",
+      "status": "OPEN"
+    },
+    {
+      "id": "A-C07",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Recompute ve optimizer offload'dan ayrı. Saved activation pack/unpack, RAM/disk lease, native backward, cap/transfer/cancel cleanup.",
+      "reference_symbol": "PyTorch saved_variable.cpp",
+      "status": "OPEN"
+    },
+    {
+      "id": "A-C08",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Global tensor coloring var; kernel-local typed alloca/load/store, SROA/mem2reg, phi ve escape proof, generated shader actual parity/memory op counts.",
+      "reference_symbol": "CubeCL sroa.rs/mem2reg.rs",
+      "status": "OPEN"
+    },
+    {
+      "id": "A-C09",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Workgroup/subgroup/lane uniformity analizi; divergent illegal barrier shader oluşmadan reject, accepted native oracle. Potansiyel GPU deadlock çalıştırılmaz.",
+      "reference_symbol": "CubeCL control_flow_uniformity.rs",
+      "status": "OPEN"
+    },
+    {
+      "id": "A-C10",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Native typed region var; ONNX model-local FunctionProto parse ve versioned decomposition, domain/name/overload/default/call attr, nested hygienic SSA, recursion rejection; aynı dosyada 100+ ORT/independent cases. Provider DEP01 bu satıra birleştirildi.",
+      "reference_symbol": "ORT graph.cc/ function_utils.cc; PyTorch _decomp",
+      "status": "OPEN"
+    },
+    {
+      "id": "A-C11",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Genel loop/iteration-map tile, vectorize, tile-local fusion, ragged masks, scratch ve independent GPU/CPU/ORT tests. A-C08 local IR ile ilişkili ama aynı testi iki kez puanlamıyoruz.",
+      "reference_symbol": "MLIR Linalg Tiling.cpp",
+      "status": "OPEN"
+    },
+    {
+      "id": "TRX01",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Replicated optimizer yerine ZeRO1/2. Gerçek 2/3/4 rank reduce-scatter grads, local Adam slots, allgather params, uneven tails, ≥10 exact update ve rank başına memory.",
+      "reference_symbol": "DeepSpeed zero/stage_1_and_2.py",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_ZERO_SHARDED_ADAM_AND_GLOBAL_SAMPLER.md; actual six OS rank groups ZeRO1/2, 12 weighted updates plus tiny, 3,744 scalar comparisons, owned moments and gradient reduce-scatter; device proof and ZeRO3 separate."
+    },
+    {
+      "id": "TRX02",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability_acceptance": "FSDP/ZeRO3 parameter sharding; layer fetch/reshard, aliases/fences/prefetch, native full forward/backward/update ve memory.",
+      "reference_symbol": "PyTorch FSDPParamGroup; DeepSpeed parameter coordinator",
+      "status": "OPEN"
+    },
+    {
+      "id": "TRX03",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Optimizer state migration var, async tiered host/NVMe offload yok. Gerçek swap file, peak, lease/overlap, crash recovery, native step.",
+      "reference_symbol": "DeepSpeed partitioned_optimizer_swapper.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "TRX04",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Gradient-ready overlap ve bucket alias, erken layer backward sürerken gerçek reduction; tied/unused/no_sync, cancel ve exact gradients.",
+      "reference_symbol": "PyTorch reducer.cpp",
+      "status": "OPEN"
+    },
+    {
+      "id": "TRX05",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Tensor/sequence-parallel training placement. MLP/attention forward+backward+step gerçek rank data ownership ve collective. A-C04 compiler üzerine.",
+      "reference_symbol": "PyTorch tensor/parallel/style.py; MLX distributed.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "TRX06",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "2–4 gerçek süreç GPipe/1F1B, microbatch warmup/drain, bounded activation slots, cancel/fault ve monolithic oracle.",
+      "reference_symbol": "PyTorch pipelining/schedules.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "TRX07",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Distributed checkpoint manifest ve world-size reshard 2→3/4→1; optimizer/scaler/dataset ile aynı continuation, partial rank read, atomic manifest ve crash.",
+      "reference_symbol": "PyTorch distributed/checkpoint/default_planner.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "TRX08",
+      "priority": "P2",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Elastic membership/rank restart: kill gerçek process, durable epoch ve ambiguous commit recovery, TRX07 bağımlılığı.",
+      "reference_symbol": "PyTorch elastic/agent/server/api.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "TRX09",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Deterministic global sampler, uneven/empty rank join, global sample IDs, weighted update ve resume.",
+      "reference_symbol": "PyTorch DistributedSampler; Burn StepCoordinator",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_ZERO_SHARDED_ADAM_AND_GLOBAL_SAMPLER.md; 1,485 sampler geometry cases, deterministic no-padding global IDs, ragged/zero-work weighted updates, restore/reshard and actual native process tests."
+    },
+    {
+      "id": "TRX10",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Per-slot optimizer var; fused packed multi-tensor optimizer, yüzlerce irregular slot, all-or-none nonfinite, actual launch/memory sayacı.",
+      "reference_symbol": "PyTorch optim/adam.py",
+      "status": "OPEN"
+    },
+    {
+      "id": "TRX11",
+      "priority": "P0",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Sharded global clipping + overflow consensus tüm grad gather olmadan. Bir rank NaN ise hiçbir rank update etmesin; actual norm reduction/bytes.",
+      "reference_symbol": "MLX nn/utils.py; DeepSpeed zero/stage3.py",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_CAUSAL_TRAINING_AND_GRADIENT_CONSENSUS.md; actual 2/3/4 OS ranks with global L2/overflow consensus and atomic update, 1,969 scalar updates, no full gradient gather; durable crash recovery separate."
+    },
+    {
+      "id": "TRX12",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Şu an HeadTrainer/frozen output ve LoRA inference gerçek; tüm decoder training değil. Teacher-forced shifted labels, bütün katman LoRA veya full params, tied embedding, mask/ignore, native backward/step, FD/F64 ve aynı gerçek TinyStories checkpoint, save/resume.",
+      "reference_symbol": "Transformers LlamaForCausalLM / ForCausalLMLoss",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_CAUSAL_TRAINING_AND_GRADIENT_CONSENSUS.md; actual checksum-pinned TinyStories 292,800 parameters 5 layers full decoder F64 training, 48 same-file FD, four updates and exact checkpoint; real full projection LoRA 70 FD, independent oracle; CPU scope."
+    },
+    {
+      "id": "R22-DEP02",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Native plugin ve custom schema var; ONNX custom domain halen reddediliyor. Yalnızca caller tarafından kayıtlı schema/version/native generation binding; graph metadata'dan otomatik plugin yüklenmesin. Native C custom op aynı ONNX modelinde exact, stale epoch ve malformed input reject.",
+      "reference_symbol": "ORT C API",
+      "status": "OPEN"
+    },
+    {
+      "id": "R22-DEP03",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Model portuna bağlı typed preprocessing/postprocessing: RGB/BGR/NV12, semantic layouts, color/resize/mean/scale sırası ve output contract, odd strides; explicit graph ile gerçek CPU ve GPU parity.",
+      "reference_symbol": "OpenVINO PrePostProcessor",
+      "status": "OPEN"
+    },
+    {
+      "id": "R22-DEP04",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Model-specific KV/recurrent state var; generic infer-request named VariableState yok. Typed query/set/reset, isolated concurrent requests, checked failure/cancel'da atomic state, native GPU/CPU exact.",
+      "reference_symbol": "OpenVINO VariableState / InferRequest",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_REQUEST_VARIABLE_STATE.md; 120 concurrent histories/600 CPU graph steps/13,200 exact scalars, actual software Vulkan 140 dispatches/455 exact resident state, checked overflow/cancel rollback, no state transfer."
+    },
+    {
+      "id": "R22-DEP05",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Decoder batching ayrı. Arbitrary graph cross-request auto-batch, graph/dtype/layout/axis match, partial deadline, scatter, fairness ve bağımsız cancel, 100+ arrival native dispatch/bytes/latency.",
+      "reference_symbol": "OpenVINO auto_batch",
+      "status": "OPEN"
+    },
+    {
+      "id": "R22-DEP06",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Typed discoverable runtime properties ve atomic update (scope/range/mutability), actual worker/memory cap/scheduler/compiled config değişimi, cache generation, failed multi-update eski halini korusun.",
+      "reference_symbol": "OpenVINO properties.hpp",
+      "status": "PARTIAL",
+      "evidence": "docs/W22_REQUEST_VARIABLE_STATE.md; typed scope/range/mutability and atomic configuration, generation-specific compiled cache; external provider-specific property ABI and dynamic worker pool replacement remain."
+    },
+    {
+      "id": "R22-ST01",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Local transactional chunk var; async pluggable KV backend, range read/generation-conditional write, gerçek local HTTP fixture, 100+ CAS/adversarial case, payload bytes; credentials veya izinsiz cloud erişimi yok.",
+      "reference_symbol": "TensorStore KV driver",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_NATIVE_KV_STORAGE.md; actual local and loopback HTTP range/CAS/list/delete object store, bounded async queue, 360 independent ops, 16 CAS attempts, 64 writes/128 snapshots, range body 33/8192 bytes."
+    },
+    {
+      "id": "R22-ST02",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability_acceptance": "Interoperable Zarr3 codec chain ve sharded indices, endian/transpose/compression/checksum, partial read, gerçek standard fixture/TensorStore comparator; invalid indexes ve decompress bomb bounded.",
+      "reference_symbol": "TensorStore Zarr3 codec",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_ZARR3_CODEC_STORAGE.md; bounded native Zarr3 metadata, transpose/endian/CRC32C/gzip RFC1951/1952, sharding index start/end, actual 36 bidirectional external gzip cases 3,638,034 exact bytes, pinned Apache Sedona fixture 8 chunks/48 int16 exact, generation-checked partial HTTP transfers 260+539 vs 8,345 body bytes. Unsupported codecs rejected; open-ended ecosystem scope not claimed."
+    },
+    {
+      "id": "R22-ST03",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Async coalesced generation-aware chunk cache, bounded bytes/inflight, dedup, writeback/prefetch, one-waiter cancellation ve 100+ race/eviction/conflict; actual backend calls.",
+      "reference_symbol": "TensorStore async/chunk cache",
+      "status": "COMPLETE",
+      "evidence": "docs/W22_ASYNC_CHUNK_CACHE.md; 64 simultaneous tickets, 63 coalesced, one physical 2 MiB read, generation freshness/eviction and actual async dirty commit/CAS tests."
+    },
+    {
+      "id": "R22-ST04",
+      "priority": "P2",
+      "relative_effort_points": 8,
+      "capability_acceptance": "Lazy virtual stack: farklı kaynak snapshot'ları, overlap precedence, range mapping yalnız ilgili source, no full materialize, 100+ random selections ve actual bytes, writable belirsizlik reject.",
+      "reference_symbol": "TensorStore stack driver",
+      "status": "PARTIAL",
+      "evidence": "docs/W22_NATIVE_KV_STORAGE.md; lazy immutable virtual region routing 120 independent strided local/HTTP selections, occluded source zero I/O; writable multi-store transaction not implemented."
+    }
+  ],
+  "reference_revisions_by_area": {
+    "KX": [
+      "https://github.com/gfx-rs/wgpu/tree/832efa0afa144ebb51841cc1ab7daf226b8faf6d/wgpu-hal/src/vulkan",
+      "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/tree/1d8f600fd424278486eade7ed3e877c99f0846b1",
+      "https://github.com/ggml-org/llama.cpp/tree/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1/ggml/src/ggml-vulkan"
+    ],
+    "MODEL-X": [
+      "https://github.com/vllm-project/vllm/tree/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/vllm",
+      "https://github.com/sgl-project/sglang/tree/abbcf5762ee10c11da9638f923966f2fe22978ed/python/sglang/srt",
+      "https://github.com/ggml-org/llama.cpp/tree/7b4e98e2c4df963fdcaed2dacd6cbd200a3d1ed1",
+      "https://github.com/huggingface/candle/tree/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-transformers/src/models"
+    ],
+    "A-C": [
+      "https://github.com/jax-ml/jax/tree/a910e9f3ebccc0e33b30e6c26f329f664b5b221f/jax/_src",
+      "https://github.com/pytorch/pytorch/tree/ba56102387ef21a3b04b357e5b183d48f0afefc7",
+      "https://github.com/tracel-ai/cubecl/tree/b0f5047569e3841fc28489df5a66d91e36b36e37/crates/cubecl-opt",
+      "https://github.com/llvm/llvm-project/tree/2078da43e25a4623cab2d0d60decddf709aaea28/mlir",
+      "https://github.com/microsoft/onnxruntime/tree/f217402897f40ebba457e2421bc0a4702771968e/onnxruntime/core/graph"
+    ],
+    "TRX": [
+      "https://github.com/microsoft/DeepSpeed/tree/fa4f62f4f7a3661077dfed05e05ab8059f2ba52a/deepspeed/runtime",
+      "https://github.com/pytorch/pytorch/tree/ba56102387ef21a3b04b357e5b183d48f0afefc7/torch/distributed",
+      "https://github.com/ml-explore/mlx/tree/dc57a4699930bb992b7add01b652207a27971dea/python/mlx/nn",
+      "https://github.com/tracel-ai/burn/tree/1bd6e1cd3925b800242df176621f3a9fdd9ff825/crates/burn-train",
+      "https://github.com/huggingface/transformers/tree/bca8e2bce57fcb10b418a54c37b8585d35449c16/src/transformers/models/llama"
+    ],
+    "R22-DEP": [
+      "https://github.com/microsoft/onnxruntime/tree/f217402897f40ebba457e2421bc0a4702771968e",
+      "https://github.com/openvinotoolkit/openvino/tree/84287e3261e297c55e762254f625b16387c482fc/src"
+    ],
+    "R22-ST": [
+      "https://github.com/google/tensorstore/tree/d40d3996aba8e2d1e8235bc03e3b3a17ae7fa0f9/tensorstore"
+    ]
+  },
+  "status_definitions": {
+    "COMPLETE": "Bounded audit row acceptance evidenced, not unrestricted upstream feature parity.",
+    "PARTIAL": "Native verified subset exists; residual acceptance remains.",
+    "OPEN": "No new qualification."
+  },
+  "duplicate_cross_links": {
+    "R22-DEP01": "A-C10 only",
+    "cooperative_matrix": "GF14 only",
+    "PVD01": "expanded qualification only",
+    "PVD04": "expanded qualification only"
+  },
+  "completed_rows": 15,
+  "remaining_rows": 36,
+  "completed_relative_effort_points": 228,
+  "remaining_relative_effort_points": 523
+}

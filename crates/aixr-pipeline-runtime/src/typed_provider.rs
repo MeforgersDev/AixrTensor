@@ -906,10 +906,49 @@ impl Session {
         feeds: &Feeds,
         cancel: &tg::CancellationToken,
     ) -> std::result::Result<RunOutput, RunFailure> {
+        let (owned, trace) = self.execute_owned(plan, feeds, &BTreeMap::new(), cancel)?;
+        let outputs = owned
+            .into_iter()
+            .map(|(id, value)| {
+                check_cancel(cancel)?;
+                Ok((id, value.host_literal(&self.limits.layout)?))
+            })
+            .collect::<Result<tg::BinaryTensorSet>>();
+        match outputs.and_then(|outputs| {
+            check_cancel(cancel)?;
+            Ok(outputs)
+        }) {
+            Ok(outputs) => Ok(RunOutput { outputs, trace }),
+            Err(error) => Err(RunFailure {
+                region: None,
+                message: error.to_string(),
+                trace,
+            }),
+        }
+    }
+    /// Internal all-or-nothing publication. Unspecified outputs are CPU.
+    /// Explicit native placements allow stateful request storage to keep native
+    /// immutable buffers between inference steps without implicit downloads.
+    fn execute_owned(
+        &self,
+        plan: &CompiledPlan,
+        feeds: &Feeds,
+        placements: &BTreeMap<String, Provider>,
+        cancel: &tg::CancellationToken,
+    ) -> std::result::Result<(Feeds, RunTrace), RunFailure> {
         let mut trace = RunTrace::default();
         let mut current = None;
-        let mut run = || -> Result<tg::BinaryTensorSet> {
+        let mut run = || -> Result<Feeds> {
             check_cancel(cancel)?;
+            if placements
+                .keys()
+                .any(|id| !plan.source.outputs.contains(id))
+            {
+                return Err(bad("provider output placement references unknown output"));
+            }
+            if placements.values().any(|p| *p == Provider::Vulkan) {
+                self.require_gpu()?;
+            }
             if self.identity()? != plan.identity
                 || self.limits_key()? != plan.limits_key
                 || self.verify_feeds(&plan.source, feeds)? != plan.external
@@ -1015,14 +1054,14 @@ impl Session {
                 let v = values
                     .get(id)
                     .ok_or_else(|| bad("provider publication missing"))?;
-                let host = self.move_value(id, v, Provider::Cpu, &mut trace)?;
-                result.insert(id.clone(), host.host_literal(&self.limits.layout)?);
+                let to = placements.get(id).copied().unwrap_or(Provider::Cpu);
+                result.insert(id.clone(), self.move_value(id, v, to, &mut trace)?);
             }
             check_cancel(cancel)?;
             Ok(result)
         };
         match run() {
-            Ok(outputs) => Ok(RunOutput { outputs, trace }),
+            Ok(outputs) => Ok((outputs, trace)),
             Err(e) => Err(RunFailure {
                 region: current,
                 message: e.to_string(),
@@ -1034,3 +1073,5 @@ impl Session {
 
 mod artifact;
 pub use artifact::ArtifactLimits;
+
+pub mod stateful;

@@ -4,6 +4,8 @@
 //! an exclusive factory lock. Foreign native code is trusted, not sandboxed.
 #![deny(unsafe_op_in_unsafe_fn)]
 use libloading::Library;
+mod properties;
+pub use properties::{PropertyDescriptor, PropertyScope, PropertySnapshot, PropertyValue};
 use std::{
     collections::BTreeMap,
     ffi::c_void,
@@ -205,6 +207,7 @@ struct Factory {
     destroy: Destroy,
     query: QueryFn,
     execute: Execute,
+    properties: Option<properties::Extension>,
 }
 // Native plugin contract requires factory state safe to move between threads;
 // calls and destruction are serialized and no pointer escapes host ownership.
@@ -219,6 +222,7 @@ struct Entry {
     factory: Mutex<Factory>,
     active: AtomicBool,
     generation: u64,
+    property_generation: AtomicU64,
     registry: u64,
     // Declared after factory: destroy must run before library unload.
     _library: Library,
@@ -313,6 +317,7 @@ impl Registry {
         let destroy = api.destroy.ok_or(Error::Invalid("destroy callback"))?;
         let query = api.query.ok_or(Error::Invalid("query callback"))?;
         let execute = api.execute.ok_or(Error::Invalid("execute callback"))?;
+        let extension = unsafe { properties::Extension::load(&lib)? };
         let generation = self.next;
         self.next = self
             .next
@@ -322,6 +327,14 @@ impl Registry {
         if ptr.is_null() {
             return Err(Error::Plugin(-1));
         }
+        let factory = Factory {
+            ptr,
+            destroy,
+            query,
+            execute,
+            properties: extension,
+        };
+        properties::describe(&factory)?;
         let entry = Arc::new(Entry {
             caps: Capabilities {
                 identity: identity.clone(),
@@ -330,14 +343,10 @@ impl Registry {
                 max_rank: api.max_rank,
                 max_elements: api.max_elements,
             },
-            factory: Mutex::new(Factory {
-                ptr,
-                destroy,
-                query,
-                execute,
-            }),
+            factory: Mutex::new(factory),
             active: AtomicBool::new(true),
             generation,
+            property_generation: AtomicU64::new(0),
             registry: self.id,
             _library: lib,
         });

@@ -23,6 +23,24 @@ pub struct PipelineCacheInfo {
     pub initial_native_bytes: usize,
     pub max_native_bytes: usize,
 }
+/// Result provenance for a driver cache export. An empty or discarded cache
+/// never qualifies as a restored/warm native driver cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineCacheDisposition {
+    ValidatedNative,
+    DriverEmpty,
+    DriverMalformedHeader,
+}
+
+/// The serialized packet remains strict AXVKPC01. If the driver violates
+/// the header contract, its bytes are not persisted, imported or synthesized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineCacheExport {
+    pub packet: Vec<u8>,
+    pub disposition: PipelineCacheDisposition,
+    pub driver_bytes: usize,
+    pub persisted_native_bytes: usize,
+}
 pub(crate) struct NativePipelineCache {
     pub handle: vk::PipelineCache,
     info: PipelineCacheInfo,
@@ -93,6 +111,39 @@ fn native_header(payload: &[u8], vendor: u32, device: u32, uuid: &[u8; 16]) -> R
     Ok(())
 }
 
+// Only use for bytes from a successful bounded vkGetPipelineCacheData call.
+// Caller-supplied persisted bytes must continue through decode + native_header.
+fn export_driver_payload(
+    payload: &[u8],
+    key: &[u8; 32],
+    max: usize,
+    vendor: u32,
+    device: u32,
+    uuid: &[u8; 16],
+) -> Result<PipelineCacheExport> {
+    checked_limit(max)?;
+    if payload.len() > max {
+        return Err(invalid("driver payload exceeds cache ceiling"));
+    }
+    let disposition = if payload.is_empty() {
+        PipelineCacheDisposition::DriverEmpty
+    } else if native_header(payload, vendor, device, uuid).is_err() {
+        PipelineCacheDisposition::DriverMalformedHeader
+    } else {
+        PipelineCacheDisposition::ValidatedNative
+    };
+    let persisted = match disposition {
+        PipelineCacheDisposition::ValidatedNative => payload,
+        _ => &[],
+    };
+    Ok(PipelineCacheExport {
+        packet: encode(persisted, key, max)?,
+        disposition,
+        driver_bytes: payload.len(),
+        persisted_native_bytes: persisted.len(),
+    })
+}
+
 impl NativePipelineCache {
     pub(crate) fn create(ctx: &Context, initial: Option<&[u8]>, max: usize) -> Result<Self> {
         checked_limit(max)?;
@@ -158,7 +209,7 @@ impl NativePipelineCache {
     pub(crate) fn info(&self) -> PipelineCacheInfo {
         self.info
     }
-    pub(crate) fn data(&self, ctx: &Context) -> Result<Vec<u8>> {
+    pub(crate) fn data(&self, ctx: &Context) -> Result<PipelineCacheExport> {
         // Query size first. ash convenience get_pipeline_cache_data allocates
         // unchecked; use the actual Vulkan entry point with our own cap.
         let mut size = 0usize;
@@ -174,17 +225,24 @@ impl NativePipelineCache {
         if status != vk::Result::SUCCESS {
             return Err(Error::vk("vkGetPipelineCacheData size", status));
         }
-        if size > self.info.max_native_bytes || (size != 0 && size < NATIVE_HEADER) {
+        if size > self.info.max_native_bytes {
             return Err(invalid(&format!(
-                "driver size {size} outside header or cache ceiling {}",
+                "driver size {size} exceeds cache ceiling {}",
                 self.info.max_native_bytes
             )));
         }
-        // The driver may report an empty binary cache. Persist a checked
-        // empty envelope; initialDataSize=0 is a valid fresh native cache.
-        // Never fabricate header bytes; malformed nonempty data still rejects.
+        // An empty native cache is valid. A nonempty, malformed driver
+        // result is discarded after the bounded native query; the caller
+        // can inspect the disposition. Imports remain strictly validated.
         if size == 0 {
-            return encode(&[], &self.info.key, self.info.max_native_bytes);
+            return export_driver_payload(
+                &[],
+                &self.info.key,
+                self.info.max_native_bytes,
+                ctx.info.vendor_id,
+                ctx.info.device_id,
+                &self.info.pipeline_cache_uuid,
+            );
         }
         let mut data = vec![0u8; size];
         let status = unsafe {
@@ -202,13 +260,14 @@ impl NativePipelineCache {
             return Err(invalid("driver size changed beyond allocation"));
         }
         data.truncate(size);
-        native_header(
+        export_driver_payload(
             &data,
+            &self.info.key,
+            self.info.max_native_bytes,
             ctx.info.vendor_id,
             ctx.info.device_id,
             &self.info.pipeline_cache_uuid,
-        )?;
-        encode(&data, &self.info.key, self.info.max_native_bytes)
+        )
     }
 }
 pub(crate) fn read_file(path: &Path, max: usize) -> Result<Vec<u8>> {
@@ -275,6 +334,49 @@ mod tests {
         let mut corrupt = packet;
         corrupt[48] ^= 1;
         assert!(decode(&corrupt, &key, 128).is_err());
+    }
+    #[test]
+    fn malformed_driver_export_is_cold_and_never_accepted_as_import() {
+        let key = [7; 32];
+        let uuid = [11; 16];
+        for n in 1..32 {
+            let data = vec![0x61; n];
+            let export = export_driver_payload(&data, &key, 128, 5, 9, &uuid).unwrap();
+            assert_eq!(
+                export.disposition,
+                PipelineCacheDisposition::DriverMalformedHeader
+            );
+            assert_eq!(export.driver_bytes, n);
+            assert_eq!(export.persisted_native_bytes, 0);
+            assert!(decode(&export.packet, &key, 128).unwrap().is_empty());
+            assert!(native_header(&data, 5, 9, &uuid).is_err());
+            // An attacker cannot turn malformed driver output into a valid import.
+            assert!(encode(&data, &key, 128).is_err());
+        }
+        let mut native = Vec::new();
+        for word in [32u32, 1, 5, 9] {
+            native.extend_from_slice(&word.to_le_bytes());
+        }
+        native.extend_from_slice(&uuid);
+        native.extend_from_slice(b"opaque");
+        let good = export_driver_payload(&native, &key, 128, 5, 9, &uuid).unwrap();
+        assert_eq!(good.disposition, PipelineCacheDisposition::ValidatedNative);
+        assert_eq!(decode(&good.packet, &key, 128).unwrap(), native);
+        for offset in 0..32 {
+            let mut bad = native.clone();
+            bad[offset] ^= 1;
+            let export = export_driver_payload(&bad, &key, 128, 5, 9, &uuid).unwrap();
+            assert_eq!(
+                export.disposition,
+                PipelineCacheDisposition::DriverMalformedHeader
+            );
+            assert_eq!(export.persisted_native_bytes, 0);
+            assert!(native_header(&bad, 5, 9, &uuid).is_err());
+        }
+        assert!(export_driver_payload(&[0; 129], &key, 128, 5, 9, &uuid).is_err());
+        let empty = export_driver_payload(&[], &key, 128, 5, 9, &uuid).unwrap();
+        assert_eq!(empty.disposition, PipelineCacheDisposition::DriverEmpty);
+        assert_eq!(empty.packet, encode(&[], &key, 128).unwrap());
     }
     #[test]
     fn bounded_envelope_detects_every_single_bit_flip() {

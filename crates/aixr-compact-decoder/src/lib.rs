@@ -1,19 +1,22 @@
 //! Compact-weight inference for the strict Aixr GGUF decoder dialect.
 //! No dense linear weight expansion: all projections use borrowed GGUF matrices.
 pub mod advanced;
+pub mod bert;
 mod execution;
 pub mod hybrid;
 mod load;
+pub mod mla;
 pub mod native_prompt;
 mod pages;
 mod prefix;
 #[cfg(feature = "vulkan-model")]
 pub mod recorded_decoder;
+pub mod t5;
 #[cfg(feature = "vulkan-model")]
 pub mod vulkan_adapter;
 #[cfg(feature = "vulkan-model")]
 pub mod vulkan_model;
-pub use execution::{BatchLimits, BatchOutput, BatchStats, Session};
+pub use execution::{BatchLimits, BatchOutput, BatchStats, ContextShiftReport, Session};
 pub use load::{
     load, load_allow_text_metadata, load_gemma, load_llama, load_llama_safetensors, load_qwen2,
     load_qwen3, load_shards, Limits, Model, StandardFamily, WeightReport,

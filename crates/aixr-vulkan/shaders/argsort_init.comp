@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X { uint values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Y { uint values[]; } y;
+layout(set=0,binding=2,std430) writeonly buffer Z { uint values[]; } z;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=params.values[0]) return;
+    z.values[i]=(i/params.values[2])%params.values[1];
+}

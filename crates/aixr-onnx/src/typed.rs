@@ -46,7 +46,7 @@ pub struct TypedOnnxModel {
     limits: tg::Limits,
     /// External vectors consumed as lowering metadata, not ordinary data.
     /// Their exact contents participate in the specialization key.
-    metadata_inputs: BTreeSet<String>,
+    metadata_inputs: BTreeMap<String, tg::DType>,
 }
 fn err(e: tg::GraphError) -> crate::ImportError {
     invalid(e.to_string())
@@ -167,19 +167,50 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         "Slice",
         "Squeeze",
         "Unsqueeze",
+        "TopK",
+        "Split",
+        "Dropout",
+        "Resize",
+        "GridSample",
+        "ConvTranspose",
+        "Einsum",
+        "NonMaxSuppression",
+        "GRU",
+        "LSTM",
     ];
     for n in &m.nodes {
         if !supported.contains(&n.op.as_str()) {
-            return Err(invalid(format!(
-                "unsupported typed opset13 operator {}",
-                n.op
-            )));
+            return Err(invalid(format!("unsupported typed operator {}", n.op)));
+        }
+        let valid_outputs = match n.op.as_str() {
+            "TopK" => n.outputs.len() == 2 && !n.outputs[1].is_empty(),
+            "Split" => n.outputs.iter().all(|x| !x.is_empty()),
+            "Dropout" => n.outputs.len() <= 2,
+            "GRU" => (1..=2).contains(&n.outputs.len()) && n.outputs.iter().any(|x| !x.is_empty()),
+            "LSTM" => (1..=3).contains(&n.outputs.len()) && n.outputs.iter().any(|x| !x.is_empty()),
+            _ => n.outputs.len() == 1,
+        };
+        if !valid_outputs {
+            return Err(invalid(format!("unsupported output arity of {}", n.op)));
+        }
+        if n.op == "GridSample" && m.opset < 16 {
+            return Err(invalid("GridSample requires opset 16 or later"));
         }
         for (i, input) in n.inputs.iter().enumerate() {
             if input.is_empty()
                 && matches!(
                     (n.op.as_str(), i),
-                    ("ReduceSum", 1) | ("Squeeze", 1) | ("Slice", 3 | 4)
+                    ("ReduceSum", 1)
+                        | ("ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd", 1)
+                        | ("Squeeze", 1)
+                        | ("Slice", 3 | 4)
+                        | ("Resize", 1..=3)
+                        | ("Split", 1)
+                        | ("Dropout", 1 | 2)
+                        | ("ConvTranspose", 2)
+                        | ("NonMaxSuppression", 2..=4)
+                        | ("GRU", 3..=5)
+                        | ("LSTM", 3..=7)
                 )
             {
                 continue;
@@ -190,9 +221,21 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
                 )));
             }
         }
-        if !all.insert(n.output.clone()) {
-            return Err(invalid("duplicate ONNX value identifier"));
+        for output in n.outputs.iter().filter(|x| !x.is_empty()) {
+            if !all.insert(output.clone()) {
+                return Err(invalid("duplicate ONNX value identifier"));
+            }
         }
+    }
+    if m.nodes.iter().any(|n| n.op == "NonMaxSuppression")
+        && (m.nodes.len() != 1
+            || m.outputs.len() != 1
+            || !m.intermediates.is_empty()
+            || m.outputs[0].name != m.nodes[0].outputs[0])
+    {
+        return Err(invalid(
+            "data-dependent NMS currently requires a standalone output graph",
+        ));
     }
     let mut outputs = BTreeSet::new();
     for x in &m.outputs {
@@ -218,16 +261,37 @@ pub fn import_typed(bytes: &[u8], limits: &tg::Limits) -> Result<TypedOnnxModel>
     let model = typed_proto::model(bytes, limits)?;
     check_structure(&model, limits)?;
     let names: BTreeSet<_> = model.inputs.iter().map(|d| &d.name).collect();
-    let mut metadata_inputs = BTreeSet::new();
+    let mut metadata_inputs = BTreeMap::new();
     for node in &model.nodes {
-        let positions: &[usize] = match node.op.as_str() {
-            "ReduceSum" | "Reshape" | "Expand" | "Squeeze" | "Unsqueeze" => &[1],
-            "Slice" => &[1, 2, 3, 4],
+        let positions: &[(usize, tg::DType)] = match node.op.as_str() {
+            "ReduceSum" | "Reshape" | "Expand" | "Squeeze" | "Unsqueeze" | "TopK" | "Split" => {
+                &[(1, tg::DType::I64)]
+            }
+            "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" if model.opset >= 18 => {
+                &[(1, tg::DType::I64)]
+            }
+            "GRU" | "LSTM" => &[(4, tg::DType::I32)],
+            "Resize" => &[
+                (1, tg::DType::F32),
+                (2, tg::DType::F32),
+                (3, tg::DType::I64),
+            ],
+            "Slice" => &[
+                (1, tg::DType::I64),
+                (2, tg::DType::I64),
+                (3, tg::DType::I64),
+                (4, tg::DType::I64),
+            ],
             _ => &[],
         };
-        for position in positions {
-            if let Some(name) = node.inputs.get(*position).filter(|n| names.contains(n)) {
-                metadata_inputs.insert(name.clone());
+        for &(position, dt) in positions {
+            if let Some(name) = node.inputs.get(position).filter(|n| names.contains(n)) {
+                if metadata_inputs
+                    .insert(name.clone(), dt)
+                    .is_some_and(|old| old != dt)
+                {
+                    return Err(invalid("incompatible ONNX metadata consumers"));
+                }
             }
         }
     }
@@ -244,10 +308,29 @@ pub fn load_typed(path: &Path, limits: &tg::Limits) -> Result<TypedOnnxModel> {
     )
 }
 #[derive(Debug, PartialEq, Eq)]
+enum MetaKey {
+    I64(Vec<i64>),
+    I32(Vec<i32>),
+    F32(Vec<u32>),
+}
+impl MetaKey {
+    fn literal(&self) -> tg::Data {
+        match self {
+            Self::I64(v) => tg::Data::I64(v.clone()),
+            Self::I32(v) => tg::Data::I32(v.clone()),
+            Self::F32(bits) => tg::Data::F32(
+                bits.iter()
+                    .map(|&v| tg::FloatScalar::from_value(f64::from(f32::from_bits(v))))
+                    .collect(),
+            ),
+        }
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
 struct InputKey {
     shape: Vec<usize>,
     dtype: tg::DType,
-    metadata: Option<Vec<i64>>,
+    metadata: Option<MetaKey>,
 }
 type ShapeKey = Vec<InputKey>;
 impl TypedOnnxModel {
@@ -283,7 +366,7 @@ impl TypedOnnxModel {
     fn key_from<'a>(
         &self,
         external: impl Iterator<Item = (&'a String, (&'a [usize], tg::DType))>,
-        metadata: impl Fn(&str, usize) -> Result<Vec<i64>>,
+        metadata: impl Fn(&str, usize, tg::DType) -> Result<MetaKey>,
     ) -> Result<ShapeKey> {
         let map: BTreeMap<_, _> = external.collect();
         if map.len() != self.model.inputs.len() {
@@ -302,15 +385,23 @@ impl TypedOnnxModel {
                 if shape.iter().any(|&v| v > self.limits.max_elements) {
                     return Err(invalid("ONNX input axis limit"));
                 }
-                let metadata = if self.metadata_inputs.contains(&d.name) {
-                    if *dt != tg::DType::I64 || shape.len() != 1 {
-                        return Err(invalid("dynamic ONNX metadata must be rank-one INT64"));
+                let metadata = if let Some(expected) = self.metadata_inputs.get(&d.name) {
+                    if dt != expected || shape.len() != 1 {
+                        return Err(invalid("dynamic ONNX metadata dtype/rank mismatch"));
                     }
-                    // Every vector used by this profile is at most max_rank
-                    // elements (axes, shapes, starts, ends, steps). Admission
-                    // precedes copying any runtime metadata into a cache key.
-                    count(shape[0], self.limits.max_rank, "metadata vector length")?;
-                    Some(metadata(&d.name, shape[0])?)
+                    // ROI can describe both endpoints of each axis. All
+                    // metadata is admitted before copying exact payload bits.
+                    let max = match expected {
+                        tg::DType::I64 => self.limits.max_rank,
+                        tg::DType::I32 => self
+                            .limits
+                            .max_elements
+                            .min(self.limits.max_logical_bytes / 4),
+                        tg::DType::F32 => add(self.limits.max_rank, self.limits.max_rank)?,
+                        _ => return Err(invalid("unsupported metadata dtype")),
+                    };
+                    count(shape[0], max, "metadata vector length")?;
+                    Some(metadata(&d.name, shape[0], *dt)?)
                 } else {
                     None
                 };
@@ -328,6 +419,11 @@ impl TypedOnnxModel {
         bounds: &BTreeMap<String, ShapeBounds>,
     ) -> Result<tg::Graph> {
         self.validate_bounds(bounds)?;
+        if self.dynamic_nms() {
+            return Err(invalid(
+                "NMS requires runtime data-dependent output shape; use TypedOnnxSession",
+            ));
+        }
         if !self.metadata_inputs.is_empty() {
             // A raw exported Graph has no runtime guard for specialization
             // values. Never let a caller reuse a shape-only graph with stale
@@ -340,7 +436,7 @@ impl TypedOnnxModel {
             external
                 .iter()
                 .map(|(k, v)| (k, (v.shape.as_slice(), v.data.dtype()))),
-            |_, _| Err(invalid("unexpected specialization metadata")),
+            |_, _, _| Err(invalid("unexpected specialization metadata")),
         )?;
         self.compile(&key, bounds).map(|p| p.0)
     }
@@ -363,7 +459,7 @@ impl TypedOnnxModel {
                     d.name.clone(),
                     tg::Literal {
                         shape: item.shape.clone(),
-                        data: tg::Data::I64(data.clone()),
+                        data: data.literal(),
                     },
                 );
             }
@@ -458,12 +554,19 @@ impl TypedOnnxSession {
         Ok(plan)
     }
     pub fn run(&mut self, external: &tg::TensorSet) -> Result<tg::ExecutionReport> {
+        if self.model.dynamic_nms() {
+            return self.run_nms(external);
+        }
         let key = self.model.key_from(
             external
                 .iter()
                 .map(|(k, v)| (k, (v.shape.as_slice(), v.data.dtype()))),
-            |name, len| match &external[name].data {
-                tg::Data::I64(v) if v.len() == len => Ok(v.clone()),
+            |name, len, _dt| match &external[name].data {
+                tg::Data::I64(v) if v.len() == len => Ok(MetaKey::I64(v.clone())),
+                tg::Data::I32(v) if v.len() == len => Ok(MetaKey::I32(v.clone())),
+                tg::Data::F32(v) if v.len() == len => Ok(MetaKey::F32(
+                    v.iter().map(|x| (x.value() as f32).to_bits()).collect(),
+                )),
                 _ => Err(invalid("ONNX metadata element count mismatch")),
             },
         )?;
@@ -471,24 +574,46 @@ impl TypedOnnxSession {
         tg::execute_validated(&plan, external).map_err(err)
     }
     pub fn run_binary(&mut self, external: &tg::BinaryTensorSet) -> Result<tg::BinaryTensorSet> {
+        if self.model.dynamic_nms() {
+            return self.run_binary_nms(external);
+        }
         let key = self.model.key_from(
             external
                 .iter()
                 .map(|(k, v)| (k, (v.shape.as_slice(), v.dtype))),
-            |name, len| {
+            |name, len, dt| {
                 let b = &external[name].bytes;
                 if b.len()
                     != len
-                        .checked_mul(8)
+                        .checked_mul(dt.bytes())
                         .ok_or_else(|| invalid("metadata byte overflow"))?
                 {
                     return Err(invalid("ONNX metadata byte length mismatch"));
                 }
-                Ok(b.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|v| i64::from_le_bytes(*v))
-                    .collect())
+                match dt {
+                    tg::DType::I64 => Ok(MetaKey::I64(
+                        b.as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|x| i64::from_le_bytes(*x))
+                            .collect(),
+                    )),
+                    tg::DType::I32 => Ok(MetaKey::I32(
+                        b.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|x| i32::from_le_bytes(*x))
+                            .collect(),
+                    )),
+                    tg::DType::F32 => Ok(MetaKey::F32(
+                        b.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|x| u32::from_le_bytes(*x))
+                            .collect(),
+                    )),
+                    _ => Err(invalid("unsupported metadata dtype")),
+                }
             },
         )?;
         let plan = self.plan(key)?;
@@ -497,6 +622,7 @@ impl TypedOnnxSession {
 }
 struct Compiler<'a> {
     graph: tg::Graph,
+    opset: i64,
     l: &'a tg::Limits,
     values: BTreeMap<String, tg::ValueInfo>,
     constants: BTreeMap<String, tg::Literal>,
@@ -514,10 +640,11 @@ impl<'a> Compiler<'a> {
             .chain(&m.intermediates)
             .map(|x| x.name.clone())
             .chain(m.constants.keys().cloned())
-            .chain(m.nodes.iter().map(|n| n.output.clone()))
+            .chain(m.nodes.iter().flat_map(|n| n.outputs.iter().cloned()))
             .chain(m.nodes.iter().flat_map(|n| n.inputs.iter().cloned()))
             .collect();
         Self {
+            opset: m.opset,
             graph: tg::Graph {
                 version: 1,
                 inputs: vec![],
@@ -691,7 +818,7 @@ impl<'a> Compiler<'a> {
         }
         Ok(out)
     }
-    fn reshape(&self, source: &[usize], target: &[i64]) -> Result<Vec<usize>> {
+    fn reshape(&self, source: &[usize], target: &[i64], allowzero: bool) -> Result<Vec<usize>> {
         count(target.len(), self.l.max_rank, "reshape rank")?;
         let count_elements = |s: &[usize]| {
             tg::native_value_info(s.to_vec(), tg::DType::U8, self.l)
@@ -709,6 +836,7 @@ impl<'a> Compiler<'a> {
                     }
                     1
                 }
+                0 if allowzero => 0,
                 0 => *source
                     .get(i)
                     .ok_or_else(|| invalid("reshape copied axis missing"))?,
@@ -861,7 +989,7 @@ impl<'a> Compiler<'a> {
     fn reduce(&mut self, n: &mut Node, shape: &[usize], dt: tg::DType) -> Result<tg::Op> {
         let rank = shape.len();
         let keepdim = Self::flag(n, "keepdims", true)?;
-        let axes = if n.op == "ReduceSum" {
+        let axes = if n.op == "ReduceSum" || self.opset >= 18 {
             Self::arity(n, 1, 2)?;
             let noop = Self::flag(n, "noop_with_empty_axes", false)?;
             let x = if n.inputs.len() == 2 && !n.inputs[1].is_empty() {
@@ -979,6 +1107,20 @@ impl<'a> Compiler<'a> {
         let a = self.info(&n.inputs[0])?.clone();
         let dt = a.dtype;
         let rank = a.shape.len();
+        match n.op.as_str() {
+            "TopK" => return self.lower_topk(n, a),
+            "Split" => return self.lower_split(n, a),
+            "Dropout" => return self.lower_dropout(n, a),
+            "Resize" => return self.lower_resize(n, a),
+            "GridSample" => return self.lower_grid_sample(n, a),
+            "ConvTranspose" => return self.lower_conv_transpose(n, a),
+            "Einsum" => return self.lower_einsum(n),
+            "GRU" | "LSTM" => return self.lower_recurrent(n, a),
+            _ => {}
+        }
+        if n.outputs.len() != 1 {
+            return Err(invalid("unsupported multiple native outputs"));
+        }
         let op = match n.op.as_str() {
             "Add" | "Sub" | "Mul" | "Div" => {
                 Self::arity(&n, 2, 2)?;
@@ -1140,18 +1282,34 @@ impl<'a> Compiler<'a> {
             }
             "Shape" => {
                 Self::arity(&n, 1, 1)?;
+                let (start, end) = if self.opset >= 15 {
+                    let rank_i = i64::try_from(rank).map_err(|_| invalid("shape rank overflow"))?;
+                    let endpoint = |x: i64| {
+                        if x < 0 {
+                            x.saturating_add(rank_i).max(0) as usize
+                        } else {
+                            x.min(rank_i) as usize
+                        }
+                    };
+                    (
+                        endpoint(Self::take_int(&mut n, "start", Some(0))?),
+                        endpoint(Self::take_int(&mut n, "end", Some(rank_i))?),
+                    )
+                } else {
+                    (0, rank)
+                };
                 if !n.attrs.is_empty() {
-                    return Err(invalid("Shape-13 attributes unsupported"));
+                    return Err(invalid("unsupported Shape attributes"));
                 }
-                let data = a
-                    .shape
+                let end = end.max(start);
+                let data = a.shape[start..end]
                     .iter()
                     .map(|&d| i64::try_from(d).map_err(|_| invalid("shape metadata overflow")))
                     .collect::<Result<Vec<_>>>()?;
                 self.constant(
                     n.output,
                     tg::Literal {
-                        shape: vec![rank],
+                        shape: vec![data.len()],
                         data: tg::Data::I64(data),
                     },
                 )?;
@@ -1159,7 +1317,12 @@ impl<'a> Compiler<'a> {
             }
             "Reshape" => {
                 Self::arity(&n, 2, 2)?;
-                let shape = self.reshape(&a.shape, &self.const_ints(&n.inputs[1])?)?;
+                let allowzero = if self.opset >= 14 {
+                    Self::flag(&mut n, "allowzero", false)?
+                } else {
+                    false
+                };
+                let shape = self.reshape(&a.shape, &self.const_ints(&n.inputs[1])?, allowzero)?;
                 n.inputs.truncate(1);
                 Op::Reshape { shape }
             }
@@ -1391,7 +1554,65 @@ impl<'a> Compiler<'a> {
 }
 
 mod control;
+mod dynamic_nms;
+mod spatial_multi;
+#[cfg(feature = "vulkan-coverage")]
+mod vulkan_spatial;
 pub use control::{
     import_control, load_control, RegionLimits, RegionOptimizationTrace, RegionReport, RegionTrace,
     TypedControlModel,
 };
+
+/// Execute a single bounded tensor region using the existing native compiler.
+/// Concrete values (including shape operands) are refreshed every invocation.
+pub(crate) fn execute_dynamic_tensor_node(
+    node: &Node,
+    opset: i64,
+    inputs: &tg::TensorSet,
+    limits: &tg::Limits,
+) -> Result<tg::ExecutionReport> {
+    let m = Model {
+        opset,
+        nodes: vec![node.clone()],
+        ..Default::default()
+    };
+    if node.op == "NonMaxSuppression" {
+        let mut model = m;
+        model.inputs = inputs
+            .iter()
+            .map(|(name, v)| Declaration {
+                name: name.clone(),
+                dtype: v.data.dtype(),
+                shape: v.shape.iter().copied().map(Dimension::Fixed).collect(),
+            })
+            .collect();
+        model.outputs = vec![Declaration {
+            name: node.output.clone(),
+            dtype: tg::DType::I64,
+            shape: vec![Dimension::Unknown, Dimension::Fixed(3)],
+        }];
+        check_structure(&model, limits)?;
+        let mut session = TypedOnnxSession::new(
+            TypedOnnxModel {
+                model,
+                limits: limits.clone(),
+                metadata_inputs: BTreeMap::new(),
+            },
+            BTreeMap::new(),
+            PlanLimits::default(),
+        )?;
+        return session.run_nms(inputs);
+    }
+    let mut c = Compiler::new(&m, limits);
+    for (name, value) in inputs {
+        c.constant(name.clone(), value.clone())?;
+    }
+    c.lower(node.clone())?;
+    c.graph.outputs = node
+        .outputs
+        .iter()
+        .filter(|x| !x.is_empty())
+        .cloned()
+        .collect();
+    tg::execute(&c.graph, &tg::TensorSet::new(), limits).map_err(err)
+}

@@ -8,6 +8,22 @@ use crate::{
 };
 use ash::vk;
 mod address_native;
+mod local_ssa;
+mod structured_tile;
+mod uniformity;
+pub use structured_tile::{
+    AffineMap2, StencilTerm, StructuredTilePlan, StructuredTileProgram, StructuredTileResult,
+    StructuredTileShader, TileGeometry, TileLimits,
+};
+pub use uniformity::{
+    BarrierProof, BarrierScope, SimtExpr, SimtPredicate, SimtProgram, SimtStatement, UniformResult,
+    UniformShader, Uniformity, UniformityReport,
+};
+mod split_k;
+pub use local_ssa::{
+    LocalExpr, LocalMode, LocalProgram, LocalResult, LocalShader, LocalSsaStats, LocalStatement,
+};
+pub use split_k::{SplitKPlan, SplitKResult, StreamKResult};
 mod generated_graph;
 mod recorded_address;
 pub use generated_graph::{
@@ -32,13 +48,23 @@ pub use external_native::{
     PendingResidentExternal, ResidentExternalReport, ResidentExternalStream,
 };
 pub use mapped_qualification::{
-    HostMemoryTypeInfo, NativeMappedQualification, NativeMappedRequirements,
+    GuardedMappedArena, GuardedMappedInfo, HostMemoryTypeInfo, MappedGuardViolation,
+    NativeMappedQualification, NativeMappedRequirements,
 };
 pub use native_collective::*;
 mod resource_arena;
 pub use resource_arena::{ImageArenaInfo, ImageWords, NativeImageArena, ResourceRange};
 mod ggml_gpu;
+mod packed_kv;
+mod packed_optimizer;
+mod spatial_window;
 pub use ggml_gpu::{GgmlWorkLimit, GpuGgmlMatrix};
+pub use packed_kv::{
+    validate_packed_kv_bytes, GpuPackedKv, GpuPagedPackedKv, PackedKvFormat,
+    PackedPageAttentionReport,
+};
+pub use packed_optimizer::{PackedGpuAlgorithm, PackedGpuOptimizer, PackedGpuSlot, PackedGpuStep};
+pub use spatial_window::*;
 mod sparse_gpu;
 mod typed_async_native;
 mod typed_gpu;
@@ -63,11 +89,11 @@ pub use typed_async_native::{
     SignedFenceStatus, SignedFenceValues,
 };
 pub use typed_gpu::{
-    GpuTypedTensor, GpuTypedView, TypedArithmetic, TypedCompare, TypedDType, TypedHostData,
-    TypedLayout, TypedLogical, TypedMatmulAccumulator, TypedMatmulAlgorithm, TypedOverflow,
-    TypedPackedStrategy, TypedReduction, TypedReductionAlgorithm, TypedReductionLimits,
-    TypedReductionPreference, TypedReuse, TypedScatter, TypedUnary, TypedValues,
-    TypedViewDescriptor,
+    ArgsortPlan, ArgsortResult, GpuTypedTensor, GpuTypedView, IndirectPrefixResult,
+    TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLayout, TypedLogical,
+    TypedMatmulAccumulator, TypedMatmulAlgorithm, TypedOverflow, TypedPackedStrategy,
+    TypedReduction, TypedReductionAlgorithm, TypedReductionLimits, TypedReductionPreference,
+    TypedReuse, TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor,
 };
 
 #[repr(u32)]
@@ -119,6 +145,13 @@ pub struct AttentionShape {
     pub key_rows: usize,
     pub head_width: usize,
     pub value_width: usize,
+}
+
+#[derive(Debug)]
+pub struct PartitionedAttentionResult {
+    pub output: GpuBuffer,
+    pub partitions: u32,
+    pub scratch_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,6 +525,24 @@ impl VulkanBackend {
     /// leases cannot repopulate the cache after this explicit purge.
     pub fn purge_device_pool(&self) -> crate::DevicePoolPurge {
         self.device_pool.purge()
+    }
+    /// Opt-in bounded native command/fence and descriptor pool reuse.
+    /// Configuring a smaller cap immediately retires surplus idle objects;
+    /// in-flight owners are unchanged until their actual fence completes.
+    pub fn configure_transient_pool(&self, config: crate::TransientPoolConfig) -> Result<()> {
+        self.check_health()?;
+        self.ctx
+            .transient
+            .lock()
+            .map_err(|_| Error::Internal("transient pool poisoned".into()))?
+            .configure(&self.ctx, config)
+    }
+    pub fn transient_pool_stats(&self) -> crate::TransientPoolStats {
+        self.ctx
+            .transient
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats()
     }
     pub fn stats(&self) -> ExecutionStats {
         self.stats.snapshot()
@@ -951,7 +1002,9 @@ impl VulkanBackend {
         let data = crate::pipeline_cache::read_file(path, max_bytes)?;
         self.enable_pipeline_cache(Some(&data), max_bytes)
     }
-    pub fn pipeline_cache_bytes(&self) -> Result<Vec<u8>> {
+    /// Export a checked packet and provenance; malformed data emitted by
+    /// the driver is discarded and only a cold-cache packet is persisted.
+    pub fn pipeline_cache_export(&self) -> Result<crate::PipelineCacheExport> {
         self.check_health()?;
         let cache = self
             .ctx
@@ -963,8 +1016,19 @@ impl VulkanBackend {
             .ok_or_else(|| Error::Unsupported("pipeline cache disabled".into()))?
             .data(&self.ctx)
     }
+    pub fn pipeline_cache_bytes(&self) -> Result<Vec<u8>> {
+        Ok(self.pipeline_cache_export()?.packet)
+    }
+    pub fn save_pipeline_cache_new_report(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::PipelineCacheExport> {
+        let export = self.pipeline_cache_export()?;
+        crate::pipeline_cache::write_new(path, &export.packet)?;
+        Ok(export)
+    }
     pub fn save_pipeline_cache_new(&self, path: &std::path::Path) -> Result<()> {
-        crate::pipeline_cache::write_new(path, &self.pipeline_cache_bytes()?)
+        self.save_pipeline_cache_new_report(path).map(|_| ())
     }
     fn pipeline(&self, kernel: Kernel) -> Result<Arc<Pipeline>> {
         let mut cache = self
@@ -1180,6 +1244,64 @@ impl VulkanBackend {
             groups,
         )?;
         Ok((result, plan.output_shape))
+    }
+
+    /// Explicit native implicit-GEMM grouped/depthwise route. Tile-local
+    /// patch/weight storage; no device im2col workspace. Strict scalar K
+    /// accumulation order and masked-padding behavior match direct Conv2D.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_implicit_gemm_buffers(
+        &self,
+        input: &GpuBuffer,
+        weights: &GpuBuffer,
+        input_shape: [usize; 4],
+        weight_shape: [usize; 4],
+        bias: Option<&GpuBuffer>,
+        options: crate::Conv2dOptions,
+        limit: crate::SpatialWorkLimit,
+    ) -> Result<(GpuBuffer, [usize; 4])> {
+        self.check(input)?;
+        self.check(weights)?;
+        if let Some(b) = bias {
+            self.check(b)?;
+        }
+        let plan = crate::spatial::ConvPlan::new(
+            input_shape,
+            weight_shape,
+            input.len(),
+            weights.len(),
+            bias.map(GpuBuffer::len),
+            options,
+            limit,
+        )?;
+        let spatial = plan.output_shape[2]
+            .checked_mul(plan.output_shape[3])
+            .ok_or(Error::Overflow)?;
+        let batch_groups = input_shape[0]
+            .checked_mul(options.groups)
+            .ok_or(Error::Overflow)?;
+        let groups = [
+            groups_for(u32::try_from(spatial).map_err(|_| Error::Overflow)?, 8),
+            groups_for(plan.params[8], 8),
+            u32::try_from(batch_groups).map_err(|_| Error::Overflow)?,
+        ];
+        if plan.output_count != 0 {
+            Kernel::Conv2dImplicitGemm.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(plan.output_count)?;
+        self.dispatch_allocations(
+            Kernel::Conv2dImplicitGemm,
+            &[
+                &input.allocation,
+                &weights.allocation,
+                &bias.unwrap_or(input).allocation,
+            ],
+            &out,
+            &plan.params,
+            groups,
+        )?;
+        Ok((out, plan.output_shape))
     }
 
     /// Native contiguous NCHW maximum/average pooling. Explicit floor
@@ -1950,6 +2072,307 @@ impl VulkanBackend {
             groups,
         )?;
         Ok(output)
+    }
+
+    /// Partition key rows into disjoint native summaries and merge on-device.
+    /// No score matrix or host tensor readback. This opt-in route changes
+    /// floating-point association, retaining the existing strict mask and
+    /// NaN/Inf rules. Max scratch is checked before allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scaled_dot_product_attention_partitioned(
+        &self,
+        query: &GpuBuffer,
+        key: &GpuBuffer,
+        value: &GpuBuffer,
+        shape: AttentionShape,
+        options: AttentionOptions<'_>,
+        partitions: u32,
+        max_scratch_bytes: u64,
+    ) -> Result<PartitionedAttentionResult> {
+        if shape.batches == 0 {
+            self.check(query)?;
+            self.check(key)?;
+            self.check(value)?;
+            let dimensions = AttentionDimensions::new(shape, query.len(), key.len(), value.len())?;
+            if partitions == 0 || partitions > dimensions.k_len.max(1) {
+                return Err(Error::InvalidShape(
+                    "invalid attention partition count".into(),
+                ));
+            }
+            if let Some(scale) = options.scale {
+                if !scale.is_finite() || scale < 0. || (scale != 0. && !scale.is_normal()) {
+                    return Err(Error::InvalidShape("invalid attention scale".into()));
+                }
+            }
+            if let Some(mask) = options.mask {
+                if !Arc::ptr_eq(&mask.buffer.allocation.ctx, &self.ctx) {
+                    return Err(Error::ForeignBuffer);
+                }
+                let count = match mask.layout {
+                    AttentionMaskLayout::Shared => {
+                        checked_count(dimensions.q_len, dimensions.k_len)?
+                    }
+                    AttentionMaskLayout::PerBatch => 0,
+                };
+                if mask.buffer.len() != count {
+                    return Err(Error::InvalidShape("attention mask length mismatch".into()));
+                }
+            }
+            return Ok(PartitionedAttentionResult {
+                output: self.empty_or_output(0)?,
+                partitions,
+                scratch_bytes: 0,
+            });
+        }
+        self.scaled_dot_product_attention_gqa_partitioned(
+            query,
+            key,
+            value,
+            shape,
+            shape.batches,
+            options,
+            partitions,
+            max_scratch_bytes,
+        )
+    }
+
+    /// Native dense grouped-query attention with explicitly flattened batch x
+    /// head counts. Adjacent Q heads share each KV head; mask PerBatch means
+    /// per flattened Q head. K/V are never replicated to match Q head count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scaled_dot_product_attention_gqa_partitioned(
+        &self,
+        query: &GpuBuffer,
+        key: &GpuBuffer,
+        value: &GpuBuffer,
+        shape: AttentionShape,
+        kv_batches: usize,
+        options: AttentionOptions<'_>,
+        partitions: u32,
+        max_scratch_bytes: u64,
+    ) -> Result<PartitionedAttentionResult> {
+        self.gqa_partitioned_impl(
+            query,
+            key,
+            value,
+            shape,
+            kv_batches,
+            options,
+            partitions,
+            max_scratch_bytes,
+            false,
+        )
+    }
+    /// Two query rows per native workgroup. The 64x2 tile uses independent
+    /// shared reductions and uniform barriers even for divergent masks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scaled_dot_product_attention_gqa_partitioned_tiled(
+        &self,
+        query: &GpuBuffer,
+        key: &GpuBuffer,
+        value: &GpuBuffer,
+        shape: AttentionShape,
+        kv_batches: usize,
+        options: AttentionOptions<'_>,
+        partitions: u32,
+        max_scratch_bytes: u64,
+    ) -> Result<PartitionedAttentionResult> {
+        self.gqa_partitioned_impl(
+            query,
+            key,
+            value,
+            shape,
+            kv_batches,
+            options,
+            partitions,
+            max_scratch_bytes,
+            true,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn gqa_partitioned_impl(
+        &self,
+        query: &GpuBuffer,
+        key: &GpuBuffer,
+        value: &GpuBuffer,
+        shape: AttentionShape,
+        kv_batches: usize,
+        options: AttentionOptions<'_>,
+        partitions: u32,
+        max_scratch_bytes: u64,
+        tiled: bool,
+    ) -> Result<PartitionedAttentionResult> {
+        self.check(query)?;
+        self.check(key)?;
+        self.check(value)?;
+        let q_batches = u32::try_from(shape.batches).map_err(|_| Error::Overflow)?;
+        let kv_batches = u32::try_from(kv_batches).map_err(|_| Error::Overflow)?;
+        if kv_batches == 0 || q_batches == 0 || !q_batches.is_multiple_of(kv_batches) {
+            return Err(Error::InvalidShape(
+                "GQA query groups must be a positive multiple of KV groups".into(),
+            ));
+        }
+        let ratio = q_batches / kv_batches;
+        let q_rows = u32::try_from(shape.query_rows).map_err(|_| Error::Overflow)?;
+        let k_rows = u32::try_from(shape.key_rows).map_err(|_| Error::Overflow)?;
+        let depth = u32::try_from(shape.head_width).map_err(|_| Error::Overflow)?;
+        let width = u32::try_from(shape.value_width).map_err(|_| Error::Overflow)?;
+        if depth == 0
+            || query.len() != checked_count3(q_batches, q_rows, depth)?
+            || key.len() != checked_count3(kv_batches, k_rows, depth)?
+            || value.len() != checked_count3(kv_batches, k_rows, width)?
+        {
+            return Err(Error::InvalidShape("GQA Q/K/V shape mismatch".into()));
+        }
+        let dimensions = AttentionDimensions {
+            batches: q_batches,
+            q_len: q_rows,
+            k_len: k_rows,
+            depth,
+            value_width: width,
+            output_count: checked_count3(q_batches, q_rows, width)?,
+        };
+        let scale = options
+            .scale
+            .unwrap_or_else(|| (1.0 / (f64::from(dimensions.depth)).sqrt()) as f32);
+        if !scale.is_finite() || scale < 0.0 || (scale != 0.0 && !scale.is_normal()) {
+            return Err(Error::InvalidShape(
+                "attention scale must be zero or positive normal F32".into(),
+            ));
+        }
+        let mut flags = u32::from(options.causal);
+        let mask_alloc = if let Some(mask) = options.mask {
+            if !Arc::ptr_eq(&mask.buffer.allocation.ctx, &self.ctx) {
+                return Err(Error::ForeignBuffer);
+            }
+            let expected = match mask.layout {
+                AttentionMaskLayout::Shared => checked_count(dimensions.q_len, dimensions.k_len)?,
+                AttentionMaskLayout::PerBatch => {
+                    checked_count3(dimensions.batches, dimensions.q_len, dimensions.k_len)?
+                }
+            };
+            if mask.buffer.len() != expected {
+                return Err(Error::InvalidShape(format!(
+                    "attention mask len {}, expected {expected}",
+                    mask.buffer.len()
+                )));
+            }
+            flags |= 2;
+            if mask.layout == AttentionMaskLayout::PerBatch {
+                flags |= 4;
+            }
+            &mask.buffer.allocation
+        } else {
+            // Binding 3 receives a valid read-only descriptor. In the unmasked
+            // branch shader code does not access it, so no dummy mask allocation.
+            &query.allocation
+        };
+
+        if partitions == 0 || partitions > dimensions.k_len.max(1) {
+            return Err(Error::InvalidShape(
+                "attention partitions must be within 1..=max(1,K)".into(),
+            ));
+        }
+        let rows = dimensions
+            .batches
+            .checked_mul(dimensions.q_len)
+            .ok_or(Error::Overflow)?;
+        let stride = dimensions
+            .value_width
+            .checked_add(5)
+            .ok_or(Error::Overflow)?;
+        let scratch_elements = usize::try_from(
+            rows.checked_mul(stride)
+                .and_then(|v| v.checked_mul(partitions))
+                .ok_or(Error::Overflow)?,
+        )
+        .map_err(|_| Error::Overflow)?;
+        let scratch_bytes = if dimensions.output_count == 0 {
+            0
+        } else {
+            memory::f32_buffer_bytes(scratch_elements, self.info().max_storage_buffer_range)?
+        };
+        if scratch_bytes > max_scratch_bytes {
+            return Err(Error::Limit {
+                name: "attention partition scratch bytes",
+                requested: scratch_bytes,
+                maximum: max_scratch_bytes,
+            });
+        }
+        let kernel = if tiled {
+            Kernel::AttentionPartitionTiled
+        } else {
+            Kernel::AttentionPartition
+        };
+        if tiled
+            && dimensions.output_count != 0
+            && (self.info().max_compute_work_group_invocations < 128
+                || self.info().max_compute_work_group_size[1] < 2
+                || self.info().max_compute_shared_memory_size < 1024)
+        {
+            return Err(Error::Unsupported(
+                "two-query attention tile requires 128 invocations and 1024 bytes shared memory"
+                    .into(),
+            ));
+        }
+        let pg = [
+            if tiled {
+                groups_for(dimensions.q_len, 2)
+            } else {
+                dimensions.q_len
+            },
+            dimensions.batches,
+            groups_for(dimensions.value_width, 64)
+                .checked_mul(partitions)
+                .ok_or(Error::Overflow)?,
+        ];
+        let count = u32::try_from(dimensions.output_count).map_err(|_| Error::Overflow)?;
+        let mg = [groups_for(count, 64), 1, 1];
+        if count != 0 {
+            kernel.check_descriptor_limits(&self.ctx)?;
+            Kernel::AttentionPartitionMerge.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(pg, self.info().max_compute_work_group_count)?;
+            check_dispatch(mg, self.info().max_compute_work_group_count)?;
+        }
+        let output = self.empty_or_output(dimensions.output_count)?;
+        if count != 0 {
+            let scratch = self.empty_or_output(scratch_elements)?;
+            self.dispatch_allocations(
+                kernel,
+                &[
+                    &query.allocation,
+                    &key.allocation,
+                    &value.allocation,
+                    mask_alloc,
+                ],
+                &scratch,
+                &[
+                    dimensions.batches,
+                    dimensions.q_len,
+                    dimensions.k_len,
+                    dimensions.depth,
+                    dimensions.value_width,
+                    scale.to_bits(),
+                    flags,
+                    partitions,
+                    ratio,
+                ],
+                pg,
+            )?;
+            self.dispatch(
+                Kernel::AttentionPartitionMerge,
+                &scratch,
+                &scratch,
+                &output,
+                [rows, dimensions.value_width, partitions, count],
+                mg,
+            )?;
+        }
+        Ok(PartitionedAttentionResult {
+            output,
+            partitions,
+            scratch_bytes,
+        })
     }
 
     /// Broadcast a rank-1 bias of length cols across the row-major matrix, then

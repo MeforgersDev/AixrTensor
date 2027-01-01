@@ -26,6 +26,10 @@ pub struct Declaration {
 pub(crate) enum Attr {
     Int(i64),
     Ints(Vec<i64>),
+    String(String),
+    Strings(Vec<String>),
+    Float(f32),
+    Floats(Vec<f32>),
     Graph(Box<Model>),
 }
 #[derive(Debug, Clone)]
@@ -33,10 +37,12 @@ pub(crate) struct Node {
     pub op: String,
     pub inputs: Vec<String>,
     pub output: String,
+    pub outputs: Vec<String>,
     pub attrs: BTreeMap<String, Attr>,
 }
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Model {
+    pub opset: i64,
     pub inputs: Vec<Declaration>,
     pub outputs: Vec<Declaration>,
     pub intermediates: Vec<Declaration>,
@@ -46,7 +52,7 @@ pub(crate) struct Model {
 fn unexpected(field: u32, name: &str) -> crate::ImportError {
     invalid(format!("unsupported typed {name} field {field}"))
 }
-fn id(w: Wire<'_>, l: &Limits) -> Result<String> {
+pub(crate) fn id(w: Wire<'_>, l: &Limits) -> Result<String> {
     let s = w.text()?;
     if s.is_empty() || s.len() > l.max_id_bytes || s.contains('\0') {
         return Err(invalid("typed ONNX invalid value or symbol name"));
@@ -86,7 +92,7 @@ fn dim(bytes: &[u8], l: &Limits) -> Result<Dimension> {
     }
     Ok(value.unwrap_or(Dimension::Unknown))
 }
-fn shape(bytes: &[u8], l: &Limits) -> Result<Vec<Dimension>> {
+pub(crate) fn shape(bytes: &[u8], l: &Limits) -> Result<Vec<Dimension>> {
     let mut r = Reader::new(bytes);
     let mut dims = Vec::new();
     while let Some((f, w)) = r.next()? {
@@ -150,7 +156,7 @@ fn value(bytes: &[u8], l: &Limits) -> Result<Declaration> {
         shape,
     })
 }
-fn tensor(bytes: &[u8], l: &Limits) -> Result<(String, Literal)> {
+pub(crate) fn tensor(bytes: &[u8], l: &Limits) -> Result<(String, Literal)> {
     let mut r = Reader::new(bytes);
     let (mut name, mut dtype_code, mut raw, mut location) = (None, None, None, None);
     let mut dims = Vec::new();
@@ -294,15 +300,42 @@ fn attr(bytes: &[u8], l: &Limits, depth: usize) -> Result<(String, Attr)> {
     let mut r = Reader::new(bytes);
     let (mut name, mut ty, mut int, mut region) = (None, None, None, None);
     let mut ints = Vec::new();
+    let mut string = None;
+    let mut strings = Vec::new();
+    let mut float = None;
+    let mut floats = Vec::new();
+    let mut floats_seen = false;
     let mut seen = false;
     while let Some((f, w)) = r.next()? {
         match f {
             1 => once(&mut name, id(w, l)?)?,
+            2 => match w {
+                Wire::F32(bits) => once(&mut float, f32::from_le_bytes(bits))?,
+                _ => return Err(invalid("FLOAT attribute requires fixed32")),
+            },
             3 => once(&mut int, w.integer()?)?,
+            4 => {
+                let value = w.text()?;
+                if value.len() > l.max_id_bytes || value.contains('\0') {
+                    return Err(invalid("invalid string attribute"));
+                }
+                once(&mut string, value.to_owned())?;
+            }
             6 => once(&mut region, Box::new(graph(w.bytes()?, l, depth + 1)?))?,
+            7 => {
+                floats_seen = true;
+                w.floats(&mut floats, 4, l.max_rank)?;
+            }
             8 => {
                 seen = true;
                 w.ints(&mut ints, l.max_rank)?;
+            }
+            9 => {
+                let value = w.text()?;
+                if value.len() > l.max_id_bytes || value.contains('\0') {
+                    return Err(invalid("invalid string-list attribute"));
+                }
+                push(&mut strings, value.to_owned(), l.max_rank)?;
             }
             13 => {
                 w.text()?;
@@ -311,17 +344,43 @@ fn attr(bytes: &[u8], l: &Limits, depth: usize) -> Result<(String, Attr)> {
             _ => return Err(unexpected(f, "AttributeProto")),
         }
     }
-    let val = match required(ty, "attribute type")? {
-        2 if !seen && region.is_none() => Attr::Int(required(int, "INT attribute")?),
-        7 if int.is_none() && region.is_none() => Attr::Ints(ints),
-        5 if int.is_none() && !seen => Attr::Graph(required(region, "GRAPH attribute")?),
+    let kind = required(ty, "attribute type")?;
+    if kind != 8 && !strings.is_empty() {
+        return Err(invalid("unexpected string-list attribute payload"));
+    }
+    if kind != 6 && floats_seen {
+        return Err(invalid("unexpected float-list attribute payload"));
+    }
+    let val = match kind {
+        6 if int.is_none() && !seen && region.is_none() && string.is_none() && float.is_none() => {
+            Attr::Floats(floats.into_iter().map(|x| x as f32).collect())
+        }
+        8 if int.is_none() && !seen && region.is_none() && string.is_none() && float.is_none() => {
+            Attr::Strings(strings)
+        }
+        2 if !seen && region.is_none() && string.is_none() && float.is_none() => {
+            Attr::Int(required(int, "INT attribute")?)
+        }
+        7 if int.is_none() && region.is_none() && string.is_none() && float.is_none() => {
+            Attr::Ints(ints)
+        }
+        5 if int.is_none() && !seen && string.is_none() && float.is_none() => {
+            Attr::Graph(required(region, "GRAPH attribute")?)
+        }
+        3 if int.is_none() && !seen && region.is_none() && float.is_none() => {
+            Attr::String(required(string, "STRING attribute")?)
+        }
+        1 if int.is_none() && !seen && region.is_none() && string.is_none() => {
+            Attr::Float(required(float, "FLOAT attribute")?)
+        }
         _ => return Err(invalid("unsupported typed attribute kind")),
     };
     Ok((required(name, "attribute name")?, val))
 }
-fn node(bytes: &[u8], l: &Limits, depth: usize) -> Result<Node> {
+pub(crate) fn node(bytes: &[u8], l: &Limits, depth: usize) -> Result<Node> {
     let mut r = Reader::new(bytes);
-    let (mut op, mut output, mut domain, mut overload) = (None, None, None, None);
+    let (mut op, mut domain, mut overload) = (None, None, None);
+    let mut outputs = Vec::new();
     let mut inputs = Vec::new();
     let mut attrs = BTreeMap::new();
     let mut keys = BTreeSet::new();
@@ -334,7 +393,13 @@ fn node(bytes: &[u8], l: &Limits, depth: usize) -> Result<Node> {
                 }
                 push(&mut inputs, s.to_owned(), l.max_edges)?;
             }
-            2 => once(&mut output, id(w, l)?)?,
+            2 => {
+                let name = w.text()?;
+                if name.len() > l.max_id_bytes || name.contains('\0') {
+                    return Err(invalid("typed node output identifier"));
+                }
+                push(&mut outputs, name.to_owned(), l.max_outputs)?;
+            }
             3 | 6 => {
                 w.text()?;
             }
@@ -357,10 +422,19 @@ fn node(bytes: &[u8], l: &Limits, depth: usize) -> Result<Node> {
     if !domain.unwrap_or("").is_empty() || !overload.unwrap_or("").is_empty() {
         return Err(invalid("custom operator domain or overload"));
     }
+    let op = required(op, "node op")?;
+    let output = if matches!(op.as_str(), "GRU" | "LSTM") {
+        outputs.iter().find(|x| !x.is_empty())
+    } else {
+        outputs.first().filter(|x| !x.is_empty())
+    }
+    .ok_or_else(|| invalid("required node output"))?
+    .clone();
     Ok(Node {
-        op: required(op, "node op")?,
+        op,
         inputs,
-        output: required(output, "single node output")?,
+        output,
+        outputs,
         attrs,
     })
 }
@@ -378,6 +452,7 @@ fn graph(bytes: &[u8], l: &Limits, depth: usize) -> Result<Model> {
                 let n = node(w.bytes()?, l, depth)?;
                 edges = edges
                     .checked_add(n.inputs.len())
+                    .and_then(|v| v.checked_add(n.outputs.len()))
                     .ok_or_else(|| invalid("ONNX edge count overflow"))?;
                 if edges > l.max_edges {
                     return Err(invalid("ONNX edge count limit"));
@@ -438,8 +513,21 @@ pub(crate) fn model(bytes: &[u8], l: &Limits) -> Result<Model> {
             _ => return Err(unexpected(f, "ModelProto")),
         }
     }
-    if !(7..=10).contains(&required(ir, "IR version")?) || required(version, "opset")? != 13 {
-        return Err(invalid("only IR 7..10 and opset13 supported"));
+    let version = required(version, "opset")?;
+    if !(7..=10).contains(&required(ir, "IR version")?) || !(13..=19).contains(&version) {
+        return Err(invalid("only IR 7..10 and default opsets 13..19 supported"));
     }
-    graph(required(body, "graph")?, l, 0)
+    fn bind_opset(g: &mut Model, version: i64) {
+        g.opset = version;
+        for node in &mut g.nodes {
+            for attr in node.attrs.values_mut() {
+                if let Attr::Graph(region) = attr {
+                    bind_opset(region, version);
+                }
+            }
+        }
+    }
+    let mut m = graph(required(body, "graph")?, l, 0)?;
+    bind_opset(&mut m, version);
+    Ok(m)
 }

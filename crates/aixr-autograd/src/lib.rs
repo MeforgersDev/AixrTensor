@@ -7,9 +7,9 @@
 //! [Gradients] stores one vector-Jacobian result per reachable variable, and
 //! supports explicit accumulation across backward passes on the same tape.
 //!
-//! Only documented operations in this crate have a VJP. Higher derivatives,
-//! in-place mutation and device differentiation are deliberately unsupported
-//! at this stage.
+//! Recorded derivative graphs support compositional higher-order differentiation
+//! for the documented operation subset. In-place mutation, device
+//! differentiation, and unsupported higher-order rules fail explicitly.
 
 mod gradient;
 mod norm;
@@ -19,4 +19,5 @@ mod vjp;
 
 pub use gradient::{sum_to_shape, Gradients};
 pub use optimizer::{sgd_step, AdamW, AdamWConfig, AdamWState, Sgd};
+pub use tape::higher_order::{GraphAdLimits, RecordedGradients};
 pub use tape::{Tape, Var};

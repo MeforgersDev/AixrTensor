@@ -585,3 +585,261 @@ fn attention_resident_pipeline_no_score_or_probability_readback() {
     assert_eq!(gpu.stats().download_bytes, 2 * 3 * 67 * 4);
     eprintln!("resident attention stats={:#?}", gpu.stats());
 }
+
+#[test]
+#[ignore = "actual software Vulkan"]
+fn actual_partitioned_dense_masked_attention_native() {
+    let gpu = backend();
+    let mut cases = 0usize;
+    let mut checked = 0usize;
+    for (b, q, k, d, v) in [
+        (1, 1, 0, 3, 4),
+        (1, 2, 1, 3, 7),
+        (2, 5, 17, 9, 13),
+        (1, 7, 65, 65, 67),
+        (2, 3, 129, 17, 5),
+    ] {
+        let shape = AttentionShape {
+            batches: b,
+            query_rows: q,
+            key_rows: k,
+            head_width: d,
+            value_width: v,
+        };
+        let a = data(b * q * d, 11);
+        let keys = data(b * k * d, 13);
+        let values = data(b * k * v, 17);
+        let aq = gpu.upload(&a).unwrap();
+        let ak = gpu.upload(&keys).unwrap();
+        let av = gpu.upload(&values).unwrap();
+        let mut mask = (0..b * q * k).map(|i| i % 5 != 0).collect::<Vec<_>>();
+        if k > 0 {
+            mask[..k].fill(false);
+        }
+        let native_mask = gpu.upload_attention_mask(&mask).unwrap();
+        for causal in [false, true] {
+            for masked in [false, true] {
+                let opts = AttentionOptions {
+                    causal,
+                    scale: None,
+                    mask: masked.then_some(AttentionMask {
+                        buffer: &native_mask,
+                        layout: AttentionMaskLayout::PerBatch,
+                    }),
+                };
+                let expected = attention_f64(
+                    &a,
+                    &keys,
+                    &values,
+                    shape,
+                    causal,
+                    masked.then_some((mask.as_slice(), AttentionMaskLayout::PerBatch)),
+                    None,
+                );
+                let mut counts = vec![1usize, 2, 3, 7, k.max(1)];
+                counts.retain(|x| *x <= k.max(1));
+                counts.sort_unstable();
+                counts.dedup();
+                for part in counts {
+                    let stats = gpu.stats();
+                    let out = gpu
+                        .scaled_dot_product_attention_partitioned(
+                            &aq,
+                            &ak,
+                            &av,
+                            shape,
+                            opts,
+                            part as u32,
+                            64 * 1024 * 1024,
+                        )
+                        .unwrap();
+                    let after = gpu.stats();
+                    assert_eq!(after.download_bytes, stats.download_bytes);
+                    assert_eq!(after.tensor_upload_bytes, stats.tensor_upload_bytes);
+                    assert_eq!(after.dispatches - stats.dispatches, 2);
+                    assert_eq!(out.scratch_bytes, (b * q * part * (v + 5) * 4) as u64);
+                    near(&gpu.download(&out.output).unwrap(), &expected, 2e-4, 1e-4);
+                    checked += expected.len();
+                    cases += 1;
+                }
+            }
+        }
+    }
+    println!("actual partitioned masked dense attention: {cases} cases, {checked} F64 oracle scalars, native bounded summary planes");
+}
+
+#[test]
+#[ignore = "actual software Vulkan"]
+fn actual_partitioned_attention_nan_inf_empty_and_rejected_budget() {
+    let gpu = backend();
+    let q = gpu.upload(&[1., 1., 1.]).unwrap();
+    let k = gpu
+        .upload(&[f32::INFINITY, 0., f32::INFINITY, f32::NEG_INFINITY])
+        .unwrap();
+    let v = gpu.upload(&[2., f32::NAN, 6., 100.]).unwrap();
+    let shape = AttentionShape {
+        batches: 1,
+        query_rows: 3,
+        key_rows: 4,
+        head_width: 1,
+        value_width: 1,
+    };
+    let mask = gpu
+        .upload_attention_mask(&[
+            true, true, true, true, false, false, false, true, false, false, false, false,
+        ])
+        .unwrap();
+    let opts = AttentionOptions {
+        causal: false,
+        scale: Some(1.),
+        mask: Some(AttentionMask {
+            buffer: &mask,
+            layout: AttentionMaskLayout::PerBatch,
+        }),
+    };
+    let before = gpu.stats();
+    assert!(gpu
+        .scaled_dot_product_attention_partitioned(&q, &k, &v, shape, opts, 3, 1)
+        .is_err());
+    assert!(gpu
+        .scaled_dot_product_attention_partitioned(&q, &k, &v, shape, opts, 5, 4096)
+        .is_err());
+    assert_eq!(before, gpu.stats());
+    for part in 1..=4 {
+        let result = gpu
+            .scaled_dot_product_attention_partitioned(&q, &k, &v, shape, opts, part, 4096)
+            .unwrap();
+        let values = gpu.download(&result.output).unwrap();
+        assert_eq!(values[0], 4.);
+        assert!(values[1].is_nan());
+        assert_eq!(values[2].to_bits(), 0);
+        let tiled = gpu
+            .scaled_dot_product_attention_gqa_partitioned_tiled(
+                &q, &k, &v, shape, 1, opts, part, 4096,
+            )
+            .unwrap();
+        let values = gpu.download(&tiled.output).unwrap();
+        assert_eq!(values[0], 4.);
+        assert!(values[1].is_nan());
+        assert_eq!(values[2].to_bits(), 0);
+    }
+}
+
+#[test]
+#[ignore = "actual software Vulkan"]
+fn actual_dense_partitioned_gqa_shares_native_kv_without_expansion() {
+    let gpu = backend();
+    let mut cases = 0;
+    let mut vals = 0;
+    for (b, qh, kvh, qr, kr, d, vw) in [
+        (1, 4, 1, 3, 7, 5, 9),
+        (2, 6, 2, 4, 65, 7, 67),
+        (2, 8, 4, 2, 17, 65, 3),
+    ] {
+        let q_batch = b * qh;
+        let kv_batch = b * kvh;
+        let ratio = qh / kvh;
+        let shape = AttentionShape {
+            batches: q_batch,
+            query_rows: qr,
+            key_rows: kr,
+            head_width: d,
+            value_width: vw,
+        };
+        let q = data(q_batch * qr * d, 21);
+        let k = data(kv_batch * kr * d, 31);
+        let v = data(kv_batch * kr * vw, 41);
+        let mut ek = vec![];
+        let mut ev = vec![];
+        for head in 0..q_batch {
+            let kv = head / ratio;
+            ek.extend_from_slice(&k[kv * kr * d..(kv + 1) * kr * d]);
+            ev.extend_from_slice(&v[kv * kr * vw..(kv + 1) * kr * vw]);
+        }
+        let rq = gpu.upload(&q).unwrap();
+        let rk = gpu.upload(&k).unwrap();
+        let rv = gpu.upload(&v).unwrap();
+        let mask = (0..q_batch * qr * kr)
+            .map(|i| i % 7 != 0)
+            .collect::<Vec<_>>();
+        let rm = gpu.upload_attention_mask(&mask).unwrap();
+        for causal in [false, true] {
+            let opts = AttentionOptions {
+                causal,
+                mask: Some(AttentionMask {
+                    buffer: &rm,
+                    layout: AttentionMaskLayout::PerBatch,
+                }),
+                scale: None,
+            };
+            let expected = attention_f64(
+                &q,
+                &ek,
+                &ev,
+                shape,
+                causal,
+                Some((mask.as_slice(), AttentionMaskLayout::PerBatch)),
+                None,
+            );
+            for p in [1, 3, 7] {
+                let before = gpu.stats();
+                let out = gpu
+                    .scaled_dot_product_attention_gqa_partitioned(
+                        &rq,
+                        &rk,
+                        &rv,
+                        shape,
+                        kv_batch,
+                        opts,
+                        p,
+                        64 * 1024 * 1024,
+                    )
+                    .unwrap();
+                let after = gpu.stats();
+                assert_eq!(after.tensor_upload_bytes, before.tensor_upload_bytes);
+                assert_eq!(after.download_bytes, before.download_bytes);
+                assert_eq!(after.dispatches - before.dispatches, 2);
+                near(&gpu.download(&out.output).unwrap(), &expected, 2e-4, 1e-4);
+                let before_tile = gpu.stats();
+                let tiled = gpu
+                    .scaled_dot_product_attention_gqa_partitioned_tiled(
+                        &rq,
+                        &rk,
+                        &rv,
+                        shape,
+                        kv_batch,
+                        opts,
+                        p,
+                        64 * 1024 * 1024,
+                    )
+                    .unwrap();
+                let after_tile = gpu.stats();
+                assert_eq!(after_tile.download_bytes, before_tile.download_bytes);
+                assert_eq!(
+                    after_tile.tensor_upload_bytes,
+                    before_tile.tensor_upload_bytes
+                );
+                assert_eq!(after_tile.dispatches - before_tile.dispatches, 2);
+                near(&gpu.download(&tiled.output).unwrap(), &expected, 2e-4, 1e-4);
+
+                cases += 1;
+                vals += expected.len();
+            }
+            let before = gpu.stats();
+            assert!(gpu
+                .scaled_dot_product_attention_gqa_partitioned(
+                    &rq,
+                    &rk,
+                    &rv,
+                    shape,
+                    kv_batch + 1,
+                    opts,
+                    1,
+                    64 * 1024 * 1024
+                )
+                .is_err());
+            assert_eq!(before, gpu.stats());
+        }
+    }
+    println!("native dense grouped query partition attention: {cases} cases, {vals} F64 scalar comparisons, no native KV replication");
+}

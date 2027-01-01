@@ -4,6 +4,9 @@ use crate::gradient::{
 use crate::{norm, vjp};
 use aixr_core::{ops, DType, Error, Result, Tensor};
 use std::sync::Arc;
+#[path = "higher_order.rs"]
+pub(crate) mod higher_order;
+use higher_order::RecordingBudget;
 
 #[derive(Debug)]
 pub(crate) struct TapeKey;
@@ -59,9 +62,12 @@ pub(crate) enum ReductionOp {
     Min,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Op {
     Leaf,
+    CustomPointwise {
+        rules: Vec<(usize, usize)>,
+    },
     Unary {
         kind: UnaryOp,
         input: usize,
@@ -151,6 +157,7 @@ struct Node {
 pub struct Tape {
     key: Arc<TapeKey>,
     nodes: Vec<Node>,
+    recording_budget: Option<RecordingBudget>,
 }
 
 impl Default for Tape {
@@ -164,6 +171,7 @@ impl Tape {
         Self {
             key: Arc::new(TapeKey),
             nodes: Vec::new(),
+            recording_budget: None,
         }
     }
 
@@ -207,6 +215,9 @@ impl Tape {
 
     fn push(&mut self, value: Tensor, requires_grad: bool, op: Op) -> Result<Var> {
         let index = self.nodes.len();
+        if let Some(budget) = &mut self.recording_budget {
+            budget.admit(value.numel())?;
+        }
         self.nodes
             .try_reserve(1)
             .map_err(|_| Error::Allocation("autograd tape node allocation".into()))?;
@@ -221,6 +232,47 @@ impl Tape {
             tape: Arc::clone(&self.key),
             index,
         })
+    }
+
+    /// Register an explicit pointwise derivative rule for an already executed
+    /// primal. The primal value is retained, but its old graph is not traversed
+    /// through this node. Each (input, partial) is a same-shape, same-dtype
+    /// recorded local Jacobian diagonal. The recorded partial retains its own
+    /// graph for higher-order AD. All rules are caller-trusted mathematical
+    /// declarations; this API does not claim their integrability or equality
+    /// with the primal. No callbacks, hidden external runtime, or detached
+    /// numerical finite differences are used.
+    pub fn custom_pointwise(&mut self, primal: &Var, partials: &[(Var, Var)]) -> Result<Var> {
+        let output = self.checked_index(primal)?;
+        if partials.is_empty() || partials.len() > 256 {
+            return Err(Error::InvalidArgument(
+                "custom pointwise arity outside 1..=256".into(),
+            ));
+        }
+        let value = self.nodes[output].value.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut rules = Vec::with_capacity(partials.len());
+        let mut required = false;
+        for (input, partial) in partials {
+            let i = self.checked_index(input)?;
+            let d = self.checked_index(partial)?;
+            if !seen.insert(i) {
+                return Err(Error::InvalidArgument(
+                    "duplicate custom pointwise input".into(),
+                ));
+            }
+            for id in [i, d] {
+                let x = &self.nodes[id].value;
+                if x.shape() != value.shape() || x.dtype() != value.dtype() {
+                    return Err(Error::Shape(
+                        "custom pointwise rule metadata mismatch".into(),
+                    ));
+                }
+            }
+            required |= self.nodes[i].requires_grad;
+            rules.push((i, d));
+        }
+        self.push(value, required, Op::CustomPointwise { rules })
     }
 
     /// Add a leaf value. If `requires_grad` is false, backward never stores
@@ -837,6 +889,13 @@ impl Tape {
             };
             match &node.op {
                 Op::Leaf => {}
+                Op::CustomPointwise { rules } => {
+                    for &(input, partial) in rules {
+                        if self.nodes[input].requires_grad {
+                            emit(input, ops::mul(&grad, &self.nodes[partial].value)?)?;
+                        }
+                    }
+                }
                 Op::Unary { kind, input } => {
                     emit(
                         *input,

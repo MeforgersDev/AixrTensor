@@ -1,5 +1,6 @@
 [package]
 name="aixr-text-session"
+default-run="aixr-text-session"
 version="0.1.0"
 edition="2021"
 license="MIT"
@@ -9,3 +10,6 @@ aixr-compact-decoder={path="../aixr-compact-decoder"}
 aixr-tokenizer={path="../aixr-tokenizer"}
 aixr-gguf={path="../aixr-gguf"}
 sha2="0.10"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

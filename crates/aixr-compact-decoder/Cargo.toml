@@ -9,8 +9,10 @@ aixr-decoder = { path = "../aixr-decoder" }
 aixr-model-loader = { path = "../aixr-model-loader" }
 aixr-gguf = { path = "../aixr-gguf" }
 aixr-precision = { path = "../aixr-precision" }
+aixr-memory = { path = "../aixr-memory" }
 aixr-gguf-matmul = { path = "../aixr-gguf-matmul" }
 sha2 = "0.10"
+jpeg-decoder = { version = "=0.3.2", default-features = false }
 aixr-vulkan = { path = "../aixr-vulkan", optional = true }
 aixr-training-runtime = { path = "../aixr-training-runtime", optional = true, features = ["vulkan-training"] }
 

@@ -10,9 +10,11 @@
 mod buffer;
 pub mod chunked;
 mod event;
+pub mod kv;
 mod pool;
 pub mod tier;
 pub mod virtual_block;
+pub mod zarr3;
 pub use buffer::{Buffer, ReadView};
 pub use event::{EventId, EventInfo, EventReadLease};
 pub use pool::{AllocationId, BufferPool, PoolConfig, PoolLimits, PoolStats, Request, Reservation};

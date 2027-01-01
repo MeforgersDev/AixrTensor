@@ -201,6 +201,8 @@ jobs:
       - name: Native compute timestamps, allocator ownership and foreign memory
         run: |
           cargo test --locked -p aixr-vulkan --test vulkan_profile_cache --test foreign_runtime -- --ignored --test-threads=1 --nocapture
+          cargo test --locked -p aixr-vulkan --test indirect_dispatch --test split_k --test argsort --test transient_reuse --test packed_kv --test packed_optimizer -- --ignored --test-threads=1 --nocapture
+          cargo test --locked -p aixr-vulkan --lib native_event_tests -- --ignored --test-threads=1 --nocapture
           bash crates/aixr-vulkan/tests/reference/run_transfer_probe.sh
       - name: Native F32 typed graph bridges
         env:

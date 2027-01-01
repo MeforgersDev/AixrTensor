@@ -1,7 +1,18 @@
 //! Static ONNX opset-13 importer. Does not invoke an external runtime.
+mod external;
+mod functions;
+mod trusted;
+pub use functions::import_typed_functions;
+pub use trusted::{CustomHandle, CustomKey, CustomRegistry};
 mod lower;
+pub use external::{load_typed_external, ExternalLimits};
 mod proto;
+mod sequence;
 mod typed;
+pub use sequence::{
+    import_sequence, SequenceDeclaration, SequenceLimits, SequenceModel, SequenceReport,
+    SequenceSet, SequenceTensor, SequenceValue,
+};
 mod typed_proto;
 mod wire;
 pub use typed::{

@@ -3,10 +3,14 @@
 //! use packed bytes in aligned u32 words; the last padding lanes are zero. I64 uses two u32 words and optional shaderInt64.
 use super::*;
 
+mod argsort;
+pub use argsort::{ArgsortPlan, ArgsortResult};
 mod float64;
 mod float_bridge;
 mod float_matmul;
 mod gather;
+mod indirect;
+pub use indirect::IndirectPrefixResult;
 mod layout;
 mod matmul;
 mod reduction;

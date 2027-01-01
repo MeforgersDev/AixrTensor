@@ -50,6 +50,23 @@ static size_t width(unsigned c){
 }
 typedef struct {char *name; OrtValue *value;} named;
 static int cmp(const void *a,const void *b){return strcmp(((const named*)a)->name,((const named*)b)->name);}
+#ifdef AIXR_SEQUENCE_OUTPUT
+static size_t write_tensor(const OrtApi *api,FILE *f,OrtValue *v,const char *name){
+    OrtTensorTypeAndShapeInfo *info=NULL;size_t n=0,rank=0;ONNXTensorElementDataType dt;
+    int64_t dims[MAX_RANK];
+    checked(api,api->GetTensorTypeAndShape(v,&info));
+    checked(api,api->GetTensorElementType(info,&dt));
+    checked(api,api->GetDimensionsCount(info,&rank));if(rank>MAX_RANK)die("sequence result rank");
+    checked(api,api->GetDimensions(info,dims,rank));
+    checked(api,api->GetTensorShapeElementCount(info,&n));api->ReleaseTensorTypeAndShapeInfo(info);
+    unsigned c=code(dt);if(n>MAX_BYTES/width(c))die("sequence result bytes");
+    size_t payload=n*width(c),length=strlen(name);
+    write_num(f,length,4);write_num(f,c,1);write_num(f,rank,1);write_num(f,0,2);write_num(f,payload,8);
+    write_bytes(f,name,length);for(size_t j=0;j<rank;j++)write_num(f,(uint64_t)dims[j],8);
+    if(payload){void *data=NULL;checked(api,api->GetTensorMutableData(v,&data));write_bytes(f,data,payload);}
+    return n;
+}
+#endif
 int main(int argc,char **argv){
     if(argc!=4)return 2;
     const uint32_t little=1;if(*(const uint8_t*)&little!=1)die("runner requires little-endian host");
@@ -98,6 +115,37 @@ int main(int argc,char **argv){
     for(size_t i=0;i<outputs;i++)pairs[i].value=output_vals[i];
     qsort(pairs,outputs,sizeof(named),cmp);
     f=fopen(argv[3],"wb");if(!f)die("output open");
+#ifdef AIXR_SEQUENCE_OUTPUT
+    size_t flattened=0,values=0;
+    for(size_t i=0;i<outputs;i++){
+        ONNXType type;
+        checked(api,api->GetValueType(pairs[i].value,&type));
+        if(type==ONNX_TYPE_SEQUENCE){
+            size_t n=0;checked(api,api->GetValueCount(pairs[i].value,&n));if(n>MAX_VALUES)die("sequence result count");
+            flattened+=n+1;
+        }else if(type==ONNX_TYPE_TENSOR)flattened++;
+        else die("unexpected value type");
+    }
+    write_bytes(f,"AXTBIN01",8);write_num(f,flattened,4);
+    for(size_t i=0;i<outputs;i++){
+        ONNXType type;checked(api,api->GetValueType(pairs[i].value,&type));
+        if(type==ONNX_TYPE_SEQUENCE){
+            size_t n=0;char name[256];checked(api,api->GetValueCount(pairs[i].value,&n));
+            for(size_t j=0;j<n;j++){
+                OrtValue *v=NULL;
+                int len=snprintf(name,sizeof(name),"%s__%04zu",pairs[i].name,j);
+                if(len<0||(size_t)len>=sizeof(name))die("sequence member name overflow");
+                checked(api,api->GetValue(pairs[i].value,(int)j,alloc,&v));
+                values+=write_tensor(api,f,v,name);api->ReleaseValue(v);
+            }
+            int len=snprintf(name,sizeof(name),"%s__length",pairs[i].name);
+            if(len<0||(size_t)len>=sizeof(name))die("sequence name overflow");
+            write_num(f,(size_t)len,4);write_num(f,4,1);write_num(f,0,1);write_num(f,0,2);write_num(f,8,8);
+            write_bytes(f,name,(size_t)len);write_num(f,n,8);values++;
+        }else values+=write_tensor(api,f,pairs[i].value,pairs[i].name);
+        api->ReleaseValue(pairs[i].value);checked(api,api->AllocatorFree(alloc,pairs[i].name));
+    }
+#else
     write_bytes(f,"AXTBIN01",8);write_num(f,outputs,4);size_t values=0;
     for(size_t i=0;i<outputs;i++){
         OrtTensorTypeAndShapeInfo *info=NULL;size_t rank=0,n=0;ONNXTensorElementDataType dt;
@@ -114,6 +162,7 @@ int main(int argc,char **argv){
         values+=n;
         api->ReleaseValue(pairs[i].value);checked(api,api->AllocatorFree(alloc,pairs[i].name));
     }
+#endif
     fclose(f);
     for(size_t i=0;i<inputs;i++){api->ReleaseValue((OrtValue*)input_vals[i]);free((void*)input_names[i]);}
     free(raw);api->ReleaseSession(session);api->ReleaseSessionOptions(opt);api->ReleaseEnv(env);

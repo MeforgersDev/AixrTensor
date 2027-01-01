@@ -61,7 +61,9 @@ fn conv_ref(
             for oy in 0..oh {
                 for ox in 0..ow {
                     let mut sum = 0.;
-                    for (ic, plane) in a.chunks(h * width).skip(batch * c).take(c).enumerate() {
+                    for ic in 0..c {
+                        let start = (batch * c + ic) * h * width;
+                        let plane = &a[start..start + h * width];
                         if ic / gi != oc / (co / o.groups) {
                             continue;
                         }
@@ -597,4 +599,136 @@ fn resident_conv_pool_chain_measured_no_intermediate_readback() {
     assert_eq!(after.tensor_upload_bytes, before.tensor_upload_bytes);
     assert_eq!(gpu.download(&pool).unwrap(), [10.]);
     eprintln!("conv/pool resident before={before:?} after={after:?}");
+}
+
+#[test]
+#[ignore = "actual native software Vulkan"]
+fn actual_implicit_gemm_grouped_depthwise_tiles() {
+    let gpu = backend();
+    let mut checked = 0usize;
+    let mut cases = 0usize;
+    for (n, ci, co, groups, h, w, kh, kw) in [
+        (1, 1, 1, 1, 1, 1, 1, 1),
+        (2, 4, 6, 2, 7, 9, 3, 2),
+        (1, 5, 10, 5, 8, 11, 3, 3),
+        (2, 8, 16, 8, 5, 7, 1, 3),
+        (1, 3, 13, 1, 6, 5, 2, 3),
+        (1, 9, 9, 3, 3, 4, 5, 2),
+        (0, 4, 4, 2, 5, 7, 3, 3),
+        (1, 4, 4, 4, 0, 4, 1, 1),
+    ] {
+        let a_shape = [n, ci, h, w];
+        let w_shape = [co, ci / groups, kh, kw];
+        let a = data(a_shape.iter().product(), cases + 7);
+        let weight = data(w_shape.iter().product(), cases + 11);
+        let bias = data(co, 13);
+        let ra = gpu.upload(&a).unwrap();
+        let rw = gpu.upload(&weight).unwrap();
+        let rb = gpu.upload(&bias).unwrap();
+        for (stride, dilation, padding) in [
+            ([1, 1], [1, 1], [[0, 0], [0, 0]]),
+            ([2, 1], [1, 2], [[1, 2], [2, 0]]),
+            ([1, 2], [2, 1], [[2, 1], [0, 1]]),
+        ] {
+            let opt = Conv2dOptions {
+                groups,
+                stride,
+                dilation,
+                padding,
+            };
+            for with_bias in [false, true] {
+                let expected = conv_ref(
+                    &a,
+                    &weight,
+                    a_shape,
+                    w_shape,
+                    with_bias.then_some(bias.as_slice()),
+                    opt,
+                );
+                let bb = with_bias.then_some(&rb);
+                let before = gpu.stats();
+                let (output, shape) = gpu
+                    .conv2d_implicit_gemm_buffers(
+                        &ra,
+                        &rw,
+                        a_shape,
+                        w_shape,
+                        bb,
+                        opt,
+                        SpatialWorkLimit::DEFAULT,
+                    )
+                    .unwrap();
+                let after = gpu.stats();
+                assert_eq!(shape, expected.1);
+                assert_eq!(after.tensor_upload_bytes, before.tensor_upload_bytes);
+                assert_eq!(after.download_bytes, before.download_bytes);
+                assert_eq!(
+                    after.dispatches - before.dispatches,
+                    u64::from(!expected.0.is_empty())
+                );
+                let direct = gpu
+                    .conv2d_buffers(
+                        &ra,
+                        &rw,
+                        a_shape,
+                        w_shape,
+                        bb,
+                        opt,
+                        SpatialWorkLimit::DEFAULT,
+                    )
+                    .unwrap()
+                    .0;
+                let actual = gpu.download(&output).unwrap();
+                let native = gpu.download(&direct).unwrap();
+                assert_eq!(
+                    actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    native.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+                for (x, y) in actual.iter().zip(expected.0) {
+                    assert!((f64::from(*x) - y).abs() < 1e-4 + 1e-5 * y.abs());
+                    checked += 1;
+                }
+                cases += 1;
+            }
+        }
+    }
+    println!("actual native implicit GEMM: {cases} grouped/depthwise cases, {checked} F64 and bit-exact direct comparisons, no im2col storage");
+}
+
+#[test]
+#[ignore = "actual native software Vulkan"]
+fn actual_implicit_gemm_skips_invalid_padding_nan_weight() {
+    let gpu = backend();
+    let a = gpu.upload(&[2.]).unwrap();
+    let w = gpu
+        .upload(&[
+            f32::NAN,
+            f32::INFINITY,
+            -3.,
+            f32::NAN,
+            4.,
+            f32::INFINITY,
+            f32::NAN,
+            0.,
+            f32::NAN,
+        ])
+        .unwrap();
+    let opt = Conv2dOptions {
+        groups: 1,
+        stride: [1, 1],
+        dilation: [1, 1],
+        padding: [[1, 1], [1, 1]],
+    };
+    let (out, _) = gpu
+        .conv2d_implicit_gemm_buffers(
+            &a,
+            &w,
+            [1, 1, 1, 1],
+            [1, 1, 3, 3],
+            None,
+            opt,
+            SpatialWorkLimit::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(gpu.download(&out).unwrap(), vec![8.]);
 }

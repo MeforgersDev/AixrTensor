@@ -1028,3 +1028,441 @@ fn grouped_native_mixed_rank_ragged_requests_vs_isolated() {
         eprintln!("grouped native model compact={compact} exact bounded math={count} max F64={max} solo max={direct}; base projections {}→{}, adapter matmuls {}→{}, native dispatches {independent_dispatches}→{}, submissions {independent_submissions}→{}, upload {independent_upload_bytes}→{}, device copies {independent_copy_bytes}→{}",r.isolated_base_projection_calls,r.base_projection_dispatches,r.isolated_adapter_matmul_calls,r.adapter_matmul_dispatches,r.native_dispatches,r.native_submissions,r.tensor_upload_bytes,r.device_copy_bytes);
     }
 }
+
+/// Independent oracle quantization, matching the declared row scale and
+/// ties-to-even code selection, not using any packed backend kernel.
+fn kv_quantize(row: &mut [f64], format: aixr_vulkan::PackedKvFormat) {
+    let bound = match format {
+        aixr_vulkan::PackedKvFormat::Q8 => 127.,
+        aixr_vulkan::PackedKvFormat::Q4 => 7.,
+    };
+    let maximum = row.iter().map(|v| (*v as f32).abs()).fold(0f32, f32::max);
+    let scale = if maximum == 0. {
+        1.
+    } else {
+        (maximum / bound).max(f32::MIN_POSITIVE)
+    };
+    for v in row {
+        *v = f64::from(((*v as f32) / scale).clamp(-bound, bound).round_ties_even())
+            * f64::from(scale);
+    }
+}
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn strict_packed_cache_full_model_oracle_rewind_and_mixed_grouping() {
+    use aixr_compact_decoder::vulkan_model::{
+        append_grouped_requests, CacheFormat, GroupedBatchLimits,
+    };
+    use aixr_vulkan::PackedKvFormat;
+    let gpu = backend();
+    let mut count = 0;
+    let mut max = 0f64;
+    let mut packed = 0usize;
+    let mut dense = 0usize;
+    for heads in [1, 2] {
+        let fixture = fixture(false, heads);
+        let bytes = fixture.encode();
+        let cpu = load_llama(&bytes, &Limits::default()).unwrap();
+        let model = VulkanModel::upload(&cpu, gpu.clone(), DeviceLimits::default()).unwrap();
+        for fmt in [PackedKvFormat::Q8, PackedKvFormat::Q4] {
+            let format = CacheFormat::Packed(fmt);
+            let mut session = model.session_with_cache_format(format).unwrap();
+            let actual = session.append(&TOKENS).unwrap();
+            let expected = fixture.oracle_with_kv(&TOKENS, true, |row| kv_quantize(row, fmt));
+            for (a, e) in actual.iter().zip(expected) {
+                for (&a, e) in a.iter().zip(e) {
+                    let diff = (f64::from(a) - e).abs();
+                    max = max.max(diff);
+                    assert!(
+                        diff < 1e-4 + 1e-4 * e.abs(),
+                        "packed full model {fmt:?} {heads}: actual {a}, expected {e}"
+                    );
+                    count += 1;
+                }
+            }
+            let mut fork = session.fork();
+            fork.rewind(3).unwrap();
+            let replay = fork.append(&TOKENS[3..]).unwrap();
+            assert_eq!(replay, actual[3..]);
+            let expected_bytes = TOKENS.len() * L * heads * 2 * fmt.row_bytes(D / Q).unwrap();
+            assert_eq!(session.cache_payload_bytes().unwrap(), expected_bytes);
+            assert!(session.cache_allocation_bytes().unwrap() >= expected_bytes as u64);
+            packed += expected_bytes;
+            dense += TOKENS.len() * L * heads * D / Q * 8;
+            assert!(session
+                .reuse_prefix_from(&model.session().unwrap(), 0)
+                .is_err());
+            assert_eq!(session.position(), TOKENS.len());
+            let mut group = vec![
+                model.session_with_cache_format(format).unwrap(),
+                model.session().unwrap(),
+            ];
+            let mut dense_ref = model.session().unwrap();
+            let (actual_group, report) = append_grouped_requests(
+                &mut group,
+                &[&TOKENS[..4], &TOKENS[2..]],
+                GroupedBatchLimits::default(),
+                || false,
+            )
+            .unwrap();
+            let expected_dense = dense_ref.append(&TOKENS[2..]).unwrap();
+            for (a, b) in actual_group[0]
+                .iter()
+                .flatten()
+                .zip(actual[..4].iter().flatten())
+                .chain(
+                    actual_group[1]
+                        .iter()
+                        .flatten()
+                        .zip(expected_dense.iter().flatten()),
+                )
+            {
+                assert!((a - b).abs() < 2e-6);
+                count += 1;
+            }
+            assert_eq!(report.max_active, 2);
+            assert!(report.native_dispatches > 0);
+        }
+    }
+    assert!(packed < dense);
+    eprintln!("native model packed cache {count} comparisons; max quantized F64 {max}; {packed}/{dense} actual resident logical payload bytes");
+}
+
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn actual_continuous_ragged_request_arrival_preempt_replay_and_rng() {
+    use aixr_compact_decoder::vulkan_model::{
+        CacheFormat, ContinuousEvent, ContinuousFinish, ContinuousLimits, ContinuousOptions,
+        ContinuousSampling, ContinuousScheduler,
+    };
+    use aixr_vulkan::PackedKvFormat;
+    let gpu = backend();
+    let fixture = fixture(false, 1);
+    let bytes = fixture.encode();
+    let cpu = load_llama(&bytes, &Limits::default()).unwrap();
+    let model = VulkanModel::upload(&cpu, gpu.clone(), DeviceLimits::default()).unwrap();
+    let mut comparisons = 0usize;
+    for format in [
+        CacheFormat::F32,
+        CacheFormat::Packed(PackedKvFormat::Q8),
+        CacheFormat::Packed(PackedKvFormat::Q4),
+    ] {
+        let row_bytes = match format {
+            CacheFormat::F32 => D / Q * 4,
+            CacheFormat::Packed(f) => f.row_bytes(D / Q).unwrap(),
+        };
+        let per = L * 2 * row_bytes;
+        let limits = ContinuousLimits {
+            max_live_requests: 6,
+            max_tracked_requests: 8,
+            max_retained_kv_bytes: per * 6,
+            max_transaction_kv_bytes: per * 12,
+            max_request_evaluations: 100,
+            ..Default::default()
+        };
+        let options = |seed, max| ContinuousOptions {
+            max_new_tokens: max,
+            eos: None,
+            deadline: None,
+            sampling: ContinuousSampling::Temperature {
+                temperature: 0.4,
+                seed,
+            },
+        };
+        // Independent uninterrupted request runs use the exact same seeded
+        // sampling contract. Check preemption and arrival don't change it.
+        let prompts = [vec![1, 3, 4], vec![8, 2], vec![5, 7, 1, 2]];
+        let mut reference = Vec::new();
+        for (i, prompt) in prompts.iter().enumerate() {
+            let mut solo = ContinuousScheduler::with_cache_format(&model, limits, format).unwrap();
+            let id = solo
+                .admit(prompt, options(313 + i as u64, 3), None)
+                .unwrap();
+            let mut ticks = 0;
+            while solo.active_requests() != 0 {
+                ticks += 1;
+                assert!(ticks <= 20);
+                solo.tick(ticks, || false).unwrap();
+            }
+            let actual = solo.reap(id).unwrap();
+            // Independent layer-major F64 full recomputation, independent
+            // seeded sampler and no GPU-derived logits. Both isolated and
+            // preempted requests must follow the same token trajectory.
+            let mut known = prompt.clone();
+            let mut state = 313 + i as u64;
+            let mut expected = Vec::new();
+            for _ in 0..3 {
+                let logits = match format {
+                    CacheFormat::F32 => fixture.oracle(&known, true),
+                    CacheFormat::Packed(fmt) => {
+                        fixture.oracle_with_kv(&known, true, |row| kv_quantize(row, fmt))
+                    }
+                };
+                let row = logits.last().unwrap();
+                let maximum = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let probs = row
+                    .iter()
+                    .map(|&v| ((v - maximum) / 0.4).exp())
+                    .collect::<Vec<_>>();
+                state = state.wrapping_add(0x9e3779b97f4a7c15);
+                let mut u = state;
+                u = (u ^ (u >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                u = (u ^ (u >> 27)).wrapping_mul(0x94d049bb133111eb);
+                u ^= u >> 31;
+                let draw = ((u >> 11) as f64 / (1u64 << 53) as f64) * probs.iter().sum::<f64>();
+                let mut cumulative = 0.;
+                let token = probs
+                    .iter()
+                    .position(|&p| {
+                        cumulative += p;
+                        draw < cumulative
+                    })
+                    .unwrap();
+                expected.push(token);
+                known.push(token);
+            }
+            assert_eq!(actual, expected);
+            reference.push(actual);
+        }
+        let mut scheduler = ContinuousScheduler::with_cache_format(&model, limits, format).unwrap();
+        let a = scheduler.admit(&prompts[0], options(313, 3), None).unwrap();
+        let b = scheduler.admit(&prompts[1], options(314, 3), None).unwrap();
+        let cancelled = scheduler.admit(&[2], options(900, 2), None).unwrap();
+        let mut replay = 0;
+        let mut preempt = 0;
+        let mut max_group = 0;
+        let mut native_dispatches = 0;
+        let mut explicit_reads = 0;
+        let mut tick = 1;
+        let mut third = None;
+        while scheduler.active_requests() != 0 {
+            if tick == 2 {
+                // Cancel after one actual grouped computation.
+                assert_eq!(
+                    scheduler.cancel(cancelled).unwrap(),
+                    ContinuousEvent::Finished {
+                        id: cancelled,
+                        reason: ContinuousFinish::Cancelled
+                    }
+                );
+                third = Some(scheduler.admit(&prompts[2], options(315, 3), None).unwrap());
+            }
+            if tick == 3 {
+                let before = scheduler.status(a).unwrap();
+                assert!(matches!(
+                    scheduler.tick(tick, || true),
+                    Err(Error::Cancelled)
+                ));
+                assert_eq!(scheduler.status(a).unwrap(), before);
+            }
+            let report = scheduler.tick(tick, || false).unwrap();
+            assert!(report.retained_kv_bytes <= limits.max_retained_kv_bytes);
+            assert!(report.transaction_kv_bytes <= limits.max_transaction_kv_bytes);
+            assert!(report.device_live_bytes_after <= report.device_peak_live_bytes);
+            for event in report.events {
+                match event {
+                    ContinuousEvent::Evaluated { replay: true, .. } => replay += 1,
+                    ContinuousEvent::Preempted { released_bytes, .. } => {
+                        assert!(released_bytes > 0);
+                        preempt += 1;
+                    }
+                    _ => {}
+                }
+            }
+            max_group = max_group.max(report.native.max_active);
+            native_dispatches += report.native.native_dispatches;
+            explicit_reads += report.native.explicit_logit_readback_bytes;
+            tick += 1;
+            assert!(tick < 100, "scheduler starvation");
+        }
+        assert!(preempt > 0 && replay > 0 && max_group >= 2);
+        assert!(native_dispatches > 0 && explicit_reads > 0);
+        for (id, expected) in [a, b, third.unwrap()].into_iter().zip(reference) {
+            assert_eq!(
+                scheduler.status(id).unwrap().finish,
+                Some(ContinuousFinish::TokenLimit)
+            );
+            assert_eq!(scheduler.generated(id).unwrap(), expected);
+            comparisons += expected.len();
+            assert_eq!(scheduler.reap(id).unwrap(), expected);
+        }
+        assert_eq!(scheduler.retained_kv_bytes().unwrap(), 0);
+        let overdue = scheduler
+            .admit(
+                &[1],
+                ContinuousOptions {
+                    deadline: Some(tick + 1),
+                    ..options(1, 1)
+                },
+                None,
+            )
+            .unwrap();
+        let report = scheduler.tick(tick + 1, || false).unwrap();
+        assert!(report.events.contains(&ContinuousEvent::Finished {
+            id: overdue,
+            reason: ContinuousFinish::Deadline
+        }));
+        assert_eq!(report.native.native_dispatches, 0);
+        assert!(scheduler.tick(tick, || false).is_err());
+        eprintln!("continuous {format:?}: {preempt} preemptions, {replay} replayed evals, max wave {max_group}, {native_dispatches} native dispatches, {explicit_reads} sampled logit readback bytes");
+    }
+    assert_eq!(comparisons, 27);
+}
+
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn native_packed_snapshot_roundtrip_exact_and_invalid_preflight() {
+    use aixr_compact_decoder::vulkan_model::CacheFormat;
+    use aixr_vulkan::PackedKvFormat;
+    use sha2::{Digest, Sha256};
+    let gpu = backend();
+    let fixture = fixture(false, 1);
+    let bytes = fixture.encode();
+    let cpu = load_llama(&bytes, &Limits::default()).unwrap();
+    let model = VulkanModel::upload(&cpu, gpu.clone(), DeviceLimits::default()).unwrap();
+    let mut comparisons = 0;
+    for format in [
+        CacheFormat::F32,
+        CacheFormat::Packed(PackedKvFormat::Q8),
+        CacheFormat::Packed(PackedKvFormat::Q4),
+    ] {
+        let mut src = model.session_with_cache_format(format).unwrap();
+        let full = src.append(&TOKENS).unwrap();
+        src.rewind(3).unwrap();
+        let payload = src.cache_payload_bytes().unwrap();
+        let before = gpu.stats().download_bytes;
+        let snapshot = src.snapshot_cache(4096).unwrap();
+        assert_eq!(gpu.stats().download_bytes - before, payload as u64);
+        assert_eq!(snapshot.len(), 106 + 32 + payload);
+        assert!(src.snapshot_cache(snapshot.len() - 1).is_err());
+        let mut dest = model.session_with_cache_format(format).unwrap();
+        let before = gpu.stats().tensor_upload_bytes;
+        dest.restore_cache(&snapshot, 4096).unwrap();
+        assert_eq!(gpu.stats().tensor_upload_bytes - before, payload as u64);
+        assert_eq!(dest.position(), 3);
+        assert_eq!(dest.snapshot_cache(4096).unwrap(), snapshot);
+        let logits = dest.append(&TOKENS[3..]).unwrap();
+        assert_eq!(logits, full[3..]);
+        comparisons += logits.iter().map(Vec::len).sum::<usize>();
+        let current = dest.snapshot_cache(4096).unwrap();
+        let stats = gpu.stats();
+        // Invalid checksum and intentional malformed packed scale/F32
+        // nonfinite payload with a recomputed checksum must both fail.
+        let mut invalid = snapshot.clone();
+        invalid[110] ^= 0xA5;
+        assert!(dest.restore_cache(&invalid, 4096).is_err());
+        invalid[106..110].copy_from_slice(&f32::INFINITY.to_bits().to_le_bytes());
+        let pos = invalid.len() - 32;
+        let digest = Sha256::digest(&invalid[..pos]);
+        invalid[pos..].copy_from_slice(&digest);
+        assert!(dest.restore_cache(&invalid, 4096).is_err());
+        assert_eq!(gpu.stats().tensor_upload_bytes, stats.tensor_upload_bytes);
+        assert_eq!(gpu.stats().dispatches, stats.dispatches);
+        assert_eq!(dest.snapshot_cache(4096).unwrap(), current);
+        let empty = model
+            .session_with_cache_format(format)
+            .unwrap()
+            .snapshot_cache(4096)
+            .unwrap();
+        dest.restore_cache(&empty, 4096).unwrap();
+        assert_eq!(dest.position(), 0);
+        eprintln!("native snapshot {format:?}: {payload} resident bytes, exact wire roundtrip, no expanded KV");
+    }
+    assert_eq!(comparisons, 81);
+}
+
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn packed_model_admission_allows_budget_that_rejects_dense() {
+    use aixr_compact_decoder::vulkan_model::CacheFormat;
+    use aixr_vulkan::PackedKvFormat;
+    let gpu = backend();
+    let fixture = fixture(false, 1);
+    let bytes = fixture.encode();
+    let cpu = load_llama(&bytes, &Limits::default()).unwrap();
+    let fmt = PackedKvFormat::Q8;
+    let limits = DeviceLimits {
+        max_cache_bytes: T * L * 2 * fmt.row_bytes(D / Q).unwrap(),
+        ..Default::default()
+    };
+    let before = gpu.stats();
+    assert!(VulkanModel::upload(&cpu, gpu.clone(), limits).is_err());
+    assert_eq!(before.tensor_upload_bytes, gpu.stats().tensor_upload_bytes);
+    let model =
+        VulkanModel::upload_for_cache(&cpu, gpu.clone(), limits, CacheFormat::Packed(fmt)).unwrap();
+    assert_eq!(model.default_cache_format(), CacheFormat::Packed(fmt));
+    assert!(model.session_with_cache_format(CacheFormat::F32).is_err());
+    let mut session = model.session().unwrap();
+    let actual = session.append(&TOKENS[..2]).unwrap();
+    let expected = fixture.oracle_with_kv(&TOKENS[..2], true, |row| kv_quantize(row, fmt));
+    let mut max = 0.;
+    assert_eq!(near(&actual, &expected, &mut max), 18);
+    assert!(session.cache_payload_bytes().unwrap() <= limits.max_cache_bytes);
+}
+
+#[test]
+#[ignore = "requires actual Vulkan compute device"]
+fn native_packed_long_context_page_cow_partition_merge_and_snapshot() {
+    use aixr_compact_decoder::vulkan_model::{CacheFormat, NATIVE_PACKED_PAGE_ROWS};
+    use aixr_vulkan::PackedKvFormat;
+    let gpu = backend();
+    let mut fixture = fixture(false, 1);
+    let n = NATIVE_PACKED_PAGE_ROWS;
+    fixture
+        .meta
+        .insert("llama.context_length".into(), Meta::U((n + 5) as u32));
+    let bytes = fixture.encode();
+    let cpu = load_llama(&bytes, &Limits::default()).unwrap();
+    let model = VulkanModel::upload(&cpu, gpu.clone(), DeviceLimits::default()).unwrap();
+    let tokens = (0..n + 3).map(|i| (i * 7 + 3) % V).collect::<Vec<_>>();
+    let mut compared = 0;
+    let mut max = 0f64;
+    for fmt in [PackedKvFormat::Q8, PackedKvFormat::Q4] {
+        let format = CacheFormat::Packed(fmt);
+        let mut session = model.session_with_cache_format(format).unwrap();
+        let initial = session.append(&tokens[..n]).unwrap();
+        let initial_pages = session.packed_cache_pages().unwrap();
+        assert_eq!(initial_pages, L * 2);
+        let branch = session.fork();
+        assert_eq!(
+            session.shared_packed_cache_pages(&branch).unwrap(),
+            initial_pages
+        );
+        let mut tail = session.append(&tokens[n..n + 1]).unwrap();
+        assert_eq!(session.report().logical_prefix_copy_bytes, 0);
+        assert_eq!(session.packed_cache_pages().unwrap(), initial_pages * 2);
+        assert_eq!(
+            session.shared_packed_cache_pages(&branch).unwrap(),
+            initial_pages
+        );
+        tail.extend(session.append(&tokens[n + 1..]).unwrap());
+        let row_bytes = fmt.row_bytes(D / Q).unwrap() * 2 * L;
+        assert_eq!(session.report().logical_prefix_copy_bytes, 3 * row_bytes);
+        let expected = fixture.oracle_with_kv(&tokens, true, |row| kv_quantize(row, fmt));
+        for (actual, expected) in initial
+            .iter()
+            .chain(&tail)
+            .flatten()
+            .zip(expected.iter().flatten())
+        {
+            let diff = (f64::from(*actual) - *expected).abs();
+            max = max.max(diff);
+            assert!(
+                diff < 5e-5 + 5e-5 * expected.abs(),
+                "long packed model {fmt:?} {actual} {expected}"
+            );
+            compared += 1;
+        }
+        let snapshot = session.snapshot_cache(1 << 20).unwrap();
+        let mut restored = model.session_with_cache_format(format).unwrap();
+        restored.restore_cache(&snapshot, 1 << 20).unwrap();
+        assert_eq!(restored.snapshot_cache(1 << 20).unwrap(), snapshot);
+        restored.rewind(n + 1).unwrap();
+        let replay = restored.append(&tokens[n + 1..]).unwrap();
+        assert_eq!(replay, tail[1..]);
+        assert_eq!(branch.position(), n);
+        assert_eq!(session.position(), n + 3);
+        eprintln!("packed long {fmt:?}: native pages {}, shared prefix {}, payload {}, actual backing {} B",session.packed_cache_pages().unwrap(),session.shared_packed_cache_pages(&branch).unwrap(),session.cache_payload_bytes().unwrap(),session.cache_allocation_bytes().unwrap());
+    }
+    eprintln!("packed multi-page full model: {compared} independent F64 logits, max abs {max}");
+}

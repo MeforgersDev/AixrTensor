@@ -1,0 +1,44 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "row_common.glsl"
+#include "attention_math.glsl"
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer A {uint values[];} summaries;
+layout(set=0,binding=1,std430) readonly buffer B {uint ignored[];} unused_input;
+layout(set=0,binding=2,std430) writeonly buffer O {uint values[];} output_data;
+layout(set=0,binding=3,std430) readonly buffer P {uint values[];} p;
+void main(){
+    uint rows=p.values[0],width=p.values[1],parts=p.values[2],count=p.values[3];
+    uint i=gl_GlobalInvocationID.x;if(i>=count)return;
+    uint row=i/width,column=i%width;
+    uint allowed=0u,infs=0u,result_bits=0u;
+    float maximum=0.,mass=0.;
+    for(uint part_idx=0u;part_idx<parts;++part_idx){
+        uint src=(part_idx*rows+row)*(width+5u);
+        uint local_allowed=summaries.values[src+width+2u];
+        uint local_infs=summaries.values[src+width+3u];
+        if(summaries.values[src+width+4u]!=0u){output_data.values[i]=QUIET_NAN_BITS;return;}
+        allowed+=local_allowed;
+        uint local_bits=summaries.values[src+column];
+        if(local_infs!=0u){
+            uint total=infs+local_infs;
+            float fresh=float(local_infs)/float(total);
+            result_bits=blend_bits(result_bits,local_bits,infs==0u?0.:1.-fresh,fresh);
+            infs=total;
+        } else if(infs==0u){
+            float local_mass=uintBitsToFloat(summaries.values[src+width+1u]);
+            if(local_mass==0.)continue;
+            float local_max=uintBitsToFloat(summaries.values[src+width]);
+            if(mass==0.) {maximum=local_max;mass=local_mass;result_bits=local_bits;}
+            else {
+                float next=max(maximum,local_max);
+                float old_mass=mass*exp_shifted(floatBitsToUint(maximum),next);
+                float fresh_mass=local_mass*exp_shifted(floatBitsToUint(local_max),next);
+                mass=old_mass+fresh_mass;maximum=next;
+                result_bits=blend_bits(result_bits,local_bits,old_mass/mass,fresh_mass/mass);
+            }
+        }
+    }
+    if(allowed!=0u && infs==0u && mass==0.)result_bits=QUIET_NAN_BITS;
+    output_data.values[i]=result_bits;
+}

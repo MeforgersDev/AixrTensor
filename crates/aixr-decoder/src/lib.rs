@@ -1,8 +1,9 @@
-//! Small single-sequence decoder-only inference runtime. F32/F64 native
-//! arithmetic, no training, no model-format compatibility implied.
+//! Small single-sequence decoder-only inference and native causal training.
+//! F32/F64 inference; F64 training. No model-format compatibility implied.
 mod model;
 mod numeric;
 mod session;
+pub mod training;
 pub use model::{Config, LayerWeights, Model, Weights};
 pub use numeric::Real;
 pub use session::Session;

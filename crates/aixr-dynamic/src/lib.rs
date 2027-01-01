@@ -8,6 +8,8 @@ use aixr_graph::{
     validate::{broadcast_shape, matmul_output, shape_elements, valid_id, validate_tensor_data},
 };
 use serde::{Deserialize, Serialize};
+mod guarded;
+pub use guarded::{DimExpr, GuardedArtifact, Predicate};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Dim {
     Fixed(usize),
     Symbol(String),
+    Expr(DimExpr),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +25,7 @@ pub enum Dim {
 pub enum ReshapeDim {
     Fixed(usize),
     Symbol(String),
+    Expr(DimExpr),
     CopyAxis(usize),
     Infer,
 }
@@ -37,8 +41,24 @@ pub struct DynamicInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Constraint {
-    Equal { left: Dim, right: Dim },
-    Broadcast { left: Dim, right: Dim, result: Dim },
+    Equal {
+        left: Dim,
+        right: Dim,
+    },
+    Broadcast {
+        left: Dim,
+        right: Dim,
+        result: Dim,
+    },
+    Compare {
+        left: Dim,
+        predicate: Predicate,
+        right: Dim,
+    },
+    Divisible {
+        dividend: Dim,
+        divisor: Dim,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +105,7 @@ fn limit(s: impl Into<String>) -> E {
 fn resolve(d: &Dim, b: &BTreeMap<String, Binding>, l: &Limits) -> Result<usize> {
     let n = match d {
         Dim::Fixed(n) => *n,
+        Dim::Expr(_) => return Err(bad("unlowered symbolic dimension")),
         Dim::Symbol(s) => {
             b.get(s)
                 .ok_or_else(|| bad(format!("unbound symbol {s}")))?
@@ -127,6 +148,7 @@ fn reshape_target(
     for (i, d) in spec.iter().enumerate() {
         let n = match d {
             ReshapeDim::Fixed(n) => *n,
+            ReshapeDim::Expr(_) => return Err(bad("unlowered symbolic reshape")),
             ReshapeDim::Symbol(s) => resolve(&Dim::Symbol(s.clone()), bindings, l)?,
             ReshapeDim::CopyAxis(axis) => *source
                 .get(*axis)
@@ -257,7 +279,7 @@ fn infer_node(
 /// Bind repeated symbols to identical runtime dimensions, check declared
 /// constraints, then lower every operation. All shape propagation is concrete
 /// and linear in graph edges (up to bounded rank); no search/backtracking.
-pub fn specialize(g: &DynamicGraph, inputs: &TensorSet, l: &Limits) -> Result<Specialized> {
+fn specialize_concrete(g: &DynamicGraph, inputs: &TensorSet, l: &Limits) -> Result<Specialized> {
     if g.version != 1 || g.inputs.is_empty() || g.outputs.is_empty() {
         return Err(bad("dynamic graph version or empty inputs/outputs"));
     }
@@ -291,6 +313,7 @@ pub fn specialize(g: &DynamicGraph, inputs: &TensorSet, l: &Limits) -> Result<Sp
         }
         for (axis, (dim, &n)) in i.shape.iter().zip(&t.shape).enumerate() {
             match dim {
+                Dim::Expr(_) => return Err(bad("unlowered derived input")),
                 Dim::Fixed(m) if *m != n => return Err(bad("fixed input dimension mismatch")),
                 Dim::Symbol(s) => {
                     if !valid_id(s) {
@@ -334,6 +357,9 @@ pub fn specialize(g: &DynamicGraph, inputs: &TensorSet, l: &Limits) -> Result<Sp
     }
     for c in &g.constraints {
         match c {
+            Constraint::Compare { .. } | Constraint::Divisible { .. } => {
+                return Err(bad("unlowered symbolic guard"))
+            }
             Constraint::Equal { left, right } => {
                 if resolve(left, &bindings, l)? != resolve(right, &bindings, l)? {
                     return Err(bad("symbolic equality constraint failed"));
@@ -375,7 +401,9 @@ pub fn specialize(g: &DynamicGraph, inputs: &TensorSet, l: &Limits) -> Result<Sp
         validation,
     })
 }
+pub fn specialize(g: &DynamicGraph, inputs: &TensorSet, l: &Limits) -> Result<Specialized> {
+    GuardedArtifact::compile(g, l)?.specialize(inputs)
+}
 pub fn run(g: &DynamicGraph, inputs: &TensorSet, l: &Limits) -> Result<aixr_graph::RunReport> {
-    let spec = specialize(g, inputs, l)?;
-    aixr_graph::execute(&spec.graph, inputs, l)
+    GuardedArtifact::compile(g, l)?.run(inputs)
 }

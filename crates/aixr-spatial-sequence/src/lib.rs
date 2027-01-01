@@ -20,3 +20,9 @@ pub use spatial::{
 pub use training::{
     train_conv_fixture, train_gru_context, ConvTrainingReport, RecurrentTrainingReport,
 };
+
+mod transpose_conv;
+pub use transpose_conv::{conv_transpose, ConvTransposeConfig, ConvTransposePlan};
+
+mod nms;
+pub use nms::{non_max_suppression, BoxEncoding, NmsConfig};

@@ -1,0 +1,14 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Partial { float values[]; } partial;
+layout(set=0,binding=1,std430) readonly buffer Unused { float values[]; } unused_input;
+layout(set=0,binding=2,std430) writeonly buffer Output { float values[]; } result;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
+void main() {
+    uint count=params.values[0], partitions=params.values[1];
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=count) return;
+    precise float value=0.0;
+    for(uint p=0u;p<partitions;++p) value += partial.values[p*count+i];
+    result.values[i]=value;
+}

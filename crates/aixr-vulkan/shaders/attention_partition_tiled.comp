@@ -1,0 +1,129 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "row_common.glsl"
+// Partitioned scaled dot-product attention. Each workgroup owns one query row,
+// one flattened batch/head, and a 64-value tile. No Q×K score matrix or
+// probability matrix is ever allocated. Scores are recomputed for value
+// tiles beyond the first; this trades arithmetic for bounded scratch memory.
+layout(local_size_x=64,local_size_y=2) in;
+layout(set=0,binding=0,std430) readonly buffer Queries { uint values[]; } query;
+layout(set=0,binding=1,std430) readonly buffer Keys { uint values[]; } key;
+layout(set=0,binding=2,std430) readonly buffer Values { uint values[]; } value;
+layout(set=0,binding=3,std430) readonly buffer Mask { uint values[]; } mask;
+layout(set=0,binding=4,std430) writeonly buffer Output { uint values[]; } output_data;
+layout(set=0,binding=5,std430) readonly buffer Params { uint values[]; } params;
+shared float partial_dot[2][64];
+shared uint partial_flags[2][64];
+
+#include "attention_math.glsl"
+
+void main(){
+    uint batches=params.values[0], q_len=params.values[1], k_len=params.values[2];
+    uint depth=params.values[3], vdim=params.values[4];
+    uint scale_bits=params.values[5], options=params.values[6];
+    bool causal=(options&1u)!=0u, masked=(options&2u)!=0u, per_batch_mask=(options&4u)!=0u;
+    uint sub=gl_LocalInvocationID.y, qi=gl_WorkGroupID.x*2u+sub, batch=gl_WorkGroupID.y, lane=gl_LocalInvocationID.x;
+    uint parts=params.values[7], tiles=vdim/64u+uint(vdim%64u!=0u);
+    uint part_idx=gl_WorkGroupID.z/tiles, tile=gl_WorkGroupID.z%tiles;
+    uint vi=tile*64u+lane;
+    uint qk=k_len/parts,rk=k_len%parts;
+    uint start=part_idx*qk+min(part_idx,rk);
+    uint end=start+qk+uint(part_idx<rk);
+    bool valid_query=qi<q_len && batch<batches;
+    uint q_base=(batch*q_len+qi)*depth;
+    uint kv_batch=batch/params.values[8];
+    uint result_bits=0u;
+    float maximum=0.0, mass=0.0;
+    uint infinities=0u, allowed=0u;
+    bool bad_score=false;
+    for(uint ki=start;ki<end;++ki){
+        // Top-left causal alignment: all lanes make the same mask decision
+        // before reading any value from a masked key.
+        // Never branch around a workgroup barrier based on the individual
+        // query's mask, causal extent, tail or exceptional score.
+        bool take_key=valid_query && !bad_score && (!causal || ki<=qi);
+        if(take_key && masked){
+            uint mi=(per_batch_mask?batch*q_len:0u)+qi;
+            take_key=mask.values[mi*k_len+ki]!=0u;
+        }
+        if(take_key) ++allowed;
+        uint k_base=(kv_batch*k_len+ki)*depth;
+        precise float local_dot=0.0;
+        uint flags=0u;
+        if(take_key) for(uint d=lane;d<depth;d+=64u){
+            uint prod=multiply_bits(query.values[q_base+d],key.values[k_base+d]);
+            flags|=class_flag(prod);
+            if(finite_bits(prod)){
+                uint bits=add_finite_bits(local_dot,uintBitsToFloat(prod));
+                flags|=class_flag(bits);
+                local_dot=finite_bits(bits)?uintBitsToFloat(bits):0.0;
+            }
+        }
+        partial_dot[sub][lane]=local_dot;
+        partial_flags[sub][lane]=flags;
+        barrier();
+        for(uint step=32u;step>0u;step>>=1u){
+            if(lane<step){
+                uint bits=add_finite_bits(partial_dot[sub][lane],partial_dot[sub][lane+step]);
+                partial_flags[sub][lane]|=partial_flags[sub][lane+step]|class_flag(bits);
+                partial_dot[sub][lane]=finite_bits(bits)?uintBitsToFloat(bits):0.0;
+            }
+            barrier();
+        }
+        if(take_key) {
+        flags=partial_flags[sub][0];
+        uint dot_bits=floatBitsToUint(partial_dot[sub][0]);
+        if((flags&FLAG_NAN)!=0u||(flags&(FLAG_POS_INF|FLAG_NEG_INF))==(FLAG_POS_INF|FLAG_NEG_INF)){
+            dot_bits=QUIET_NAN_BITS;
+        }else if((flags&FLAG_POS_INF)!=0u){
+            dot_bits=POS_INF_BITS;
+        }else if((flags&FLAG_NEG_INF)!=0u){
+            dot_bits=NEG_INF_BITS;
+        }
+        uint score_bits=multiply_bits(dot_bits,scale_bits);
+        if(nan_bits(score_bits)){
+            bad_score=true;
+        } else {
+        float old_weight=1.0,new_weight=0.0;
+        if(score_bits==POS_INF_BITS){
+            ++infinities;
+            new_weight=1.0/float(infinities);
+            old_weight=infinities==1u?0.0:1.0-new_weight;
+        }else if(score_bits!=NEG_INF_BITS && infinities==0u){
+            float score=uintBitsToFloat(score_bits);
+            if(mass==0.0){
+                maximum=score;
+                mass=1.0;
+                old_weight=0.0;
+                new_weight=1.0;
+            }else{
+                float next_max=max(maximum,score);
+                float old_mass=mass*exp_shifted(floatBitsToUint(maximum),next_max);
+                float fresh_mass=exp_shifted(score_bits,next_max);
+                float total=old_mass+fresh_mass;
+                old_weight=old_mass/total;
+                new_weight=fresh_mass/total;
+                maximum=next_max;
+                mass=total;
+            }
+        }
+        if(vi<vdim && new_weight!=0.0){
+            uint v_index=(kv_batch*k_len+ki)*vdim+vi;
+            result_bits=blend_bits(result_bits,value.values[v_index],old_weight,new_weight);
+        }
+        } // valid score
+        } // take_key
+        // All lanes have finished consuming the reduced score before any
+        // invocation can overwrite shared memory for the next key.
+        barrier();
+    }
+    uint dst=((part_idx*batches+batch)*q_len+qi)*(vdim+5u);
+    if(valid_query && vi<vdim) output_data.values[dst+vi]=result_bits;
+    if(valid_query && tile==0u && lane==0u){
+        output_data.values[dst+vdim]=floatBitsToUint(maximum);
+        output_data.values[dst+vdim+1u]=floatBitsToUint(mass);
+        output_data.values[dst+vdim+2u]=allowed;
+        output_data.values[dst+vdim+3u]=infinities;
+        output_data.values[dst+vdim+4u]=uint(bad_score);
+    }
+}

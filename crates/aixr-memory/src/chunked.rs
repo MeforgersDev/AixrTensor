@@ -1253,3 +1253,5 @@ impl ChunkStore {
         Ok(stats)
     }
 }
+
+pub mod cache;

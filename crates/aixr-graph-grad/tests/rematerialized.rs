@@ -237,3 +237,217 @@ fn storage_alias_measurement_and_zero_extent_dag() {
     assert_eq!(normal.trainable["p"].as_ref().unwrap().numel(), 0);
     assert_eq!(result.gradients.trainable["p"].as_ref().unwrap().numel(), 0);
 }
+
+#[test]
+fn disk_and_hybrid_activation_leases_native_backward() {
+    use aixr_graph_grad::OffloadConfig;
+    let parent = std::env::temp_dir().join(format!("aixr-offload-test-{}", std::process::id()));
+    std::fs::create_dir(&parent).unwrap();
+    let n = 29;
+    let depth = 7;
+    let p = (0..n).map(|i| (i as f64 - 14.) / 20.).collect::<Vec<_>>();
+    let x = (0..n)
+        .map(|i| ((i % 11) as f64 - 5.) / 8.)
+        .collect::<Vec<_>>();
+    let s = 0.12;
+    let values: TensorSet = [
+        ("p".into(), data(&[n], p.clone())),
+        ("x".into(), data(&[n], x.clone())),
+        ("s".into(), data(&[], vec![s])),
+        ("unused".into(), data(&[], vec![2.])),
+    ]
+    .into();
+    let model = plan(n, depth);
+    let seed = Tensor::from_f64(vec![0.4], &[]).unwrap();
+    let seeds = [
+        OutputSeed {
+            id: "loss",
+            seed: None,
+        },
+        OutputSeed {
+            id: "other",
+            seed: Some(&seed),
+        },
+    ];
+    let baseline = model.forward(&values).unwrap().backward(&seeds).unwrap();
+    let cancel = TrainingCancellation::default();
+    let mut config = OffloadConfig {
+        directory: parent.clone(),
+        max_ram_bytes: 0,
+        max_disk_bytes: 1 << 20,
+        max_transfer_bytes: 1 << 22,
+        max_working_bytes: 1 << 16,
+        max_saved_values: 1000,
+    };
+    let objective = |p: &[f64], s: f64| {
+        let (a, b) = calc(p, &x, s, depth);
+        a + 0.4 * b
+    };
+    let mut comparisons = 0;
+    for ram in [0, 1024, usize::MAX] {
+        config.max_ram_bytes = ram;
+        let result = model
+            .backward_offloaded(&values, &seeds, &config, &cancel)
+            .unwrap();
+        if ram == 0 {
+            assert_eq!(result.statistics.ram_saved, 0);
+        }
+        if ram == usize::MAX {
+            assert_eq!(result.statistics.disk_saved, 0);
+        } else {
+            assert!(result.statistics.disk_saved > 0);
+            assert!(result.statistics.read_bytes > result.statistics.written_bytes);
+        }
+        for id in ["p", "s"] {
+            let a = result.gradients.trainable[id]
+                .as_ref()
+                .unwrap()
+                .to_vec_f64()
+                .unwrap();
+            let b = baseline.trainable[id]
+                .as_ref()
+                .unwrap()
+                .to_vec_f64()
+                .unwrap();
+            for (i, (av, bv)) in a.iter().zip(b).enumerate() {
+                close(*av, bv, 1e-13);
+                let h = 1e-6;
+                let derivative = if id == "p" {
+                    let mut plus = p.clone();
+                    plus[i] += h;
+                    let mut minus = p.clone();
+                    minus[i] -= h;
+                    (objective(&plus, s) - objective(&minus, s)) / (2. * h)
+                } else {
+                    (objective(&p, s + h) - objective(&p, s - h)) / (2. * h)
+                };
+                close(*av, derivative, 1e-8);
+                comparisons += 1;
+            }
+        }
+        assert!(result.gradients.trainable["unused"].is_none());
+        println!("RAM budget {ram}: {:?}", result.statistics);
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    }
+    config.max_ram_bytes = 0;
+    config.max_transfer_bytes = 10;
+    assert!(
+        model
+            .backward_offloaded(&values, &seeds, &config, &cancel)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    config.max_transfer_bytes = 1 << 22;
+    config.max_working_bytes = 16;
+    assert!(
+        model
+            .backward_offloaded(&values, &seeds, &config, &cancel)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    cancel.cancel();
+    assert!(
+        model
+            .backward_offloaded(&values, &seeds, &config, &cancel)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    std::fs::remove_dir(&parent).unwrap();
+    println!("{comparisons} exact native gradient and independent finite difference comparisons");
+}
+
+#[test]
+fn offloaded_noncontiguous_graph_vjp_matches_independent_scatter_gradient() {
+    use aixr_graph_grad::OffloadConfig;
+    let parent = std::env::temp_dir().join(format!("aixr-offload-view-{}", std::process::id()));
+    std::fs::create_dir(&parent).unwrap();
+    let mut checked = 0;
+    for rows in 2..6 {
+        for cols in 3..9 {
+            let graph:Graph=serde_json::from_value(json!({"version":1,"inputs":[
+                {"id":"p","shape":[rows,cols],"dtype":"f32"},
+                {"id":"bias","shape":[],"dtype":"f32"}
+            ],"nodes":[
+                {"id":"t","op":"transpose","inputs":["p"],"attrs":{"axes":[0,1]}},
+                {"id":"s","op":"slice","inputs":["t"],"attrs":{"axis":0,"start":1,"end":cols,"step":2}},
+                {"id":"b","op":"broadcast_to","inputs":["bias"],"attrs":{"shape":[cols/2,rows]}},
+                {"id":"a","op":"add","inputs":["s","b"]},
+                {"id":"q","op":"mul","inputs":["a","a"]},
+                {"id":"loss","op":"sum","inputs":["q"],"attrs":{"axes":[0,1]}}
+            ],"outputs":["loss"]})).unwrap();
+            let model =
+                GraphGrad::compile(graph, &["p".into(), "bias".into()], Limits::default()).unwrap();
+            let p = (0..rows * cols).map(|i| i as f64 / 8.).collect::<Vec<_>>();
+            let bias = 0.25;
+            let vals: TensorSet = [
+                (
+                    "p".into(),
+                    TensorData {
+                        shape: vec![rows, cols],
+                        dtype: FloatType::F32,
+                        data: p.iter().copied().map(Scalar::Number).collect(),
+                    },
+                ),
+                (
+                    "bias".into(),
+                    TensorData {
+                        shape: vec![],
+                        dtype: FloatType::F32,
+                        data: vec![Scalar::Number(bias)],
+                    },
+                ),
+            ]
+            .into();
+            let cfg = OffloadConfig {
+                directory: parent.clone(),
+                max_ram_bytes: 0,
+                max_disk_bytes: 65536,
+                max_transfer_bytes: 1 << 20,
+                max_working_bytes: 65536,
+                max_saved_values: 32,
+            };
+            let result = model
+                .backward_offloaded(
+                    &vals,
+                    &[OutputSeed {
+                        id: "loss",
+                        seed: None,
+                    }],
+                    &cfg,
+                    &TrainingCancellation::default(),
+                )
+                .unwrap();
+            let expected = p
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if i % cols % 2 == 1 {
+                        2. * (v + bias)
+                    } else {
+                        0.
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                result.gradients.trainable["p"]
+                    .as_ref()
+                    .unwrap()
+                    .to_vec_f64()
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                result.gradients.trainable["bias"]
+                    .as_ref()
+                    .unwrap()
+                    .to_vec_f64()
+                    .unwrap(),
+                [expected.iter().sum::<f64>()]
+            );
+            checked += expected.len() + 1;
+            assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        }
+    }
+    std::fs::remove_dir(parent).unwrap();
+    println!("{checked} exact independent F32 scatter and broadcast gradients");
+}

@@ -6,6 +6,7 @@ license="MIT"
 [dependencies]
 aixr-graph={path="../aixr-graph"}
 aixr-native-provider={path="../aixr-native-provider"}
+aixr-onnx={path="../aixr-onnx"}
 aixr-typed-graph={path="../aixr-typed-graph"}
 aixr-vulkan={path="../aixr-vulkan",optional=true}
 serde={version="1",features=["derive"]}

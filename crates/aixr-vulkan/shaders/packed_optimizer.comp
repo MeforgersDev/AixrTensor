@@ -1,0 +1,46 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer State { float v[]; } state;
+layout(set=0,binding=1,std430) readonly buffer Grad { float v[]; } grad;
+layout(set=0,binding=2,std430) writeonly buffer Candidate { float v[]; } candidate;
+layout(set=0,binding=3,std430) readonly buffer Params { uint v[]; } params;
+float f(uint i) { return uintBitsToFloat(params.v[i]); }
+bool invalid(float x) { return isnan(x) || isinf(x); }
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    uint n=params.v[0];
+    if(i>=n) return;
+    // Upper-bound search over monotonically increasing exclusive ends.
+    // Empty slots are legal and are skipped by this search.
+    uint lo=0u, hi=params.v[1];
+    while(lo<hi) {
+        uint mid=lo+(hi-lo)/2u;
+        if(i<params.v[3u+mid*9u]) hi=mid; else lo=mid+1u;
+    }
+    uint b=3u+lo*9u;
+    uint mode=params.v[b+1u];
+    float p=state.v[i], m=state.v[n+i], v=state.v[2u*n+i];
+    if(mode!=0u) {
+        float g=grad.v[i]*f(2u);
+        float lr=f(b+2u), beta1=f(b+3u), beta2=f(b+4u);
+        float eps=f(b+5u), decay=f(b+6u);
+        if(invalid(g)) {
+            p=uintBitsToFloat(0x7fc00000u);
+        } else if(mode==1u) {
+            m=beta1*m+(1.0-beta1)*g;
+            v=beta2*v+(1.0-beta2)*g*g;
+            p=p*(1.0-lr*decay)-lr*(m/f(b+7u))/(sqrt(v/f(b+8u))+eps);
+        } else {
+            // Coupled SGD weight decay; momentum and optional Nesterov.
+            g+=decay*p;
+            if(beta1!=0.0) {
+                m=beta1*m+g;
+                g=mode==3u ? g+beta1*m : m;
+            }
+            p-=lr*g;
+        }
+    }
+    candidate.v[i]=p;
+    candidate.v[n+i]=m;
+    candidate.v[2u*n+i]=v;
+}

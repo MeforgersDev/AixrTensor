@@ -3,10 +3,14 @@
 mod encode;
 mod metadata;
 mod ranked_bpe;
+pub mod sentencepiece_model;
 mod spm;
+mod unigram;
+mod wordpiece;
 pub use metadata::from_gguf;
 pub use ranked_bpe::from_gpt2_gguf;
 pub use spm::{from_llama_gguf, SpecialIds};
+pub use wordpiece::{WordPieceOptions, WordPieceToken, WordPieceTokenizer};
 
 use std::collections::{BTreeMap, BTreeSet};
 pub type TokenId = u32;
@@ -91,6 +95,7 @@ pub struct Tokenizer {
     specials: Vec<TrieNode>,
     spm: Option<spm::Spm>,
     ranked_bpe: Option<ranked_bpe::RankedBpe>,
+    unigram: Option<unigram::Unigram>,
     limits: Limits,
 }
 #[derive(Debug, Default)]
@@ -217,6 +222,7 @@ impl Tokenizer {
             specials: trie,
             spm: None,
             ranked_bpe: None,
+            unigram: None,
             limits,
         })
     }
