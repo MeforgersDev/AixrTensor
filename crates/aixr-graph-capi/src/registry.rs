@@ -29,6 +29,8 @@ pub struct RegistryInfo {
     pub logical_charge_bytes: usize,
 }
 const MAX_SESSIONS: usize = 64;
+const TOKEN_NAMESPACE: u64 = 0xA103_0000_0000_0000;
+const TOKEN_LOCAL_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 const MAX_RESULTS: usize = 256;
 const MAX_INFLIGHT: usize = 8;
 const MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -95,12 +97,13 @@ impl Permit {
             .next
             .checked_mul(2)
             .and_then(|v| v.checked_add(kind))
+            .filter(|v| *v <= TOKEN_LOCAL_MASK)
             .ok_or_else(|| err(OVERFLOW, "graph token space exhausted"))?;
         r.next = r
             .next
             .checked_add(1)
             .ok_or_else(|| err(OVERFLOW, "graph token space exhausted"))?;
-        Ok(n)
+        Ok(TOKEN_NAMESPACE | n)
     }
     pub fn publish_session(mut self, value: Session) -> Result<SessionId> {
         if !matches!(self.kind, PermitKind::Session) {
@@ -187,4 +190,22 @@ pub fn release_result(id: ResultId) -> Result<()> {
 }
 pub fn info() -> RegistryInfo {
     lock().stats
+}
+
+#[cfg(test)]
+mod namespace_boundary_tests {
+    use super::*;
+    #[test]
+    fn last_graph_token_is_namespaced_and_exhaustion_is_sticky() {
+        let mut registry = Registry {
+            next: TOKEN_LOCAL_MASK / 2,
+            ..Registry::default()
+        };
+        assert_eq!(
+            Permit::next(&mut registry, 1).unwrap(),
+            TOKEN_NAMESPACE | TOKEN_LOCAL_MASK
+        );
+        assert!(Permit::next(&mut registry, 1).is_err());
+        assert!(Permit::next(&mut registry, 0).is_err());
+    }
 }

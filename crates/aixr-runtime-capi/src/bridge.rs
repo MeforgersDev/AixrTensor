@@ -16,24 +16,30 @@ mod typed_bridge;
 pub(crate) use typed_bridge::{release_typed_result, typed_result};
 
 const MAX_RUNTIMES: usize = 8;
+const TOKEN_NAMESPACE: u64 = 0xA105_0000_0000_0000;
+const TOKEN_LOCAL_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 const MAX_RESULTS: usize = 256;
 const MAX_RESULT_CAPACITY: usize = 512 * 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 fn token(tag: u64) -> Result<u64> {
+    token_from(&NEXT, tag)
+}
+fn token_from(counter: &AtomicU64, tag: u64) -> Result<u64> {
     loop {
-        let n = NEXT.load(Ordering::Relaxed);
+        let n = counter.load(Ordering::Relaxed);
         let id = n
             .checked_mul(4)
             .and_then(|v| v.checked_add(tag))
+            .filter(|v| *v <= TOKEN_LOCAL_MASK)
             .ok_or_else(|| err(OVERFLOW, "runtime handle space exhausted"))?;
         let next = n
             .checked_add(1)
             .ok_or_else(|| err(OVERFLOW, "runtime handle space exhausted"))?;
-        if NEXT
+        if counter
             .compare_exchange_weak(n, next, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
-            return Ok(id);
+            return Ok(TOKEN_NAMESPACE | id);
         }
     }
 }
@@ -464,5 +470,21 @@ impl ResultRecord {
             logical_bytes: b,
             capacity_bytes: t.capacity_bytes(),
         })
+    }
+}
+
+#[cfg(test)]
+mod namespace_boundary_tests {
+    use super::*;
+    #[test]
+    fn final_runtime_result_generation_is_never_recycled() {
+        let counter = AtomicU64::new(TOKEN_LOCAL_MASK / 4);
+        assert_eq!(
+            token_from(&counter, 3).unwrap(),
+            TOKEN_NAMESPACE | TOKEN_LOCAL_MASK
+        );
+        for tag in 0..4 {
+            assert!(token_from(&counter, tag).is_err());
+        }
     }
 }

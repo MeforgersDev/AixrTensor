@@ -107,3 +107,18 @@ lifetime/codegen, cross-provider/physical transport and training, broader
 ISA and allocator/resource capabilities, wider models and GPU model
 execution, and complete device/exchange/ABI/platform qualification. No
 physical hardware or full production framework claim is inferred.
+
+## W19 verified native extensions
+
+Actual unified owned layout and provider partition, native signed
+window lifetime scheduling and vmap/JVP subset, shared module parameter
+preparation, native mixed-resource allocation, relocation and external
+opaque FD, AVX512 kernels and transfer timing, virtual offset allocator,
+advanced transformer families/low-bit formats and per-layer KV,
+resident native Vulkan inference/reverse-mode/AdamW and head LoRA,
+official DLPack exchange and cross-ABI handle separation are verified
+within [W19's bounded acceptance](MILESTONE_19.md). The original remaining
+16 gates stay explicit in the [frozen record](competitive-audit/qualification.json).
+The [separate expanded audit](competitive-audit/expanded-qualification-w19.json)
+adds concrete broader engineering targets without retroactively claiming
+prior full-framework parity.

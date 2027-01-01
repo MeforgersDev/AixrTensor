@@ -30,6 +30,7 @@ pub(crate) enum Kernel {
     TypedParallelReduce64,
     TypedTiledMatmul64,
     SparseMatmul,
+    GgmlPacked,
 }
 impl Kernel {
     fn code(self) -> &'static [u8] {
@@ -66,6 +67,7 @@ impl Kernel {
                 include_bytes!("../shaders/spv/typed_tiled_matmul64.comp.spv")
             }
             Self::SparseMatmul => include_bytes!("../shaders/spv/sparse_matmul.comp.spv"),
+            Self::GgmlPacked => include_bytes!("../shaders/spv/ggml_packed.comp.spv"),
         }
     }
     pub(crate) fn binding_count(self) -> u32 {

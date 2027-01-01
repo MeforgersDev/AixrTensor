@@ -1,9 +1,14 @@
 //! Compact-weight inference for the strict Aixr GGUF decoder dialect.
 //! No dense linear weight expansion: all projections use borrowed GGUF matrices.
+pub mod advanced;
 mod execution;
 mod load;
 mod pages;
 mod prefix;
+#[cfg(feature = "vulkan-model")]
+pub mod vulkan_adapter;
+#[cfg(feature = "vulkan-model")]
+pub mod vulkan_model;
 pub use execution::{BatchLimits, BatchOutput, BatchStats, Session};
 pub use load::{
     load, load_allow_text_metadata, load_gemma, load_llama, load_llama_safetensors, load_qwen2,
@@ -27,6 +32,7 @@ pub enum Error {
     InvalidToken(usize),
     Nonfinite,
     Rewind,
+    Cancelled,
     Snapshot(&'static str),
     Io(std::io::Error),
 }

@@ -422,7 +422,7 @@ pub fn validate_vulkan(
     Ok(total)
 }
 
-fn upload(gpu: &VulkanBackend, d: &Data, shape: &[usize]) -> Result<GpuTypedTensor> {
+pub(crate) fn upload(gpu: &VulkanBackend, d: &Data, shape: &[usize]) -> Result<GpuTypedTensor> {
     let host = match d {
         Data::I32(v) => TypedHostData::I32(v),
         Data::I64(v) => TypedHostData::I64(v),
@@ -479,7 +479,11 @@ fn cast(
         CastMode::RoundFloat => vk(gpu.typed_cast_float(from, target, true)),
     }
 }
-fn dispatch(gpu: &VulkanBackend, op: &Op, args: &[&GpuTypedTensor]) -> Result<GpuTypedTensor> {
+pub(crate) fn dispatch(
+    gpu: &VulkanBackend,
+    op: &Op,
+    args: &[&GpuTypedTensor],
+) -> Result<GpuTypedTensor> {
     let a = args[0];
     if let Some(request) = reduction_request(op, a.shape().len()) {
         return vk(gpu.typed_reduce_axes(

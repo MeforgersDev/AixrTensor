@@ -93,6 +93,23 @@ int main(void){
     wait_notify(&notify,AIXR_ASYNC_SUCCEEDED);
     aixr_async_result_t iresult;OK(aixr_async_typed_job_take_result(r,ts,j,&iresult));
     OK(aixr_async_typed_job_release(r,ts,j));
+    OK(aixr_async_session_close(r,ts));
+    /* Complete native admission keeps its strict pending cap; new opt-in
+       windowed session honors that cap via actual fence observations. */
+    aixr_async_fence_config_t wf={sizeof wf,32,2,1024};
+    assert(aixr_async_typed_vulkan_fence_session_open(r,v.adapter_index,4096,(const uint8_t*)signed_graph,sizeof signed_graph-1,&tc,&wf,&ts)!=AIXR_ASYNC_OK);
+    OK(aixr_async_typed_vulkan_fence_windowed_session_open(r,v.adapter_index,4096,(const uint8_t*)signed_graph,sizeof signed_graph-1,&tc,&wf,&ts));
+    notify.session=ts;clear(&notify);
+    OK(aixr_async_typed_submit(r,ts,(const uint8_t*)bad_input,sizeof bad_input-1,&j));
+    OK(aixr_async_typed_job_set_completion_callback(r,ts,j,notified,&notify));
+    wait_notify(&notify,AIXR_ASYNC_FAILED);
+    assert(aixr_async_typed_job_take_result(r,ts,j,&invalid)==AIXR_ASYNC_NO_RESULT);
+    OK(aixr_async_typed_job_release(r,ts,j));clear(&notify);
+    OK(aixr_async_typed_submit(r,ts,(const uint8_t*)good_input,sizeof good_input-1,&j));
+    OK(aixr_async_typed_job_set_completion_callback(r,ts,j,notified,&notify));
+    wait_notify(&notify,AIXR_ASYNC_SUCCEEDED);
+    aixr_async_result_t wresult;OK(aixr_async_typed_job_take_result(r,ts,j,&wresult));
+    OK(aixr_async_typed_job_release(r,ts,j));
     OK(aixr_async_session_close(r,ts));OK(aixr_async_runtime_validate_accounting(r));OK(aixr_async_runtime_destroy(r));
     // Native result and exact fence trace remain owned after runtime teardown.
     OK(aixr_async_result_native_fence_info(fresult,&evidence));
@@ -104,8 +121,13 @@ int main(void){
     assert(evidence.retired_value_events==5&&evidence.live_events==1&&evidence.actual_download_bytes==20);
     int64_t ints[2];OK(aixr_async_typed_result_read_i64(iresult,0,ints,2,&needed));
     assert(needed==2&&ints[0]==INT64_C(18014398509481988)&&ints[1]==-INT64_C(18014398509481984));
-    OK(aixr_async_result_release(fresult));OK(aixr_async_typed_result_release(iresult));
+    OK(aixr_async_typed_result_native_fence_info(wresult,&evidence));
+    assert(evidence.submitted_commands==6&&evidence.completed_fences==6&&evidence.peak_pending_commands<=2);
+    assert(evidence.issue_fence_waits+evidence.issue_fence_polls>0&&evidence.retired_value_events==5&&evidence.live_events==1);
+    OK(aixr_async_typed_result_read_i64(wresult,0,ints,2,&needed));
+    assert(needed==2&&ints[0]==INT64_C(18014398509481988)&&ints[1]==-INT64_C(18014398509481984));
+    OK(aixr_async_result_release(fresult));OK(aixr_async_typed_result_release(iresult));OK(aixr_async_typed_result_release(wresult));
     assert(!pthread_cond_destroy(&notify.condition));assert(!pthread_mutex_destroy(&notify.mutex));
-    printf("C actual native F32+I64 fence results six exact values, callback success/failure, strict hidden error and owned traces PASS\n");
+    printf("C actual native F32+I64 complete/windowed fence results eight exact values, callback success/failure, strict hidden error and owned traces PASS\n");
     return 0;
 }

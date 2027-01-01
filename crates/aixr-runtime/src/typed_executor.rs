@@ -24,7 +24,7 @@ pub(crate) struct VulkanExecutor {
     reservation: LogicalReservation,
     backend: Arc<dyn GraphBackend>,
     max_resident_bytes: u64,
-    native_fence: Option<crate::NativeFenceLimits>,
+    native_fence: Option<crate::TypedFenceMode>,
     admitted_resident_bytes: u64,
     stats: Mutex<SessionStats>,
 }
@@ -41,7 +41,7 @@ impl TypedExecutor {
         config: SessionConfig,
         backend: Arc<dyn GraphBackend>,
         max_resident_bytes: u64,
-        native_fence: Option<crate::NativeFenceLimits>,
+        native_fence: Option<crate::TypedFenceMode>,
     ) -> Result<Self> {
         let reservation = aixr_typed_graph::reservation(&graph)
             .map_err(|e| Error::GraphValidation(e.to_string()))?;

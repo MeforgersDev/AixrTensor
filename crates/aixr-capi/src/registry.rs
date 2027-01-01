@@ -11,6 +11,8 @@ use std::{
 pub type Handle = u64;
 pub const ABI_VERSION: u32 = 0x0001_0000;
 const MAX_CONTEXTS: usize = 1024;
+const TOKEN_NAMESPACE: u64 = 0xA101_0000_0000_0000;
+const TOKEN_LOCAL_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 const MAX_HANDLES: usize = 1_000_000;
 
 #[repr(C)]
@@ -156,6 +158,7 @@ fn next(counter: &AtomicU64, tag: u64) -> Result<Handle> {
         let token = id
             .checked_mul(2)
             .and_then(|v| v.checked_add(tag))
+            .filter(|v| *v <= TOKEN_LOCAL_MASK)
             .ok_or_else(|| Failure::new(OVERFLOW, "opaque token space exhausted"))?;
         let n = id
             .checked_add(1)
@@ -164,7 +167,7 @@ fn next(counter: &AtomicU64, tag: u64) -> Result<Handle> {
             .compare_exchange_weak(id, n, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
-            return Ok(token);
+            return Ok(TOKEN_NAMESPACE | token);
         }
     }
 }
@@ -212,4 +215,19 @@ pub fn destroy(id: Handle) -> Result<()> {
     s.tensors.clear();
     s.charge = 0;
     Ok(())
+}
+
+#[cfg(test)]
+mod namespace_boundary_tests {
+    use super::*;
+    #[test]
+    fn final_generation_never_wraps_into_another_registry() {
+        let counter = AtomicU64::new(TOKEN_LOCAL_MASK / 2);
+        assert_eq!(
+            next(&counter, 1).unwrap(),
+            TOKEN_NAMESPACE | TOKEN_LOCAL_MASK
+        );
+        assert!(next(&counter, 1).is_err());
+        assert!(next(&counter, 0).is_err());
+    }
 }

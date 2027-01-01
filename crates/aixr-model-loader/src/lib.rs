@@ -4,6 +4,7 @@ use aixr_decoder::{Config, LayerWeights, Model, Weights};
 use aixr_gguf::{Gguf, Type, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
+pub mod advanced;
 mod llama;
 pub mod safetensors;
 pub use llama::{gemma_layout, llama_layout, qwen2_layout, qwen3_layout, LlamaLayout};
@@ -81,6 +82,7 @@ pub struct LoadReport {
     pub q4_tensors: usize,
     pub q8_tensors: usize,
     pub k_quantized_tensors: [usize; 6],
+    pub lowbit_tensors: [usize; 5],
 }
 pub struct Loaded {
     pub model: Model<f32>,
@@ -255,6 +257,7 @@ fn load_internal(
         q4_tensors: 0,
         q8_tensors: 0,
         k_quantized_tensors: [0; 6],
+        lowbit_tensors: [0; 5],
     };
     let mut total = 0;
     for desc in g.descriptors() {
@@ -287,6 +290,11 @@ fn load_internal(
             Type::Q5K => report.k_quantized_tensors[3] += 1,
             Type::Q6K => report.k_quantized_tensors[4] += 1,
             Type::Q8K => report.k_quantized_tensors[5] += 1,
+            Type::Tq1_0 => report.lowbit_tensors[0] += 1,
+            Type::Tq2_0 => report.lowbit_tensors[1] += 1,
+            Type::Ptq1_0 => report.lowbit_tensors[2] += 1,
+            Type::Iq4Nl => report.lowbit_tensors[3] += 1,
+            Type::Iq4Xs => report.lowbit_tensors[4] += 1,
         }
     }
     for name in shapes.keys() {

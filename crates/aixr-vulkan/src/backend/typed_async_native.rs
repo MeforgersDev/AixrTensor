@@ -921,11 +921,60 @@ impl SignedFenceExecution {
     pub fn poll(&mut self) -> SignedFenceStatus {
         self.wait(Duration::ZERO)
     }
+    /// Observe submitted native work without sealing successful issue. The
+    /// caller cannot observe readback results while the whole DAG is open.
+    /// A checked or native failure seals the DAG immediately; Drop/Wait then
+    /// drain every pending command before its dependent leases can retire.
+    pub fn observe_for_issue(&mut self, timeout: Duration) -> Result<()> {
+        if self.sealed {
+            return Err(Error::InvalidShape(
+                "signed fence DAG issue is sealed".into(),
+            ));
+        }
+        self.observe(timeout, false);
+        if let Some(error) = &self.failure {
+            self.sealed = true;
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    /// Retire one caller-named, fence-complete value. The record and its
+    /// immutable dependency metadata remain for the bounded whole-DAG
+    /// trace; issued descendants own their own native input leases. This is
+    /// a consuming logical release, not cancellation of a native command.
+    pub fn retire_value(&mut self, event: SignedFenceEvent) -> Result<()> {
+        if self.sealed {
+            return Err(Error::InvalidShape(
+                "signed fence DAG issue is sealed".into(),
+            ));
+        }
+        let record = self.record(event)?;
+        if record.pending.is_some() {
+            return Err(Error::AsyncPending);
+        }
+        if record.info.readback || record.value.is_none() {
+            return Err(Error::AsyncEventKindMismatch);
+        }
+        self.events
+            .get_mut(&event.sequence)
+            .expect("validated event")
+            .value = None;
+        self.stats.released_events = self.stats.released_events.saturating_add(1);
+        self.stats.live_events -= 1;
+        Ok(())
+    }
+
     /// Seal issue and observe every actual fence with one total monotonic
     /// timeout. Previous completed values retire; issued consumers' own
     /// leases keep backing safe. No partial output on any checked/native error.
     pub fn wait(&mut self, timeout: Duration) -> SignedFenceStatus {
         self.sealed = true;
+        self.observe(timeout, true);
+        self.status()
+    }
+
+    fn observe(&mut self, timeout: Duration, retire_values: bool) {
         let start = Instant::now();
         for r in self.events.values_mut() {
             if let Some(pending) = r.pending.as_mut() {
@@ -970,7 +1019,7 @@ impl SignedFenceExecution {
                     }
                 }
             }
-            if r.value.take().is_some() {
+            if retire_values && r.value.take().is_some() {
                 self.stats.released_events = self.stats.released_events.saturating_add(1);
                 self.stats.live_events -= 1;
             }
@@ -983,7 +1032,6 @@ impl SignedFenceExecution {
                 self.stats.retained_readback_bytes = 0;
             }
         }
-        self.status()
     }
     pub fn result(&self, event: SignedFenceEvent) -> Result<&SignedFenceValues> {
         let r = self.record(event)?;

@@ -24,9 +24,12 @@ pub use exchange::*;
 mod import;
 mod layout;
 mod native;
+mod official_exchange;
 mod ops;
 pub use native::NativeTensor;
+pub use official_exchange::*;
 mod pointers;
+mod writeback;
 pub use c_api::*;
 pub use error::{Error, ErrorKind, Result};
 pub use export::{
@@ -41,3 +44,4 @@ pub use layout::{
     plan_descriptor, plan_typed_descriptor, DLPackDType, ImportLimits, StrideConvention,
     TypedViewPlan, ViewPlan,
 };
+pub use writeback::{aixr_dlpack_tensor_copy_into_versioned, CpuBackedMut};

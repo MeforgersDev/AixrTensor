@@ -30,6 +30,11 @@ pub struct RegionTrace {
     pub then_branches: u64,
     pub else_branches: u64,
     pub loop_iterations: u64,
+    /// Actual native stages skipped by immutable value-number facts.
+    pub dominating_expression_reuses: u64,
+    pub branch_expression_reuses: u64,
+    pub local_expression_reuses: u64,
+    pub branch_value_exports: u64,
 }
 /// Optimizations performed while constructing this region SSA plan. These
 /// are compile-time counts, not measured runtime stage reductions; a nested
@@ -199,6 +204,7 @@ impl Scope {
 }
 struct Plan {
     scope: Scope,
+    inherited_names: BTreeSet<String>,
     own_constants: Store,
     steps: Vec<Step>,
     outputs: Vec<String>,
@@ -209,6 +215,7 @@ enum Step {
         plan: Arc<tg::ValidatedGraph>,
         feeds: Vec<String>,
         output: String,
+        memo: Option<PredicateKey>,
     },
     If {
         cond: String,
@@ -314,6 +321,29 @@ fn predicate_key(node: &Node, output: &ValueInfo) -> Option<PredicateKey> {
         ))
     .then(|| (node.op.clone(), node.inputs.clone()))
 }
+/// A native expression value number is ordered and only available after its
+/// original stage has successfully executed. Region facts never move an
+/// operation to a new path. Restrict to immutable pure total comparisons,
+/// and selected float operations with the identical native operand order.
+/// No integer checked arithmetic, Div, Gather, cast, custom op or uncertain
+/// domain/effect is eligible even when its operands happen to be valid.
+fn memo_key(node: &Node, output: &ValueInfo) -> Option<PredicateKey> {
+    predicate_key(node, output).or_else(|| {
+        (output.dtype.is_float()
+            && node.attrs.is_empty()
+            && matches!(
+                node.op.as_str(),
+                "Identity" | "Neg" | "Abs" | "Add" | "Sub" | "Mul" | "Relu"
+            ))
+        .then(|| (node.op.clone(), node.inputs.clone()))
+    })
+}
+fn memo_metadata_charge(key: &PredicateKey) -> Result<usize> {
+    key.1.iter().try_fold(add(256, key.0.len())?, |sum, id| {
+        add(sum, add(64, id.len())?)
+    })
+}
+
 fn compile(
     m: &Model,
     inherited: &Scope,
@@ -345,6 +375,7 @@ fn compile(
     initial_cost.check(region)?;
     let mut p = Plan {
         scope: inherited.clone(),
+        inherited_names: inherited.meta.keys().cloned().collect(),
         own_constants: BTreeMap::new(),
         steps: vec![],
         outputs: vec![],
@@ -531,6 +562,22 @@ fn compile(
                     } else {
                         None
                     };
+                    let memo = if opt.enabled {
+                        memo_key(n, &meta)
+                    } else {
+                        None
+                    };
+                    if let Some(ref key) = memo {
+                        // Conservative metadata allowance for local and
+                        // copied/merged fact entries across one region nesting.
+                        let bytes = memo_metadata_charge(key)?
+                            .checked_mul(region.max_depth + 2)
+                            .ok_or_else(|| invalid("regional fact metadata overflow"))?;
+                        p.cost = p.cost.plus(Cost {
+                            bytes,
+                            ..Cost::default()
+                        })?;
+                    }
                     if let Some(key) = key {
                         if feeds.is_empty() {
                             // Native evaluation of a proven-total scalar
@@ -569,6 +616,7 @@ fn compile(
                                 plan: Arc::new(plan),
                                 feeds,
                                 output: n.output.clone(),
+                                memo,
                             });
                             predicates.insert(key, n.output.clone());
                         }
@@ -578,6 +626,7 @@ fn compile(
                             plan: Arc::new(plan),
                             feeds,
                             output: n.output.clone(),
+                            memo,
                         });
                     }
                 }
@@ -632,13 +681,70 @@ fn put(store: &mut Store, id: String, value: Arc<BinaryLiteral>, plan: &Plan) ->
     }
     Ok(())
 }
+#[derive(Clone, Copy)]
+enum FactOrigin {
+    Local,
+    Dominating,
+    Branch,
+}
+#[derive(Clone)]
+struct Fact {
+    value: Arc<BinaryLiteral>,
+    origin: FactOrigin,
+}
+type Facts = BTreeMap<PredicateKey, Fact>;
+struct RegionOutcome {
+    outputs: Store,
+    facts: Facts,
+}
+/// Only value numbers composed entirely of dominating immutable captures
+/// cross lexical scopes. Branch-local names (even identical names in sibling
+/// branches) and loop-iteration parameters cannot leak.
+fn in_scope(plan: &Plan, key: &PredicateKey) -> bool {
+    key.1.iter().all(|id| plan.inherited_names.contains(id))
+}
+fn inherited_facts(plan: &Plan, facts: &Facts) -> Facts {
+    facts
+        .iter()
+        .filter(|(key, _)| in_scope(plan, key))
+        .map(|(key, f)| {
+            (
+                key.clone(),
+                Fact {
+                    value: f.value.clone(),
+                    origin: FactOrigin::Dominating,
+                },
+            )
+        })
+        .collect()
+}
+fn receive_branch_facts(parent: &mut Facts, branch: Facts, trace: &mut RegionTrace) -> Result<()> {
+    for (key, fact) in branch {
+        if let Some(previous) = parent.get(&key) {
+            if previous.value != fact.value {
+                return Err(invalid("native immutable expression fact changed"));
+            }
+        } else {
+            parent.insert(
+                key,
+                Fact {
+                    value: fact.value,
+                    origin: FactOrigin::Branch,
+                },
+            );
+            trace.branch_value_exports = checked_u64(trace.branch_value_exports, 1)?;
+        }
+    }
+    Ok(())
+}
 fn execute(
     plan: &Plan,
     mut store: Store,
     l: &Limits,
     r: &RegionLimits,
     trace: &mut RegionTrace,
-) -> Result<Store> {
+    mut facts: Facts,
+) -> Result<RegionOutcome> {
     for (id, v) in &plan.own_constants {
         put(&mut store, id.clone(), v.clone(), plan)?;
     }
@@ -648,7 +754,21 @@ fn execute(
                 plan: native,
                 feeds,
                 output,
+                memo,
             } => {
+                // PRE is path-sensitive: a selected branch may make an
+                // expression available, whereas the other path may not.
+                // On a missing fact the original stage still runs HERE.
+                if let Some(fact) = memo.as_ref().and_then(|key| facts.get(key)) {
+                    let counter = match fact.origin {
+                        FactOrigin::Local => &mut trace.local_expression_reuses,
+                        FactOrigin::Dominating => &mut trace.dominating_expression_reuses,
+                        FactOrigin::Branch => &mut trace.branch_expression_reuses,
+                    };
+                    *counter = checked_u64(*counter, 1)?;
+                    put(&mut store, output.clone(), fact.value.clone(), plan)?;
+                    continue;
+                }
                 let input = feeds
                     .iter()
                     .map(|id| Ok((id.clone(), get(&store, id)?.clone())))
@@ -659,7 +779,17 @@ fn execute(
                     .ok_or_else(|| invalid("native stage missing output"))?;
                 trace.native_stages = checked_u64(trace.native_stages, 1)?;
                 trace.native_nodes = checked_u64(trace.native_nodes, native.order().len() as u64)?;
-                put(&mut store, output.clone(), Arc::new(v), plan)?;
+                let v = Arc::new(v);
+                if let Some(key) = memo {
+                    facts.insert(
+                        key.clone(),
+                        Fact {
+                            value: v.clone(),
+                            origin: FactOrigin::Local,
+                        },
+                    );
+                }
+                put(&mut store, output.clone(), v, plan)?;
             }
             Step::If {
                 cond,
@@ -674,10 +804,19 @@ fn execute(
                     trace.else_branches = checked_u64(trace.else_branches, 1)?;
                     otherwise
                 };
-                let mut result = execute(branch, store.clone(), l, r, trace)?;
+                let mut result = execute(
+                    branch,
+                    store.clone(),
+                    l,
+                    r,
+                    trace,
+                    inherited_facts(branch, &facts),
+                )?;
                 let v = result
+                    .outputs
                     .remove(&branch.outputs[0])
                     .ok_or_else(|| invalid("conditional branch missing output"))?;
+                receive_branch_facts(&mut facts, result.facts, trace)?;
                 put(&mut store, output.clone(), v, plan)?;
             }
             Step::KnownIf {
@@ -690,10 +829,19 @@ fn execute(
                 } else {
                     trace.else_branches = checked_u64(trace.else_branches, 1)?;
                 }
-                let mut result = execute(branch, store.clone(), l, r, trace)?;
+                let mut result = execute(
+                    branch,
+                    store.clone(),
+                    l,
+                    r,
+                    trace,
+                    inherited_facts(branch, &facts),
+                )?;
                 let value = result
+                    .outputs
                     .remove(&branch.outputs[0])
                     .ok_or_else(|| invalid("known branch missing output"))?;
+                receive_branch_facts(&mut facts, result.facts, trace)?;
                 put(&mut store, output.clone(), value, plan)?;
             }
             Step::Alias { source, output } => {
@@ -740,9 +888,11 @@ fn execute(
                         }),
                     );
                     state.insert(body_inputs[2].clone(), value);
-                    let mut result = execute(body, state, l, r, trace)?;
-                    active = condition(&result, &body.outputs[0])?;
+                    let mut result =
+                        execute(body, state, l, r, trace, inherited_facts(body, &facts))?;
+                    active = condition(&result.outputs, &body.outputs[0])?;
                     value = result
+                        .outputs
                         .remove(&body.outputs[1])
                         .ok_or_else(|| invalid("loop body missing carried output"))?;
                 }
@@ -753,7 +903,8 @@ fn execute(
             return Err(invalid("actual regional stage count limit"));
         }
     }
-    plan.outputs
+    let outputs = plan
+        .outputs
         .iter()
         .map(|id| {
             Ok((
@@ -764,7 +915,11 @@ fn execute(
                     .ok_or_else(|| invalid("region missing requested output"))?,
             ))
         })
-        .collect()
+        .collect::<Result<Store>>()?;
+    // The actual path, not union of branch possibilities: only evaluated
+    // values whose operands are all lexical captures may leave this region.
+    facts.retain(|key, _| in_scope(plan, key));
+    Ok(RegionOutcome { outputs, facts })
 }
 impl TypedControlModel {
     pub fn run_binary(&self, inputs: &BinaryTensorSet) -> Result<RegionReport> {
@@ -811,8 +966,16 @@ impl TypedControlModel {
             &mut optimization,
         )?;
         let mut trace = RegionTrace::default();
-        let values = execute(&p, store, &self.limits, &self.region, &mut trace)?;
+        let values = execute(
+            &p,
+            store,
+            &self.limits,
+            &self.region,
+            &mut trace,
+            Facts::new(),
+        )?;
         let outputs = values
+            .outputs
             .into_iter()
             .map(|(id, v)| (id, Arc::unwrap_or_clone(v)))
             .collect();

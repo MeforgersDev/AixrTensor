@@ -2,7 +2,9 @@
 //! the caller-owned output bytes; no dense intermediate or panel re-pack.
 //! Each output visits K strictly in ascending order across all panels.
 use super::resident::{check, mul, ResidentRhs, ResidentTileStats, Storage};
-use crate::{CpuError, ResolvedKernel, Result};
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use crate::ResolvedKernel;
+use crate::{CpuError, Result};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -172,6 +172,10 @@ aixr_async_status_t aixr_async_typed_vulkan_session_open(aixr_async_runtime_t ru
  * Existing typed submit/wait/take-result routes are reused unchanged. */
 aixr_async_status_t aixr_async_typed_vulkan_fence_session_open(aixr_async_runtime_t,size_t adapter_index,uint64_t max_resident_word_bytes,
     const uint8_t *graph,size_t graph_len,const aixr_async_typed_session_config_t*,const aixr_async_fence_config_t*,aixr_async_session_t*);
+/* Explicit bounded-window signed native fence session. Same ABI-v1 config
+ * and evidence layout. No fallback; issue-time native waits may be nonzero. */
+aixr_async_status_t aixr_async_typed_vulkan_fence_windowed_session_open(aixr_async_runtime_t,size_t adapter_index,uint64_t max_resident_word_bytes,
+    const uint8_t*,size_t,const aixr_async_typed_session_config_t*,const aixr_async_fence_config_t*,aixr_async_session_t*);
 aixr_async_status_t aixr_async_typed_result_native_fence_info(aixr_async_result_t,aixr_async_fence_info_t*);
 aixr_async_status_t aixr_async_typed_job_set_completion_callback(aixr_async_runtime_t,aixr_async_session_t,aixr_async_job_t,aixr_async_completion_fn,void *user);
 

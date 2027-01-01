@@ -1,0 +1,395 @@
+{
+  "scope": "Expanded source audit from W18, separate from frozen W15 150-row/1410-point catalog. These are comparable engineering capabilities, not total framework equivalence. Source inspection only; no competitor performance execution asserted. Each new row remains OPEN until actual native evidence and explicit acceptance. Existing catalog denominator and prior half milestone unchanged.",
+  "baseline_commit": "0be0825eabaac7ba0643b659b752cfea257c2274",
+  "pinned_sources": [
+    {
+      "repository": "jax-ml/jax",
+      "commit": "a910e9f3ebccc0e33b30e6c26f329f664b5b221f",
+      "license": "Apache-2.0",
+      "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "repository": "ml-explore/mlx",
+      "commit": "dc57a4699930bb992b7add01b652207a27971dea",
+      "license": "MIT",
+      "license_sha256": "ccfab7ccb2ea306f71531c8ca77bb55507606cd90768b1e32b8b52ab5b48cf01"
+    },
+    {
+      "repository": "tinygrad/tinygrad",
+      "commit": "53d86955bf2ba6817a24377a324af66d3ea4225e",
+      "license": "MIT",
+      "license_sha256": "00146150f1082f320d608ba481acc3fbfacf8a9914354c2c96b6f44719d5e977"
+    },
+    {
+      "repository": "vllm-project/vllm",
+      "commit": "3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373",
+      "license": "Apache-2.0",
+      "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "repository": "iree-org/iree",
+      "commit": "07c56e2c0c88bc93d6a7b182413cd7cb2501d98b",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "license_sha256": "579fa63489ca4714793e90fa778b320f84527d7ebee37f1798db487e80c13cc0"
+    },
+    {
+      "repository": "triton-lang/triton",
+      "commit": "8a02dd2bb279e456e8e9e451ce34f8ec9ea0cef0",
+      "license": "MIT (top-level license)",
+      "license_sha256": "92640fb97222fd0a698ff28ce0c3782c172623f8d6c609b557636a80f28fb946"
+    },
+    {
+      "repository": "google/tensorstore",
+      "commit": "d40d3996aba8e2d1e8235bc03e3b3a17ae7fa0f9",
+      "license": "Apache-2.0 (project sources; bundled components separately licensed)",
+      "license_sha256": "628786ec1554437a196542bac39a41bcd76c8a6752f0d9b45c4017555c1d6926"
+    }
+  ],
+  "rows": [
+    {
+      "id": "X01",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability": "Native graph-wide vectorizing transform (vmap) with mapped/unmapped axes and primitive batching rules",
+      "baseline_W18": "Existing ragged decoder and explicit batched matmul are operation-specific; no general axis transform found in graph compiler at W18.",
+      "acceptance": "Native rewrite of typed DAG with arbitrary in/out mapped axes, constants, broadcast, reduction, matmul, nesting and gradients; compare independent loop with exact supported math and allocation/dispatch; reject unsupported effect rules rather than loop silently.",
+      "references": [
+        {
+          "repo": "jax-ml/jax",
+          "commit": "a910e9f3ebccc0e33b30e6c26f329f664b5b221f",
+          "license": "Apache-2.0",
+          "path": "jax/_src/interpreters/batching.py",
+          "symbol": "BatchTrace.process_primitive, batch, _batch_inner",
+          "source_line": 250,
+          "sha256": "b79232617b906162d474daa1e44f5814f79cdde3b95d6faa6276b9d5cfeb55e8"
+        },
+        {
+          "repo": "ml-explore/mlx",
+          "commit": "dc57a4699930bb992b7add01b652207a27971dea",
+          "license": "MIT",
+          "path": "mlx/transforms.cpp",
+          "symbol": "vmap primitive transforms and output movement",
+          "source_line": 971,
+          "sha256": "7047b1a8e692b9dac694fe94171047d0f8e42d09e454443b09ba01af98bf4b51"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X02",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Registered custom differentiation and batching rules for user-defined native primitives",
+      "baseline_W18": "Native JVP/VJP graphs and formula derivatives exist, but no user-native primitive registration with independently verified derivative rules and invalidation.",
+      "acceptance": "Bounded typed primitive schema, immutable implementation ID, custom JVP/VJP and batch behavior, F64 finite differences, invalid shape/effect rejection and cache invalidation.",
+      "references": [
+        {
+          "repo": "jax-ml/jax",
+          "commit": "a910e9f3ebccc0e33b30e6c26f329f664b5b221f",
+          "license": "Apache-2.0",
+          "path": "jax/_src/custom_derivatives.py",
+          "symbol": "custom_jvp, custom_vjp",
+          "source_line": 88,
+          "sha256": "e086e45766466aed1d8cb437a71edf880e5a53cb3cb413ec60d22f52a35f1f9d"
+        },
+        {
+          "repo": "ml-explore/mlx",
+          "commit": "dc57a4699930bb992b7add01b652207a27971dea",
+          "license": "MIT",
+          "path": "mlx/transforms.cpp",
+          "symbol": "custom_vjp",
+          "source_line": 1196,
+          "sha256": "7047b1a8e692b9dac694fe94171047d0f8e42d09e454443b09ba01af98bf4b51"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X03",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Optional functional per-lane error values in transformed/batched graphs",
+      "baseline_W18": "Existing typed checked graph terminates on failure and exposes no partial result (GF04); no opt-in structured batched error-value transform.",
+      "acceptance": "Explicit separate error-value mode preserving default fail-fast; categorized lane index and source ID, divide/NaN/OOB and branch effects, independent oracle, no unreported errors.",
+      "references": [
+        {
+          "repo": "jax-ml/jax",
+          "commit": "a910e9f3ebccc0e33b30e6c26f329f664b5b221f",
+          "license": "Apache-2.0",
+          "path": "jax/_src/checkify.py",
+          "symbol": "checkify_jaxpr_flat",
+          "source_line": 365,
+          "sha256": "e21af953b270837180a6ca37454d263682ba6826c755683a479dbd5309048c66"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X04",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability": "Portable versioned compiled artifact with capability/signature/effect metadata and independent load validation",
+      "baseline_W18": "Native graph binary and in-memory TypedPlanCache exist; compiled artifact freshness, format and required-feature manifest not established.",
+      "acceptance": "Native serialized artifact with version, canonical graph and constant hashes, declared required dtype/device/layout, bounded loader and no trust of external compiled pointers; fresh-process compile/load output parity, malformed/corrupt/capability/version rejects.",
+      "references": [
+        {
+          "repo": "jax-ml/jax",
+          "commit": "a910e9f3ebccc0e33b30e6c26f329f664b5b221f",
+          "license": "Apache-2.0",
+          "path": "jax/_src/export/_export.py",
+          "symbol": "Exported.serialize, deserialize",
+          "source_line": 298,
+          "sha256": "c969f5b0931e8b6acf1164f5cf6a4d09cce8d6ca8ede686c15f78afc56628b69"
+        },
+        {
+          "repo": "iree-org/iree",
+          "commit": "07c56e2c0c88bc93d6a7b182413cd7cb2501d98b",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "path": "runtime/src/iree/vm/bytecode/module.c",
+          "symbol": "iree_vm_bytecode_module_query_required_features",
+          "source_line": 1046,
+          "sha256": "ec0a17cdc8381972526d96e51455aae40495179d3b854c1e83f820262dd4a40b"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X05",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Native recorded command replay with late-bound tensor bindings",
+      "baseline_W18": "Existing Runtime validated persistent sessions and native fence events; Vulkan path creates dispatch command state on issue. Reusable native recorded command buffer with strict late-binding ownership not established.",
+      "acceptance": "Record compatible native graph once, replay multiple same-signature input bindings using real driver command objects; exact compare to ordinary dispatch, count recording/submission, stale handle and in-flight reuse rejection, no CPU fallback.",
+      "references": [
+        {
+          "repo": "iree-org/iree",
+          "commit": "07c56e2c0c88bc93d6a7b182413cd7cb2501d98b",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "path": "runtime/src/iree/hal/command_buffer.h",
+          "symbol": "iree_hal_command_buffer_mode_bits_t, iree_hal_command_buffer_dispatch",
+          "source_line": 33,
+          "sha256": "809f9bad3783b7efefccd2d281098d43454fee58502e4c0a60b70405f5c895d4"
+        },
+        {
+          "repo": "tinygrad/tinygrad",
+          "commit": "53d86955bf2ba6817a24377a324af66d3ea4225e",
+          "license": "MIT",
+          "path": "tinygrad/engine/jit.py",
+          "symbol": "_TinyJit.__call__, jit_save, jit_load",
+          "source_line": 109,
+          "sha256": "97ee5449002a66940cc9cc8a491e33328a9e1e977e28922c063d065df2ad1663"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X06",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Persistent measured tuning-result cache with implementation+device+environment invalidation",
+      "baseline_W18": "Native CPU prepared cache/autotuning and measured profiles exist; not verified persistent cross-process tuning cache with exact implementation/driver/config identity and mutation replay.",
+      "acceptance": "Actual benchmark candidates correctness-gated, repeated measurements; atomic SHA-keyed disk cache; stale hardware/driver/shape/config invalidation and corrupt cache rejection; restore mutable inputs before each candidate and compare side effects.",
+      "references": [
+        {
+          "repo": "triton-lang/triton",
+          "commit": "8a02dd2bb279e456e8e9e451ce34f8ec9ea0cef0",
+          "license": "MIT (top-level license)",
+          "path": "python/triton/runtime/autotuner.py",
+          "symbol": "Autotuner.check_disk_cache, prune_configs",
+          "source_line": 190,
+          "sha256": "5346a348a028594453835507358c808fa372d7dc8e43de3bd455a373dd4986af"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X07",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Native dynamic kernel specialization lifecycle and content-addressed executable reuse",
+      "baseline_W18": "Embedded GPU shaders and typed plan cache exist; no general native generated-kernel artifact lifecycle with compiler/build identity; TG12/GF14 covers initial lowering, this row separately tests persistent executable lifecycle.",
+      "acceptance": "Generate actual native SPIR-V for a bounded typed op family, validate artifact and attach exact backend requirements, reuse across process or reject stale binary; measured compile vs warm load, dispatch parity.",
+      "references": [
+        {
+          "repo": "triton-lang/triton",
+          "commit": "8a02dd2bb279e456e8e9e451ce34f8ec9ea0cef0",
+          "license": "MIT (top-level license)",
+          "path": "python/triton/runtime/jit.py",
+          "symbol": "JITFunction._do_compile, compute_cache_key",
+          "source_line": 910,
+          "sha256": "8905d42512a4f2e0ba0fd0bc6b871e1f516b14a9eba971e258a6068202a18626"
+        },
+        {
+          "repo": "iree-org/iree",
+          "commit": "07c56e2c0c88bc93d6a7b182413cd7cb2501d98b",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "path": "runtime/src/iree/hal/executable_cache.h",
+          "symbol": "iree_hal_executable_cache_prepare_executable",
+          "source_line": 200,
+          "sha256": "b59323b3697a09133be908656638d4c14210135250ae004345bced8d1ef5c259"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X08",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Native operation-level device timestamp/correlation profiling",
+      "baseline_W18": "Existing trace counters and wall-clock measurements; Vulkan backend explicitly distinguishes wall time from GPU timestamp and no query-pool profiler found.",
+      "acceptance": "Actual Vulkan timestamp query capability/granularity, bounded per-dispatch IDs, completion-safe query reuse, monotonic/wrap-safe device durations and host correlation with provenance; unsupported hardware explicit, no simulated timestamp.",
+      "references": [
+        {
+          "repo": "iree-org/iree",
+          "commit": "07c56e2c0c88bc93d6a7b182413cd7cb2501d98b",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "path": "runtime/src/iree/hal/command_buffer.h",
+          "symbol": "retained dispatch/profile metadata and command buffer profile ID",
+          "source_line": 76,
+          "sha256": "809f9bad3783b7efefccd2d281098d43454fee58502e4c0a60b70405f5c895d4"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X09",
+      "priority": "P0",
+      "relative_effort_points": 20,
+      "capability": "Continuous native ragged batching including chunked prefill and mixed decode",
+      "baseline_W18": "Text Scheduler::tick performs at most one token/session and reserves full context; compact decoder append_batch is an independent real ragged native path, not an end-to-end continuous scheduler.",
+      "acceptance": "Real FIFO/priority fair scheduler selects bounded tokens across arrivals, ragged native append_batch each tick, mixed chunked prefill and decode, per-request state/cancel/stream, exact solo token/logit parity and actual projection/latency/memory measurements.",
+      "references": [
+        {
+          "repo": "vllm-project/vllm",
+          "commit": "3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373",
+          "license": "Apache-2.0",
+          "path": "vllm/v1/core/sched/scheduler.py",
+          "symbol": "Scheduler.schedule",
+          "source_line": 804,
+          "sha256": "5e4f5a97e7066df17d6147b85f963f171aa37b7d7fe6e8e0cb09fb07e809d6b7"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X10",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Pressure-aware request preemption, resume and actual KV pool admission",
+      "baseline_W18": "CPU page prefix reuse and bounded cooperative scheduler exist, but conservative full-context reservation and no scheduler-integrated dynamic KV preemption/recompute.",
+      "acceptance": "Native page pressure admission and explicit preempt/recompute/resume preserving sampler and generated sequence identity; deterministic fairness, timeout and cancellation; actual live cache/eviction bytes, independent no-preempt parity.",
+      "references": [
+        {
+          "repo": "vllm-project/vllm",
+          "commit": "3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373",
+          "license": "Apache-2.0",
+          "path": "vllm/v1/core/sched/scheduler.py",
+          "symbol": "Scheduler._preempt_request",
+          "source_line": 2102,
+          "sha256": "5e4f5a97e7066df17d6147b85f963f171aa37b7d7fe6e8e0cb09fb07e809d6b7"
+        },
+        {
+          "repo": "vllm-project/vllm",
+          "commit": "3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373",
+          "license": "Apache-2.0",
+          "path": "vllm/v1/core/kv_cache_manager.py",
+          "symbol": "KVCacheManager.allocate_slots, free",
+          "source_line": 597,
+          "sha256": "997d5a024d7ccdca834ce3e6693405fcf3f8bf641023c24f7fd2d210eb91998c"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X11",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "capability": "Partially materialized prefix cache blocks and eviction policy observability",
+      "baseline_W18": "W17 immutable full page prefix RAM/disk cache plus refcounts; partial-tail reuse and preemption-aware cache watermarks and lifecycle events not established.",
+      "acceptance": "Native bounded partial-tail identity, mutation/COW and cache invalidation, eviction priorities/watermark under pressure; exact solo output, no stale alias, actual bytes/tokens/corruption/reuse and event provenance.",
+      "references": [
+        {
+          "repo": "vllm-project/vllm",
+          "commit": "3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373",
+          "license": "Apache-2.0",
+          "path": "vllm/v1/core/block_pool.py",
+          "symbol": "cache_partial_block, get_new_blocks, free_blocks",
+          "source_line": 421,
+          "sha256": "cdee06bbc79f6bf66c7d6a86053963f961eb10e41d88d4dc0eeaed5a63d47d62"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X12",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "capability": "Chunked out-of-core multidimensional array storage with index-space transforms",
+      "baseline_W18": "Native spill/recompute and mapped model weights exist; no general rank-aware chunked tensor datastore with selective bounded read/write.",
+      "acceptance": "Native independently addressable chunks for real on-disk typed arrays, checked signed/strided index transforms, partial read/write across edge chunks, bounded I/O and cancellation, compare dense oracle and physical bytes; no remote backend implied.",
+      "references": [
+        {
+          "repo": "google/tensorstore",
+          "commit": "d40d3996aba8e2d1e8235bc03e3b3a17ae7fa0f9",
+          "license": "Apache-2.0 (project sources; bundled components separately licensed)",
+          "path": "tensorstore/driver/driver.h",
+          "symbol": "Driver::Read, Driver::Write",
+          "source_line": 189,
+          "sha256": "634373f3c7756312a2163aa81aafa04c2704d5e1c931dbb50f1ec0de9ba71276"
+        },
+        {
+          "repo": "google/tensorstore",
+          "commit": "d40d3996aba8e2d1e8235bc03e3b3a17ae7fa0f9",
+          "license": "Apache-2.0 (project sources; bundled components separately licensed)",
+          "path": "tensorstore/index_space/index_transform.h",
+          "symbol": "ComposeTransforms",
+          "source_line": 98,
+          "sha256": "4afaab98c3e97a8f0e3c9c9a8d859f6f93b6ad92fe8d2bd9f8665b5d10fbb59b"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X13",
+      "priority": "P2",
+      "relative_effort_points": 20,
+      "capability": "Transactional multi-chunk storage commit/abort with generation conflict checks",
+      "baseline_W18": "Atomic individual spill/checkpoint files exist; multi-chunk snapshot transaction and conflicting writer recovery not established.",
+      "acceptance": "Native multi-chunk generation manifest, staged immutable new files, durable atomic publication where supported, competing writer conflict and fault injection, exact old/new snapshot consistency, crash recovery specification and bounded cleanup.",
+      "references": [
+        {
+          "repo": "google/tensorstore",
+          "commit": "d40d3996aba8e2d1e8235bc03e3b3a17ae7fa0f9",
+          "license": "Apache-2.0 (project sources; bundled components separately licensed)",
+          "path": "tensorstore/transaction.h",
+          "symbol": "Transaction::Abort, CommitAsync",
+          "source_line": 218,
+          "sha256": "2b5b1caa31ed4ca78949654a1179390ad39ac920b618cffd17a68a708fe79cc4"
+        }
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "X14",
+      "priority": "P2",
+      "relative_effort_points": 8,
+      "capability": "Resizable sparse chunk metadata and bounded storage statistics",
+      "baseline_W18": "No general chunked datastore yet; distinct from fixed model mmap and CPU spill.",
+      "acceptance": "After X12/13, native resize shape and chunk eviction/growth with explicit fill, snapshot readers retained, actual storage-byte accounting and malformed range limits; independent dense oracle.",
+      "references": [
+        {
+          "repo": "google/tensorstore",
+          "commit": "d40d3996aba8e2d1e8235bc03e3b3a17ae7fa0f9",
+          "license": "Apache-2.0 (project sources; bundled components separately licensed)",
+          "path": "tensorstore/driver/driver.h",
+          "symbol": "Driver::ResolveBounds, Resize, GetStorageStatisticsRequest",
+          "source_line": 213,
+          "sha256": "634373f3c7756312a2163aa81aafa04c2704d5e1c931dbb50f1ec0de9ba71276"
+        }
+      ],
+      "status": "OPEN"
+    }
+  ],
+  "extended_rows": 14,
+  "extended_relative_effort_points": 208
+}

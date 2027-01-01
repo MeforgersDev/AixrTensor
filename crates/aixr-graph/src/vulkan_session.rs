@@ -663,6 +663,29 @@ impl VulkanGraphSession {
             .map_err(|e| E::Unsupported(e.to_string()))
     }
 
+    pub fn validate_typed_native_fence_windowed(
+        &self,
+        graph: &aixr_typed_graph::ValidatedGraph,
+        max_resident_bytes: u64,
+        limits: aixr_vulkan::AsyncLimits,
+    ) -> Result<u64> {
+        let inner = self.lock()?;
+        if let Some(reason) = &inner.terminal_reason {
+            return Err(E::Execution {
+                node: "Vulkan session terminal".into(),
+                detail: reason.clone(),
+            });
+        }
+        aixr_typed_graph::validate_vulkan_fence_windowed(
+            graph,
+            &inner.backend,
+            max_resident_bytes,
+            limits,
+        )
+        .map(|p| p.peak_tensor_payload_bytes)
+        .map_err(|e| E::Unsupported(e.to_string()))
+    }
+
     /// Execute strict integer/Boolean tensors in the same serialized logical
     /// context and physical memory ledger used for floating graphs. The
     /// backend and its native storage cannot escape this lock. Cancellation
@@ -684,7 +707,29 @@ impl VulkanGraphSession {
         cancel: &aixr_typed_graph::CancellationToken,
         limits: aixr_vulkan::AsyncLimits,
     ) -> Result<(u64, aixr_typed_graph::TypedVulkanReport)> {
-        self.run_typed_mode(graph, external, max_resident_bytes, cancel, Some(limits))
+        self.run_typed_mode(
+            graph,
+            external,
+            max_resident_bytes,
+            cancel,
+            Some((limits, false)),
+        )
+    }
+    pub fn run_typed_native_fence_windowed(
+        &self,
+        graph: &aixr_typed_graph::ValidatedGraph,
+        external: &aixr_typed_graph::TensorSet,
+        max_resident_bytes: u64,
+        cancel: &aixr_typed_graph::CancellationToken,
+        limits: aixr_vulkan::AsyncLimits,
+    ) -> Result<(u64, aixr_typed_graph::TypedVulkanReport)> {
+        self.run_typed_mode(
+            graph,
+            external,
+            max_resident_bytes,
+            cancel,
+            Some((limits, true)),
+        )
     }
     fn run_typed_mode(
         &self,
@@ -692,7 +737,7 @@ impl VulkanGraphSession {
         external: &aixr_typed_graph::TensorSet,
         max_resident_bytes: u64,
         cancel: &aixr_typed_graph::CancellationToken,
-        native_fence: Option<aixr_vulkan::AsyncLimits>,
+        native_fence: Option<(aixr_vulkan::AsyncLimits, bool)>,
     ) -> Result<(u64, aixr_typed_graph::TypedVulkanReport)> {
         let mut inner = self.lock()?;
         if let Some(reason) = &inner.terminal_reason {
@@ -718,7 +763,15 @@ impl VulkanGraphSession {
             .ok_or_else(|| E::Limit("session job sequence overflow".into()))?;
         let id = inner.jobs_started;
         let result = match native_fence {
-            Some(limits) => aixr_typed_graph::execute_vulkan_fence(
+            Some((limits, true)) => aixr_typed_graph::execute_vulkan_fence_windowed(
+                graph,
+                external,
+                &inner.backend,
+                max_resident_bytes,
+                limits,
+                cancel,
+            ),
+            Some((limits, false)) => aixr_typed_graph::execute_vulkan_fence(
                 graph,
                 external,
                 &inner.backend,

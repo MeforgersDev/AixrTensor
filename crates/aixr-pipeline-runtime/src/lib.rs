@@ -1109,3 +1109,7 @@ pub fn reference(p: &Pipeline, x: &TensorSet, l: &PipelineLimits) -> Result<Tens
 }
 pub mod asynchronous;
 pub mod partition;
+
+pub mod owned_layout;
+pub mod typed_provider;
+pub mod vmap;

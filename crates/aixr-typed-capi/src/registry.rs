@@ -4,6 +4,9 @@ use std::{
     sync::{Mutex, MutexGuard, OnceLock},
 };
 const MAX_CONTEXTS: usize = 8;
+const TOKEN_NAMESPACE: u64 = 0xA102_0000_0000_0000;
+const TOKEN_LOCAL_BITS: u32 = 24;
+const TOKEN_LOCAL_MASK: u64 = (1 << TOKEN_LOCAL_BITS) - 1;
 const MAX_HANDLES: usize = 4096;
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 #[repr(C)]
@@ -62,12 +65,12 @@ impl Registry {
         if self.contexts.len() >= MAX_CONTEXTS {
             return Err(limit());
         }
-        // Upper 32 bits identify scope; lower 32 bits zero mark context.
-        // Never recycle; bound issuance to u32::MAX contexts/lifetime.
-        if self.ids > u32::MAX as u64 {
+        // 16 namespace bits, 24 scope bits; lower 24 bits zero mark context.
+        // Never recycle; bound issuance to 16,777,215 contexts/lifetime.
+        if self.ids > TOKEN_LOCAL_MASK {
             return Err(limit());
         }
-        let id = self.ids << 32;
+        let id = TOKEN_NAMESPACE | (self.ids << TOKEN_LOCAL_BITS);
         self.ids += 1;
         self.contexts.insert(
             id,
@@ -97,7 +100,7 @@ impl Scope {
     pub fn reserve(&self, n: usize) -> Result<()> {
         if self.values.len() >= MAX_HANDLES
             || self.used.checked_add(n).is_none_or(|v| v > self.limit)
-            || self.ids > u32::MAX as u64
+            || self.ids > TOKEN_LOCAL_MASK
         {
             return Err(limit());
         }
@@ -124,5 +127,31 @@ impl Scope {
             logical_bytes: self.used,
             limit_bytes: self.limit,
         }
+    }
+}
+
+#[cfg(test)]
+mod namespace_boundary_tests {
+    use super::*;
+    #[test]
+    fn final_scope_and_value_generations_do_not_cross_namespace() {
+        let mut registry = Registry {
+            contexts: HashMap::new(),
+            ids: TOKEN_LOCAL_MASK,
+        };
+        let c = registry.open(4096).unwrap();
+        assert_eq!(
+            c.token,
+            TOKEN_NAMESPACE | (TOKEN_LOCAL_MASK << TOKEN_LOCAL_BITS)
+        );
+        let scope = registry.scope(c).unwrap();
+        scope.ids = TOKEN_LOCAL_MASK;
+        let value = Value::I32(aixr_integer::I32Tensor::from_vec(vec![17], &[]).unwrap());
+        let token = scope.insert(c, value.clone()).unwrap();
+        assert_eq!(token.token, TOKEN_NAMESPACE | 0x0000_FFFF_FFFF_FFFF);
+        scope.release(token).unwrap();
+        assert!(scope.insert(c, value).is_err());
+        registry.close(c).unwrap();
+        assert!(registry.open(4096).is_err());
     }
 }

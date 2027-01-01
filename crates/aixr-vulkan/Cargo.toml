@@ -8,5 +8,6 @@ license.workspace = true
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
 aixr-quant = { path = "../aixr-quant" }
 aixr-precision = { path = "../aixr-precision" }
+aixr-gguf = { path = "../aixr-gguf" }
 
 aixr-core = { path = "../aixr-core" }

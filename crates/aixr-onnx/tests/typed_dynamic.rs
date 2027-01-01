@@ -1912,3 +1912,594 @@ fn regional_pruning_preserves_checked_effect_and_eager_select_difference() {
         assert!(eager.run_binary(&input).is_err());
     }
 }
+
+// Runtime PRE with immutable lexical availability and true data-dependent
+// join paths. The same native stage can be available on only one path;
+// the other still computes it after the join. No operation is hoisted.
+fn partial_region_fixture(dt: i64, side_effect: bool) -> Enc {
+    let d = [D::N(8)];
+    let mut then = vec![
+        node("Add", &["X", "Y"], "then_add", vec![]),
+        node("Sub", &["X", "Y"], "then_sub", vec![]),
+        node("Mul", &["then_add", "then_sub"], "then_out", vec![]),
+        value(12, "then_out", dt, &d),
+    ];
+    if side_effect {
+        then.insert(
+            2,
+            node("Gather", &["X", "IX"], "guarded", vec![attr("axis", 0)]),
+        );
+    }
+    let otherwise = vec![
+        node("Sub", &["X", "Y"], "else_sub", vec![]),
+        node("Mul", &["X", "Y"], "else_out", vec![]),
+        value(12, "else_out", dt, &d),
+    ];
+    // A second If intentionally shares sibling-local identifiers with
+    // unequal values. Neither sibling-local expression may escape.
+    let local_then = vec![
+        node("Add", &["X", "Y"], "temp", vec![]),
+        node("Neg", &["temp"], "local", vec![]),
+        value(12, "local", dt, &d),
+    ];
+    let local_else = vec![
+        node("Sub", &["X", "Y"], "temp", vec![]),
+        node("Neg", &["temp"], "local", vec![]),
+        value(12, "local", dt, &d),
+    ];
+    model(vec![
+        value(11, "X", dt, &d),
+        value(11, "Y", dt, &d),
+        value(11, "C", 9, &[]),
+        value(11, "D", 9, &[]),
+        value(11, "IX", 7, &[D::N(1)]),
+        node("Sub", &["X", "Y"], "dom", vec![]),
+        node(
+            "If",
+            &["C"],
+            "choice",
+            vec![
+                graph_attr("then_branch", then),
+                graph_attr("else_branch", otherwise),
+            ],
+        ),
+        node("Add", &["X", "Y"], "join", vec![]),
+        node(
+            "If",
+            &["D"],
+            "local_choice",
+            vec![
+                graph_attr("then_branch", local_then),
+                graph_attr("else_branch", local_else),
+            ],
+        ),
+        // Operand ordering and exact floating roundings are observable.
+        node("Sub", &["join", "dom"], "ordered", vec![]),
+        value(12, "dom", dt, &d),
+        value(12, "choice", dt, &d),
+        value(12, "join", dt, &d),
+        value(12, "local_choice", dt, &d),
+        value(12, "ordered", dt, &d),
+    ])
+}
+
+fn native_float_literal(dt: tg::DType, vals: &[f64]) -> tg::BinaryLiteral {
+    let bytes = match dt {
+        tg::DType::F32 => vals
+            .iter()
+            .flat_map(|x| (*x as f32).to_le_bytes())
+            .collect(),
+        tg::DType::F64 => vals.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        _ => unreachable!(),
+    };
+    tg::BinaryLiteral {
+        dtype: dt,
+        shape: vec![vals.len()],
+        bytes,
+    }
+}
+
+#[test]
+fn regional_data_dependent_partial_redundancy_and_exact_float_order() {
+    let limits = tg::Limits::default();
+    let ort = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    let mut values = 0usize;
+    let mut matched = 0usize;
+    let mut before = 0u64;
+    let mut after = 0u64;
+    for (dt, onnx_dt) in [(tg::DType::F32, 1), (tg::DType::F64, 11)] {
+        let bytes = partial_region_fixture(onnx_dt, true);
+        let control = aixr_onnx::import_control(&bytes, &limits, Default::default()).unwrap();
+        let narrow = |x: f64| {
+            if dt == tg::DType::F32 {
+                x as f32 as f64
+            } else {
+                x
+            }
+        };
+        for seed in 0..12 {
+            let mut x = vec![0.0, -0.0, 1e16, -1e16, 0.5, -3.25, 4.0, 5.0];
+            let mut y = vec![-0.0, -0.0, -1e16, 1e16, -0.5, 7.25, -2.0, -8.0];
+            x[6] += 0.25 * seed as f64;
+            y[7] -= 0.125 * seed as f64;
+            for c in [false, true] {
+                for d in [false, true] {
+                    let feeds = tg::BinaryTensorSet::from([
+                        ("X".into(), native_float_literal(dt, &x)),
+                        ("Y".into(), native_float_literal(dt, &y)),
+                        (
+                            "C".into(),
+                            tensor_nums(tg::DType::Bool, vec![], &[i64::from(c)]),
+                        ),
+                        (
+                            "D".into(),
+                            tensor_nums(tg::DType::Bool, vec![], &[i64::from(d)]),
+                        ),
+                        ("IX".into(), tensor_nums(tg::DType::I64, vec![1], &[0])),
+                    ]);
+                    let original = control.run_binary_unoptimized(&feeds).unwrap();
+                    let optimized = control.run_binary(&feeds).unwrap();
+                    assert_eq!(original.outputs, optimized.outputs);
+                    assert_eq!(original.trace.then_branches, optimized.trace.then_branches);
+                    assert_eq!(original.trace.else_branches, optimized.trace.else_branches);
+                    assert_eq!(optimized.trace.dominating_expression_reuses, 2);
+                    assert_eq!(optimized.trace.branch_expression_reuses, u64::from(c));
+                    // The then path exposes Add(X,Y); the else path does not.
+                    assert_eq!(
+                        original.trace.native_stages - optimized.trace.native_stages,
+                        2 + u64::from(c)
+                    );
+                    let (mut dom, mut choice, mut join, mut local, mut order) =
+                        (vec![], vec![], vec![], vec![], vec![]);
+                    for (&a, &b) in x.iter().zip(&y) {
+                        let a = narrow(a);
+                        let b = narrow(b);
+                        let p = narrow(a - b);
+                        let q = narrow(a + b);
+                        dom.push(p);
+                        join.push(q);
+                        choice.push(if c { narrow(q * p) } else { narrow(a * b) });
+                        local.push(narrow(-(if d { q } else { p })));
+                        order.push(narrow(q - p));
+                    }
+                    for (id, want) in [
+                        ("dom", &dom),
+                        ("choice", &choice),
+                        ("join", &join),
+                        ("local_choice", &local),
+                        ("ordered", &order),
+                    ] {
+                        assert_eq!(optimized.outputs[id], native_float_literal(dt, want));
+                        values += want.len();
+                    }
+                    before += original.trace.native_stages;
+                    after += optimized.trace.native_stages;
+                    if let Some(ref driver) = ort {
+                        assert_eq!(reference_case(driver, &bytes, &feeds), optimized.outputs);
+                        matched += 1;
+                    }
+                    if !d {
+                        // Hidden checked gather must run only if then is
+                        // selected; it cannot be PRE'd or hoisted.
+                        let mut broken = feeds.clone();
+                        broken.insert("IX".into(), tensor_nums(tg::DType::I64, vec![1], &[99]));
+                        if c {
+                            assert!(control.run_binary(&broken).is_err());
+                            assert!(control.run_binary_unoptimized(&broken).is_err());
+                        } else {
+                            assert_eq!(
+                                control.run_binary(&broken).unwrap().outputs,
+                                control.run_binary_unoptimized(&broken).unwrap().outputs
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(values, 3840);
+    assert!(after < before);
+    eprintln!("path-sensitive regional PRE: {values} exact scalars, stages {before}->{after}, {matched} actual ORT files");
+}
+
+#[test]
+fn regional_pre_never_reuses_iteration_local_carried_state() {
+    let d = [D::N(2)];
+    let body = vec![
+        value(11, "it", 7, &[]),
+        value(11, "go", 9, &[]),
+        value(11, "carried", 1, &d),
+        node("Add", &["carried", "Y"], "first", vec![]),
+        node("Add", &["carried", "Y"], "again", vec![]),
+        node("Add", &["first", "again"], "next", vec![]),
+        node("Identity", &["go"], "continue", vec![]),
+        value(12, "continue", 9, &[]),
+        value(12, "next", 1, &d),
+    ];
+    let bytes = model(vec![
+        value(11, "X", 1, &d),
+        value(11, "Y", 1, &d),
+        value(11, "TRIP", 7, &[]),
+        initializer("ACTIVE", 9, &[], vec![1]),
+        node(
+            "Loop",
+            &["TRIP", "ACTIVE", "X"],
+            "result",
+            vec![graph_attr("body", body)],
+        ),
+        value(12, "result", 1, &d),
+    ]);
+    let model = aixr_onnx::import_control(
+        &bytes,
+        &Default::default(),
+        aixr_onnx::RegionLimits {
+            max_loop_iterations: 8,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ort = std::env::var("AIXR_TYPED_DYNAMIC_ORT").ok();
+    for trip in 0..=8 {
+        let input = tg::BinaryTensorSet::from([
+            ("X".into(), native_float_literal(tg::DType::F32, &[1., -3.])),
+            (
+                "Y".into(),
+                native_float_literal(tg::DType::F32, &[0.25, 1.5]),
+            ),
+            ("TRIP".into(), tensor_nums(tg::DType::I64, vec![], &[trip])),
+        ]);
+        let a = model.run_binary_unoptimized(&input).unwrap();
+        let b = model.run_binary(&input).unwrap();
+        assert_eq!(a.outputs, b.outputs);
+        assert_eq!(b.trace.local_expression_reuses, trip as u64);
+        let mut v = [1f32, -3f32];
+        for _ in 0..trip {
+            for (z, y) in v.iter_mut().zip([0.25f32, 1.5]) {
+                let q = *z + y;
+                *z = q + q;
+            }
+        }
+        assert_eq!(
+            b.outputs["result"],
+            native_float_literal(tg::DType::F32, &v.map(f64::from))
+        );
+        assert_eq!(a.trace.native_stages - b.trace.native_stages, trip as u64);
+        if let Some(ref driver) = ort {
+            assert_eq!(reference_case(driver, &bytes, &input), b.outputs);
+        }
+    }
+}
+
+#[cfg(feature = "vulkan-coverage")]
+mod typed_gpu_coverage {
+    use super::*;
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    use serde_json::json;
+
+    fn literal(dt: tg::DType, shape: &[usize], v: &[i64]) -> tg::Literal {
+        let data = match dt {
+            tg::DType::I32 => tg::Data::I32(v.iter().map(|&x| x as i32).collect()),
+            tg::DType::I64 => tg::Data::I64(v.to_vec()),
+            tg::DType::U8 => tg::Data::U8(v.iter().map(|&x| x as u8).collect()),
+            tg::DType::Bool => tg::Data::Bool(v.iter().map(|&x| x != 0).collect()),
+            tg::DType::F32 => tg::Data::F32(
+                v.iter()
+                    .map(|&x| tg::FloatScalar::Number(x as f64))
+                    .collect(),
+            ),
+            tg::DType::F64 => tg::Data::F64(
+                v.iter()
+                    .map(|&x| tg::FloatScalar::Number(x as f64))
+                    .collect(),
+            ),
+        };
+        tg::Literal {
+            shape: shape.to_vec(),
+            data,
+        }
+    }
+    fn binary(v: &tg::Literal) -> tg::BinaryLiteral {
+        let bytes = match &v.data {
+            tg::Data::I32(a) => a.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            tg::Data::I64(a) => a.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            tg::Data::U8(a) => a.clone(),
+            tg::Data::Bool(a) => a.iter().map(|&x| u8::from(x)).collect(),
+            tg::Data::F32(a) => a
+                .iter()
+                .flat_map(|x| (x.value() as f32).to_le_bytes())
+                .collect(),
+            tg::Data::F64(a) => a.iter().flat_map(|x| x.value().to_le_bytes()).collect(),
+        };
+        tg::BinaryLiteral {
+            shape: v.shape.clone(),
+            dtype: v.data.dtype(),
+            bytes,
+        }
+    }
+    fn narrowed(dt: tg::DType, x: i128) -> i64 {
+        match dt {
+            tg::DType::I32 => x as i32 as i64,
+            tg::DType::I64 => x as i64,
+            tg::DType::U8 => x as u8 as i64,
+            _ => x as i64,
+        }
+    }
+    fn operator_fixture(
+        dt: tg::DType,
+        op: &str,
+        shape: &[usize],
+        rhs_shape: Option<&[usize]>,
+        result_dt: tg::DType,
+        out_shape: &[usize],
+        attr_fields: Vec<Enc>,
+    ) -> Enc {
+        let ds = shape.iter().map(|&n| D::N(n as i64)).collect::<Vec<_>>();
+        let os = out_shape
+            .iter()
+            .map(|&n| D::N(n as i64))
+            .collect::<Vec<_>>();
+        let mut fields = vec![value(11, "A", onnx_type(dt), &ds)];
+        let mut inputs = vec!["A"];
+        if let Some(b) = rhs_shape {
+            let b = b.iter().map(|&n| D::N(n as i64)).collect::<Vec<_>>();
+            fields.push(value(11, "B", onnx_type(dt), &b));
+            inputs.push("B");
+        }
+        if op == "ReduceSum" {
+            fields.push(initializer("axes", 7, &[1], b64(&[1])));
+            inputs.push("axes");
+        }
+        fields.push(node(op, &inputs, "Y", attr_fields));
+        fields.push(value(12, "Y", onnx_type(result_dt), &os));
+        model(fields)
+    }
+    #[test]
+    #[ignore = "requires actual software Vulkan and pinned ONNX Runtime C runner"]
+    fn systematic_same_file_typed_gpu_cpu_ort_coverage() {
+        let info = enumerate_devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.kind == AdapterKind::SoftwareCpu)
+            .expect("software Vulkan required");
+        let gpu = VulkanBackend::new_expected_uuid(info.index, info.uuid, AdapterPolicy::AnyVulkan)
+            .unwrap();
+        let driver =
+            std::env::var("AIXR_TYPED_DYNAMIC_ORT").expect("actual pinned ORT C runner required");
+        let limits = tg::Limits::default();
+        let mut rows = Vec::new();
+        let mut exact = 0usize;
+        for dt in [
+            tg::DType::I32,
+            tg::DType::I64,
+            tg::DType::U8,
+            tg::DType::Bool,
+            tg::DType::F32,
+            tg::DType::F64,
+        ] {
+            let ops: &[&str] = match dt {
+                tg::DType::I32 | tg::DType::I64 => &[
+                    "Add",
+                    "Sub",
+                    "Mul",
+                    "Div",
+                    "Neg",
+                    "Abs",
+                    "Equal",
+                    "Greater",
+                    "ReduceSum",
+                    "ReduceMin",
+                    "ReduceMax",
+                    "MatMul",
+                ],
+                tg::DType::U8 => &["Equal", "Greater", "ReduceMin", "ReduceMax"],
+                tg::DType::Bool => &["And", "Or", "Xor", "Not", "Equal"],
+                tg::DType::F32 | tg::DType::F64 => &["Add", "Mul", "Neg"],
+            };
+            for shape in [[2, 3], [3, 7], [1, 17]] {
+                let (m, k) = (shape[0], shape[1]);
+                let a = (0..m * k)
+                    .map(|i| {
+                        let v = (i as i64 * 17 % 19) - 9;
+                        match dt {
+                            tg::DType::I64 => 9_007_199_254_740_993 + v,
+                            tg::DType::U8 => v + 16,
+                            tg::DType::Bool => i64::from(i % 2 == 0),
+                            _ => v,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                for &op in ops {
+                    let mat = op == "MatMul";
+                    let reduction = op.starts_with("Reduce");
+                    let unary = matches!(op, "Neg" | "Abs" | "Not");
+                    let bshape = if mat { vec![k, 4] } else { vec![k] };
+                    let b = (0..bshape.iter().product::<usize>())
+                        .map(|i| {
+                            let v = [-3, -2, 1, 2, 3][i % 5];
+                            match dt {
+                                tg::DType::U8 => i as i64 % 13 + 5,
+                                tg::DType::Bool => i64::from(i % 3 == 0),
+                                _ => v,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let result_dt = if matches!(op, "Equal" | "Greater") {
+                        tg::DType::Bool
+                    } else {
+                        dt
+                    };
+                    let result_shape = if mat {
+                        vec![m, 4]
+                    } else if reduction {
+                        vec![m]
+                    } else {
+                        shape.to_vec()
+                    };
+                    let attrs = if reduction && op != "ReduceSum" {
+                        vec![attrs("axes", &[1]), attr("keepdims", 0)]
+                    } else if reduction {
+                        vec![attr("keepdims", 0)]
+                    } else {
+                        vec![]
+                    };
+                    let fixture = operator_fixture(
+                        dt,
+                        op,
+                        &shape,
+                        (!unary && !reduction).then_some(bshape.as_slice()),
+                        result_dt,
+                        &result_shape,
+                        attrs,
+                    );
+                    let mut input = tg::TensorSet::from([("A".into(), literal(dt, &shape, &a))]);
+                    if !unary && !reduction {
+                        input.insert("B".into(), literal(dt, &bshape, &b));
+                    }
+                    let binaries = input
+                        .iter()
+                        .map(|(id, v)| (id.clone(), binary(v)))
+                        .collect::<tg::BinaryTensorSet>();
+                    let expected = if mat {
+                        (0..m)
+                            .flat_map(|row| {
+                                (0..4)
+                                    .map(|col| {
+                                        narrowed(
+                                            dt,
+                                            (0..k)
+                                                .map(|i| {
+                                                    i128::from(a[row * k + i])
+                                                        * i128::from(b[i * 4 + col])
+                                                })
+                                                .sum::<i128>(),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                    } else if reduction {
+                        a.chunks_exact(k)
+                            .map(|x| match op {
+                                "ReduceSum" => {
+                                    narrowed(dt, x.iter().map(|&v| i128::from(v)).sum::<i128>())
+                                }
+                                "ReduceMin" => *x.iter().min().unwrap(),
+                                _ => *x.iter().max().unwrap(),
+                            })
+                            .collect()
+                    } else {
+                        a.iter()
+                            .enumerate()
+                            .map(|(i, &x)| {
+                                let y = b[i % k];
+                                let x = i128::from(x);
+                                let y = i128::from(y);
+                                narrowed(
+                                    result_dt,
+                                    match op {
+                                        "Add" => x + y,
+                                        "Sub" => x - y,
+                                        "Mul" => x * y,
+                                        "Div" => x / y,
+                                        "Neg" => -x,
+                                        "Abs" => x.abs(),
+                                        "Equal" => i128::from(x == y),
+                                        "Greater" => i128::from(x > y),
+                                        "And" => i128::from(x != 0 && y != 0),
+                                        "Or" => i128::from(x != 0 || y != 0),
+                                        "Xor" => i128::from((x != 0) ^ (y != 0)),
+                                        "Not" => i128::from(x == 0),
+                                        _ => unreachable!(),
+                                    },
+                                )
+                            })
+                            .collect()
+                    };
+                    let want = if dt.is_float() {
+                        // Exact native sign of zero is observable for Neg and
+                        // multiplication. Do not use the integer oracle to
+                        // manufacture +0 for a floating operation.
+                        let v = a
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &x)| {
+                                let x = x as f64;
+                                let y = b[i % k] as f64;
+                                match op {
+                                    "Add" => x + y,
+                                    "Mul" => x * y,
+                                    "Neg" => -x,
+                                    _ => unreachable!(),
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        let mut lit = native_float_literal(dt, &v);
+                        lit.shape = result_shape.clone();
+                        lit
+                    } else {
+                        tensor_nums(result_dt, result_shape.clone(), &expected)
+                    };
+                    let model = import_typed(&fixture, &limits).unwrap();
+                    let graph = model.specialize(&input, &BTreeMap::new()).unwrap();
+                    let cpu = tg::execute_binary(&graph, &binaries, &limits).unwrap();
+                    assert_eq!(cpu["Y"], want, "CPU independent oracle {dt:?} {op}");
+                    let ort = reference_case(&driver, &fixture, &binaries);
+                    assert_eq!(ort["Y"], want, "ORT independent oracle {dt:?} {op}");
+                    let before = gpu.stats();
+                    let result = tg::execute_vulkan(&graph, &input, &limits, &gpu, 1 << 20);
+                    if dt.is_float() {
+                        assert!(
+                            result.is_err(),
+                            "unsupported Float arithmetic was not rejected"
+                        );
+                        let after = gpu.stats();
+                        assert_eq!(before.dispatches, after.dispatches);
+                        assert_eq!(before.tensor_upload_bytes, after.tensor_upload_bytes);
+                        rows.push(json!({"dtype":dt,"operation":op,"shape":shape,"native":"unsupported_before_traffic","reference":"actual_ORT_1.22_pass","expected_scalars":expected.len()}));
+                    } else {
+                        let actual = result.unwrap();
+                        assert!(!actual.fallback_used);
+                        assert_eq!(
+                            binary(&actual.outputs["Y"]),
+                            want,
+                            "GPU independent oracle {dt:?} {op}"
+                        );
+                        assert!(actual.stats.dispatches > 0);
+                        exact += expected.len();
+                        rows.push(json!({"dtype":dt,"operation":op,"shape":shape,"native":"software_vulkan_pass","reference":"actual_ORT_1.22_pass","exact_scalars":expected.len(),"native_dispatches":actual.stats.dispatches,"upload_bytes":actual.stats.tensor_upload_bytes,"download_bytes":actual.stats.download_bytes}));
+                    }
+                }
+            }
+        }
+        // Checked invalid input distinct from the valid wrapping fixtures.
+        let graph:tg::Graph=serde_json::from_value(json!({"version":1,"inputs":[
+            {"id":"A","shape":[2],"dtype":"i32"},{"id":"B","shape":[2],"dtype":"i32"}],
+            "nodes":[{"id":"Y","inputs":["A","B"],"op":{"kind":"integer_binary","op":"add","overflow":"checked"}}],
+            "outputs":["Y"]})).unwrap();
+        let input = tg::TensorSet::from([
+            (
+                "A".into(),
+                literal(tg::DType::I32, &[2], &[i32::MAX as i64, 1]),
+            ),
+            ("B".into(), literal(tg::DType::I32, &[2], &[1, 2])),
+        ]);
+        assert!(tg::execute(&graph, &input, &limits).is_err());
+        assert!(tg::execute_vulkan(&graph, &input, &limits, &gpu, 1 << 20).is_err());
+        let pass = rows
+            .iter()
+            .filter(|r| r["native"] == "software_vulkan_pass")
+            .count();
+        let rejects = rows
+            .iter()
+            .filter(|r| r["native"] == "unsupported_before_traffic")
+            .count();
+        assert!(pass > 90 && rejects == 18);
+        let report = json!({"adapter_name":info.name,"adapter_kind":format!("{:?}",info.kind),"uuid":info.uuid,"driver_version":info.driver_version,"api_version":info.api_version,"shader_int64":info.shader_int64,
+            "physical_gpu":"NOT_RUN","external_reference":"actual ONNX Runtime 1.22.0 CPU / same serialized files","timing":"not compared: separate reference processes",
+            "software_passes":pass,"unsupported_before_traffic":rejects,"checked_overflow_reject":true,"exact_scalars":exact,"rows":rows});
+        println!("TYPED_GPU_COVERAGE {}", report);
+        if let Ok(path) = std::env::var("AIXR_TYPED_COVERAGE_REPORT") {
+            std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+        }
+    }
+}

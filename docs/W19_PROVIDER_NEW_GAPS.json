@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "baseline": "0be0825eabaac7ba0643b659b752cfea257c2274",
+  "scope": "Additional source-inspected capability gaps beyond the frozen W15 acceptance catalog; distinct residual requirements, not a retroactive denominator change.",
+  "intensity_scale": {"S": 1, "M": 3, "L": 8, "XL": 20},
+  "rows": [
+    {
+      "id": "PVD01",
+      "capability": "Native versioned dynamically registered execution provider ABI",
+      "source": {"repo": "microsoft/onnxruntime", "commit": "f217402897f40ebba457e2421bc0a4702771968e", "path": "include/onnxruntime/core/session/onnxruntime_c_api.h", "functions": ["RegisterExecutionProviderLibrary", "CreateEpFactories", "ReleaseEpFactory", "GetEpApi"], "license": "MIT"},
+      "baseline_and_gap": "W19 built-in CPU/Vulkan typed capability registry and shared plan cache use statically compiled providers. No versioned opt-in external native provider factory lifecycle; adding another provider still requires source integration. This extends G05/G27 rather than repeating their built-in provider tests.",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "acceptance": "An explicit trusted native plugin registration entry point negotiates ABI/table sizes, dtype/device/shape/layout/ownership capabilities and rejects incompatible or duplicate identities. A separately compiled test shared library implements actual bounded numeric kernels, native loader obtains and releases its factory without arbitrary automatic discovery, and cancellation/foreign handle/teardown/concurrent lease failures are exercised on Linux and Windows."
+    },
+    {
+      "id": "PVD02",
+      "capability": "Provider-preferred layout transformation and second capability pass",
+      "source": {"repo": "microsoft/onnxruntime", "commit": "f217402897f40ebba457e2421bc0a4702771968e", "path": "onnxruntime/core/framework/graph_partitioner.cc", "functions": ["GetCapabilityForEP", "get_capabilities", "GraphPartitioner::Partition"], "license": "MIT"},
+      "baseline_and_gap": "W19 validates and materializes external owned layout, then executes dense typed regions. ORT performs provider-specific NHWC transformation and re-queries capabilities for rewritten operators/fusions; Aixr has no global preferred-layout negotiation, no re-lowering after layout changes, and no quantified reorder profitability rule.",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "acceptance": "Registry exposes prefer/require/accept layouts; compiler rewrites a multi-op layout-sensitive graph to checked equivalent blocked/NHWC/NCHW regions, revalidates all rewritten ops and alias effects, preserves external shape/stride contracts, compares independent layout oracle and actual provider outcomes, measures explicit conversion bytes/dispatches against dense baseline, and rejects a provider/layout that cannot lower the rewritten graph."
+    },
+    {
+      "id": "PVD03",
+      "capability": "Portable versioned compiled executable artifact with relocation and validation",
+      "source": {"repo": "apache/tvm", "commit": "51f2ced92f55aff18992ccfbe8c76834e5c4aa4c", "path": "src/runtime/vm/executable.cc", "functions": ["VMExecutable::LoadFromBytes", "LoadHeader", "LoadGlobalSection", "LoadConstantSection", "LoadCodeSection", "VMLoadExecutable"], "license": "Apache-2.0"},
+      "baseline_and_gap": "Aixr's W19 typed provider cache retains validated in-memory region graphs; raw graph serialization is not native executable serialization. TVM loads sectioned executable state, function/global code, constants and optional memory scopes. No independently verified portable Aixr instruction/executable format or registered symbol relocation/compatibility checks.",
+      "priority": "P1",
+      "relative_effort_points": 20,
+      "acceptance": "Define bounded relocatable executable section format with explicit schema/endian/ABI and content checksums. Reconstruct only registered backend kernel symbols/capabilities, reject unsupported version/offset/checksum/unknown op/symbol/malformed graph before allocation, specialize for actual target identity rather than reusing stale device handles, and compare actual cached-vs-loaded native CPU and software Vulkan execution across separate processes with corruption fuzzing and measured cold/warm compile overhead."
+    },
+    {
+      "id": "PVD04",
+      "capability": "Non-blocking live device telemetry and explicit provider release/recreate lifecycle",
+      "source": {"repo": "tracel-ai/cubecl", "commit": "b0f5047569e3841fc28489df5a66d91e36b36e37", "path": "crates/cubecl-runtime/src/runtime.rs", "functions": ["Runtime::release", "Runtime::description", "Runtime::utilization", "Runtime::temperature", "Runtime::power", "Runtime::enumerate_devices_like"], "license": "MIT OR Apache-2.0"},
+      "baseline_and_gap": "Aixr enumerates adapter identity, driver-reported heaps and native execution counters. W19 keys plans by logical context identity. It has no unified bounded nonblocking physical telemetry stream or provider release/recreate API with generation invalidation. Distinct from G11 topology discovery and G20 measured compute profiles: actual utilization/temperature/power provenance and lifecycle.",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "acceptance": "Register capability-specific telemetry collectors that sample only actual exposed counters with provenance/timestamp/status (unsupported or unavailable explicitly), avoid waiting on active work, cap polling and resource use, test old-context rejection and immutable tensor lease lifetime on release/recreate, then separately qualify physical hardware readings without software or inferred temperature/power claims."
+    },
+    {
+      "id": "PVD05",
+      "capability": "Nested same-axis memory blocking and native quantized ancillary buffer sections",
+      "source": {"repo": "oneapi-src/oneDNN", "commit": "ff343c9b5ae692e7acae153328f74292cd8ecc4d", "path": "src/common/memory_desc_wrapper.hpp", "functions": ["memory_desc_wrapper::off_v", "additional_buffer_size", "additional_buffer_data_size", "size"], "license": "Apache-2.0"},
+      "baseline_and_gap": "W19 descriptor supports independently blocked axes with signed outer/inner strides, one inner level per axis; metadata gather expands arbitrary multi-axis mappings. oneDNN's off_v applies successive inner blocks (including repeated axis), padded_offsets, and formats with separate compensation buffers. No checked repeated-axis mixed-radix layout descriptor or owned quantized compensation section ABI. Distinguish from G01 bounded descriptor span/alias/materialization.",
+      "priority": "P1",
+      "relative_effort_points": 8,
+      "acceptance": "Checked nested per-axis mixed-radix address and exact min/max for nonmonotonic tails, explicit padded origins, strongly typed ancillary sections and compensation values with stride/quant metadata and checked non-overlap; independent exhaustive address/size oracle and actual native CPU and software Vulkan remapping plus native quantized computation using ancillary buffers. Reject noncanonical padding/overlap and unsupported backend without fallback."
+    }
+  ]
+}

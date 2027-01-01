@@ -4,8 +4,9 @@
 //! Only compatible memory types and accounting categories share a block.
 //! A range becomes free only after the last lease has been destroyed,
 //! including those retained by native async fences. Host staging blocks
-//! are separately mapped once and atom-isolated. No images, sparse memory,
-//! relocation or defragmentation are supported.
+//! are separately mapped once and atom-isolated. Mixed image bindings and
+//! quiescent owner relocation are separate opt-in resource APIs; raw leases
+//! from this allocator never move or change their physical bindings.
 use crate::{
     context::Context,
     ledger::{Category, Reservation},

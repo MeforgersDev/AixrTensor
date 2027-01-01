@@ -25,3 +25,5 @@ pub mod effect_ir;
 pub mod typed;
 pub mod typed_cache;
 pub mod typed_fusion;
+
+pub mod parameter_stage;

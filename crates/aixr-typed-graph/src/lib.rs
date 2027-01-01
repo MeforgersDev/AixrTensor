@@ -18,8 +18,9 @@ mod validate;
 mod vulkan;
 #[cfg(feature = "vulkan")]
 pub use native_fence::{
-    execute_vulkan_fence, validate_vulkan_fence, TypedFenceEvent, TypedFenceEvidence,
-    TypedFenceStatistics,
+    execute_vulkan_fence, execute_vulkan_fence_windowed, validate_vulkan_fence,
+    validate_vulkan_fence_windowed, TypedFenceEvent, TypedFenceEvidence, TypedFenceStatistics,
+    WindowedFencePlan,
 };
 mod work;
 pub use execute::{
@@ -51,3 +52,6 @@ pub type Result<T> = std::result::Result<T, GraphError>;
 fn bad(s: impl Into<String>) -> GraphError {
     GraphError(s.into())
 }
+
+#[cfg(feature = "vulkan")]
+pub mod resident;

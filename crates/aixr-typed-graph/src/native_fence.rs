@@ -12,7 +12,10 @@ use aixr_vulkan::{
     TypedReduction, TypedUnary, VulkanBackend,
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct TypedFenceStatistics {
@@ -63,6 +66,11 @@ pub struct TypedFenceEvent {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TypedFenceEvidence {
+    pub issue_mode: &'static str,
+    /// Derived tensor-payload lifetime bound for the explicit issue schedule.
+    /// Physical Vulkan allocation ledger and parameter/staging costs are
+    /// independent limits, not included here.
+    pub window_plan: Option<WindowedFencePlan>,
     pub submitted: TypedFenceStatistics,
     pub completed: TypedFenceStatistics,
     pub events: Vec<TypedFenceEvent>,
@@ -125,6 +133,16 @@ pub fn validate_vulkan_fence(
     max_resident_bytes: u64,
     limits: AsyncLimits,
 ) -> Result<u64> {
+    validate_fence_mode(g, gpu, max_resident_bytes, limits, false).map(|(n, _)| n)
+}
+
+fn validate_fence_mode(
+    g: &ValidatedGraph,
+    gpu: &VulkanBackend,
+    max_resident_bytes: u64,
+    limits: AsyncLimits,
+    windowed: bool,
+) -> Result<(u64, Option<WindowedFencePlan>)> {
     if limits.max_events == 0
         || limits.max_pending_submissions == 0
         || limits.max_pending_submissions > limits.max_events
@@ -190,7 +208,7 @@ pub fn validate_vulkan_fence(
             )
             .ok_or_else(|| bad("signed native readback bytes overflow"))?;
     }
-    if native > limits.max_pending_submissions {
+    if !windowed && native > limits.max_pending_submissions {
         return Err(bad("signed native graph pending command limit exceeded"));
     }
     if bytes > limits.max_retained_readback_bytes {
@@ -198,7 +216,169 @@ pub fn validate_vulkan_fence(
     }
     // Current synchronous preflight covers the same checked shapes, dtype,
     // descriptor and reduction/matmul work contracts. It does not execute.
-    crate::validate_vulkan(g, gpu, max_resident_bytes)
+    if windowed {
+        let cumulative = crate::validate_vulkan(g, gpu, u64::MAX)?;
+        let plan = windowed_plan(g, limits.max_pending_submissions, cumulative)?;
+        if plan.peak_tensor_payload_bytes > max_resident_bytes {
+            return Err(bad(
+                "typed native windowed tensor payload admission exceeded",
+            ));
+        }
+        Ok((plan.peak_tensor_payload_bytes, Some(plan)))
+    } else {
+        crate::validate_vulkan(g, gpu, max_resident_bytes).map(|n| (n, None))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowedFencePlan {
+    pub peak_tensor_payload_bytes: u64,
+    pub cumulative_tensor_payload_bytes: u64,
+    pub max_pending_submissions: usize,
+    /// At each listed issue ordinal, all previous submissions must be
+    /// observed and checked before the listed dead value leases retire.
+    /// Logical reshape/identity aliases share one backing root.
+    pub flush_before: BTreeMap<usize, Vec<String>>,
+}
+
+/// Strict full-graph preflight with a windowed tensor-payload lifetime bound,
+/// distinct from physical driver allocations, parameters and staging pools.
+pub fn validate_vulkan_fence_windowed(
+    g: &ValidatedGraph,
+    gpu: &VulkanBackend,
+    max_resident_bytes: u64,
+    limits: AsyncLimits,
+) -> Result<WindowedFencePlan> {
+    validate_fence_mode(g, gpu, max_resident_bytes, limits, true)?
+        .1
+        .ok_or_else(|| bad("windowed fence plan absent"))
+}
+
+#[derive(Clone, Copy)]
+struct WindowStep<'a> {
+    value: Option<&'a str>,
+    inputs: &'a [String],
+    alias: bool,
+    native: bool,
+}
+
+/// Build an explicit deterministic issue schedule from the validated
+/// topological graph. A window can retire a backing only after its last
+/// logical consumer issues AND all fences in the window complete. The
+/// resulting bound counts one payload per distinct live backing (including
+/// aliases) and includes births before deaths; never claims parameter or
+/// physical allocation bytes. Native metadata events remain bounded by
+/// max_events even when their data leases have retired.
+fn windowed_plan(g: &ValidatedGraph, cap: usize, cumulative: u64) -> Result<WindowedFencePlan> {
+    let graph = &g.graph;
+    let mut steps = Vec::new();
+    for input in &graph.inputs {
+        steps.push(WindowStep {
+            value: Some(&input.id),
+            inputs: &[],
+            alias: false,
+            native: g.values[&input.id].elements != 0,
+        });
+    }
+    for &index in g.order() {
+        let n = &graph.nodes[index];
+        let a = alias(&n.op, g.values[&n.inputs[0]].shape.len());
+        steps.push(WindowStep {
+            value: Some(&n.id),
+            inputs: &n.inputs,
+            alias: a,
+            native: !a && g.values[&n.id].elements != 0,
+        });
+    }
+    for output in &graph.outputs {
+        steps.push(WindowStep {
+            value: None,
+            inputs: std::slice::from_ref(output),
+            alias: false,
+            native: g.values[output].elements != 0,
+        });
+    }
+    let mut uses = BTreeMap::new();
+    for step in &steps {
+        for id in step.inputs {
+            *uses.entry(id.as_str()).or_insert(0usize) += 1;
+        }
+    }
+    let mut roots = BTreeMap::<&str, (&str, u64)>::new();
+    let mut live_roots = BTreeMap::<&str, usize>::new();
+    let mut dead = BTreeSet::<&str>::new();
+    let mut live = 0u64;
+    let mut peak = 0u64;
+    let mut pending = 0usize;
+    let mut flush_before = BTreeMap::new();
+    for (i, step) in steps.iter().enumerate() {
+        if pending >= cap {
+            let retire = std::mem::take(&mut dead).into_iter().collect::<Vec<_>>();
+            for id in &retire {
+                let (root, bytes) = roots.remove(id).ok_or_else(|| bad("window root absent"))?;
+                let count = live_roots
+                    .get_mut(root)
+                    .ok_or_else(|| bad("window live root absent"))?;
+                *count = count
+                    .checked_sub(1)
+                    .ok_or_else(|| bad("window live root underflow"))?;
+                if *count == 0 {
+                    live_roots.remove(root);
+                    live = live
+                        .checked_sub(bytes)
+                        .ok_or_else(|| bad("window live bytes underflow"))?;
+                }
+            }
+            flush_before.insert(i, retire.into_iter().map(str::to_owned).collect());
+            pending = 0;
+        }
+        if let Some(id) = step.value {
+            let (root, bytes) = if step.alias {
+                roots[step.inputs[0].as_str()]
+            } else {
+                let v = &g.values[id];
+                let size = u64::try_from(v.elements.max(1))
+                    .ok()
+                    .and_then(|n| n.checked_mul(v.dtype.bytes() as u64))
+                    .ok_or_else(|| bad("window backing size overflow"))?;
+                (id, size)
+            };
+            let count = live_roots.entry(root).or_default();
+            if *count == 0 {
+                live = live
+                    .checked_add(bytes)
+                    .ok_or_else(|| bad("window backing total overflow"))?;
+            }
+            *count += 1;
+            roots.insert(id, (root, bytes));
+            peak = peak.max(live);
+            if uses.get(id).copied().unwrap_or(0) == 0 {
+                dead.insert(id);
+            }
+        }
+        for input in step.inputs {
+            let id = input.as_str();
+            let count = uses
+                .get_mut(id)
+                .ok_or_else(|| bad("window use count absent"))?;
+            *count = count
+                .checked_sub(1)
+                .ok_or_else(|| bad("window use count underflow"))?;
+            if *count == 0 {
+                dead.insert(id);
+            }
+        }
+        pending += usize::from(step.native);
+    }
+    if uses.values().any(|&n| n != 0) {
+        return Err(bad("window issue did not consume all values"));
+    }
+    Ok(WindowedFencePlan {
+        peak_tensor_payload_bytes: peak,
+        cumulative_tensor_payload_bytes: cumulative,
+        max_pending_submissions: cap,
+        flush_before,
+    })
 }
 
 fn dispatch(
@@ -300,6 +480,34 @@ pub fn execute_vulkan_fence(
     limits: AsyncLimits,
     cancel: &CancellationToken,
 ) -> Result<TypedVulkanReport> {
+    execute_fence_mode(g, inputs, gpu, max_resident_bytes, limits, cancel, false)
+}
+
+/// Explicit bounded-window native signed DAG route. Each window's actual
+/// native completion is observed, checked and retired according to the
+/// prevalidated issue plan. Cancellation and any native checked error
+/// publish no partial outputs; pending resource leases drain on Drop.
+pub fn execute_vulkan_fence_windowed(
+    g: &ValidatedGraph,
+    inputs: &TensorSet,
+    gpu: &VulkanBackend,
+    max_resident_bytes: u64,
+    limits: AsyncLimits,
+    cancel: &CancellationToken,
+) -> Result<TypedVulkanReport> {
+    execute_fence_mode(g, inputs, gpu, max_resident_bytes, limits, cancel, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_fence_mode(
+    g: &ValidatedGraph,
+    inputs: &TensorSet,
+    gpu: &VulkanBackend,
+    max_resident_bytes: u64,
+    limits: AsyncLimits,
+    cancel: &CancellationToken,
+    windowed: bool,
+) -> Result<TypedVulkanReport> {
     let checkpoint = || {
         if cancel.is_cancelled() {
             Err(bad("typed signed fence job cancelled"))
@@ -309,14 +517,43 @@ pub fn execute_vulkan_fence(
     };
     crate::execute::validate_external(g, inputs, Some(cancel))?;
     checkpoint()?;
-    let admitted = validate_vulkan_fence(g, gpu, max_resident_bytes, limits)?;
+    let (admitted, plan) = validate_fence_mode(g, gpu, max_resident_bytes, limits, windowed)?;
     let before = gpu.stats();
     let mut q = vk(gpu.signed_fence_execution(limits))?;
     let graph = &g.graph;
     let mut values = BTreeMap::new();
     let mut metadata = Vec::new();
-    for input in &graph.inputs {
+    let mut ordinal = 0usize;
+    let window = |q: &mut SignedFenceExecution,
+                  values: &mut BTreeMap<&String, SignedFenceEvent>,
+                  ordinal: usize|
+     -> Result<()> {
         checkpoint()?;
+        if let Some(retire) = plan.as_ref().and_then(|p| p.flush_before.get(&ordinal)) {
+            // Observe the entire window; previously issued consumers retain
+            // their own dependent leases, and every checked result is known
+            // before a later window can execute.
+            while q.stats().unobserved_submissions != 0 {
+                checkpoint()?;
+                vk(q.observe_for_issue(Duration::from_millis(2)))?;
+            }
+            for id in retire {
+                let event = values
+                    .remove(id)
+                    .ok_or_else(|| bad("window retirement value absent"))?;
+                vk(q.retire_value(event))?;
+            }
+        }
+        if windowed && q.stats().unobserved_submissions >= limits.max_pending_submissions {
+            return Err(bad(
+                "window schedule differs from actual pending submissions",
+            ));
+        }
+        Ok(())
+    };
+    for input in &graph.inputs {
+        window(&mut q, &mut values, ordinal)?;
+        ordinal += 1;
         let data = input
             .constant
             .as_ref()
@@ -331,7 +568,8 @@ pub fn execute_vulkan_fence(
         metadata.push(("input", input.id.as_str(), "upload"));
     }
     for &i in g.order() {
-        checkpoint()?;
+        window(&mut q, &mut values, ordinal)?;
+        ordinal += 1;
         let n = &graph.nodes[i];
         let args: Vec<_> = n.inputs.iter().map(|id| values[id]).collect();
         let event = vk(dispatch(
@@ -346,7 +584,8 @@ pub fn execute_vulkan_fence(
     }
     let mut readbacks = BTreeMap::new();
     for o in &graph.outputs {
-        checkpoint()?;
+        window(&mut q, &mut values, ordinal)?;
+        ordinal += 1;
         let event = vk(q.download(values[o]))?;
         readbacks.insert(o, event);
         metadata.push(("output", o.as_str(), "download"));
@@ -390,6 +629,12 @@ pub fn execute_vulkan_fence(
         return Err(bad("native signed fence trace count mismatch"));
     }
     let evidence = TypedFenceEvidence {
+        issue_mode: if windowed {
+            "windowed"
+        } else {
+            "complete_without_waits"
+        },
+        window_plan: plan,
         submitted,
         completed: q.stats().into(),
         events: event_info

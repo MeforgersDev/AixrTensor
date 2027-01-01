@@ -11,3 +11,13 @@ aixr-gguf = { path = "../aixr-gguf" }
 aixr-precision = { path = "../aixr-precision" }
 aixr-gguf-matmul = { path = "../aixr-gguf-matmul" }
 sha2 = "0.10"
+aixr-vulkan = { path = "../aixr-vulkan", optional = true }
+aixr-training-runtime = { path = "../aixr-training-runtime", optional = true, features = ["vulkan-training"] }
+
+[features]
+vulkan-model = ["dep:aixr-vulkan"]
+vulkan-adapter-training = ["vulkan-model", "dep:aixr-training-runtime"]
+
+[[example]]
+name = "compare_vulkan_llama"
+required-features = ["vulkan-model"]

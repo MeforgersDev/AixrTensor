@@ -41,6 +41,7 @@ pub struct WeightReport {
     pub q4_matrices: usize,
     pub q8_matrices: usize,
     pub k_quantized_matrices: [usize; 6],
+    pub lowbit_matrices: [usize; 5],
 }
 pub(crate) struct Layer<'a> {
     pub attention_norm: Vec<f32>,
@@ -283,6 +284,7 @@ fn load_parsed<'a>(
         q4_matrices: 0,
         q8_matrices: 0,
         k_quantized_matrices: [0; 6],
+        lowbit_matrices: [0; 5],
     };
     let mut total = 0;
     let mut projection_terms = 0;
@@ -324,6 +326,11 @@ fn load_parsed<'a>(
                 Type::Q5K => report.k_quantized_matrices[3] += 1,
                 Type::Q6K => report.k_quantized_matrices[4] += 1,
                 Type::Q8K => report.k_quantized_matrices[5] += 1,
+                Type::Tq1_0 => report.lowbit_matrices[0] += 1,
+                Type::Tq2_0 => report.lowbit_matrices[1] += 1,
+                Type::Ptq1_0 => report.lowbit_matrices[2] += 1,
+                Type::Iq4Nl => report.lowbit_matrices[3] += 1,
+                Type::Iq4Xs => report.lowbit_matrices[4] += 1,
             }
         }
     }

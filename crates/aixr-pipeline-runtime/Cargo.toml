@@ -5,13 +5,18 @@ edition="2021"
 license="MIT"
 [dependencies]
 aixr-graph={path="../aixr-graph"}
+aixr-typed-graph={path="../aixr-typed-graph"}
 aixr-vulkan={path="../aixr-vulkan",optional=true}
 serde={version="1",features=["derive"]}
 serde_json="1"
 
 [features]
 default=[]
-vulkan=["aixr-graph/vulkan","dep:aixr-vulkan"]
+vulkan=["aixr-graph/vulkan","aixr-typed-graph/vulkan","dep:aixr-vulkan"]
 [[bin]]
 name="aixr-pipeline"
 path="src/main.rs"
+
+[[bin]]
+name="aixr-provider"
+path="src/provider_cli.rs"

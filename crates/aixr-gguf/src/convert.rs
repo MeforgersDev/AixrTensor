@@ -374,6 +374,11 @@ fn format_type(d: Type) -> Option<EncodeType> {
         Type::Q4K => EncodeType::Q4K,
         Type::Q5K => EncodeType::Q5K,
         Type::Q6K => EncodeType::Q6K,
+        Type::Tq1_0 => EncodeType::Tq1_0,
+        Type::Tq2_0 => EncodeType::Tq2_0,
+        Type::Ptq1_0 => EncodeType::Ptq1_0,
+        Type::Iq4Nl => EncodeType::Iq4Nl,
+        Type::Iq4Xs => EncodeType::Iq4Xs,
         Type::Q8K => return None,
     })
 }

@@ -24,6 +24,11 @@ impl Type {
             Self::Q6K => 14,
             Self::Q8K => 15,
             Self::Bf16 => 30,
+            Self::Tq1_0 => 34,
+            Self::Tq2_0 => 35,
+            Self::Ptq1_0 => 143,
+            Self::Iq4Nl => 20,
+            Self::Iq4Xs => 23,
         }
     }
 }

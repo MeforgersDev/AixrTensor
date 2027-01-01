@@ -11,10 +11,15 @@ mod buffer;
 mod event;
 mod pool;
 pub mod tier;
+pub mod virtual_block;
 pub use buffer::{Buffer, ReadView};
 pub use event::{EventId, EventInfo, EventReadLease};
 pub use pool::{AllocationId, BufferPool, PoolConfig, PoolLimits, PoolStats, Request, Reservation};
 use std::fmt;
+pub use virtual_block::{
+    VirtualBlock, VirtualConfig, VirtualError, VirtualFit, VirtualHandle, VirtualPlacement,
+    VirtualResult, VirtualStats,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

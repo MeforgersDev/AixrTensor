@@ -257,3 +257,54 @@ fn native_signed_tiled_matrix_and_axis_reduction_and_empty_identities() {
     }
     eprintln!("native signed matmul+reduction exact values={total}");
 }
+
+#[test]
+#[ignore = "requires actual software Vulkan native signed shaders"]
+fn open_window_observation_retire_preserves_inflight_leases_and_readback_seal() {
+    let gpu = gpu(true);
+    let limits = AsyncLimits {
+        max_events: 16,
+        max_pending_submissions: 2,
+        max_retained_readback_bytes: 1024,
+    };
+    let mut q = gpu.signed_fence_execution(limits).unwrap();
+    let a = q.upload(&V::I32(vec![7, -2, 11]), &[3]).unwrap();
+    assert!(matches!(q.retire_value(a), Err(Error::AsyncPending)));
+    let b = q.unary(U::Neg, P::Checked, a).unwrap();
+    assert!(
+        q.unary(U::Neg, P::Checked, b).is_err(),
+        "native pending cap required"
+    );
+    while q.stats().unobserved_submissions > 0 {
+        q.observe_for_issue(Duration::from_millis(20)).unwrap();
+    }
+    q.retire_value(a).unwrap();
+    assert!(q.retire_value(a).is_err());
+    assert!(q.unary(U::Neg, P::Checked, a).is_err());
+    let c = q.unary(U::Abs, P::Checked, b).unwrap();
+    // Even though b's own fence has completed, a later submitted consumer
+    // still pins the actual native backing after logical retirement.
+    q.retire_value(b).unwrap();
+    let out = q.download(c).unwrap();
+    assert!(
+        q.result(out).is_err(),
+        "open transaction publishes no ready output"
+    );
+    while q.stats().unobserved_submissions > 0 {
+        q.observe_for_issue(Duration::from_millis(20)).unwrap();
+    }
+    assert!(
+        q.result(out).is_err(),
+        "observed readback still private until seal"
+    );
+    let mut foreign = gpu.signed_fence_execution(limits).unwrap();
+    assert!(matches!(foreign.retire_value(c), Err(Error::ForeignEvent)));
+    q.retire_value(c).unwrap();
+    assert_eq!(q.events().len(), 4);
+    assert_eq!(q.stats().released_events, 3);
+    assert_eq!(wait(&mut q), S::Ready);
+    assert_eq!(q.result(out).unwrap(), &V::I32(vec![7, 2, 11]));
+    drop(foreign);
+    drop(q);
+    purge(&gpu);
+}

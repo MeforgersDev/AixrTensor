@@ -241,6 +241,19 @@ The bounded weighted engineering milestone exceeds half of the W15 open
 index (857/1,354); physical accelerator and full production qualification
 remain independent.
 
+## W19 native conformance
+
+W19 adds common typed CPU/Vulkan layout and provider regions, native
+windowed device execution, vmap and shared parameter preprocessing,
+native resource relocation/external memory, advanced model geometry and
+low-bit formats, resident Vulkan models and training, and official
+DLPack exchange with cross-ABI ownership. See
+[W19 milestone](docs/MILESTONE_19.md),
+[frozen acceptance record](docs/competitive-audit/qualification.json)
+and the [separate expanded source audit](docs/competitive-audit/expanded-qualification-w19.json).
+The original bounded weighted index is 1,116/1,354 (82.4%);
+physical hardware and broader competitor scope remain independent.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

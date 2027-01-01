@@ -1392,9 +1392,33 @@ impl Runtime {
             limits,
             config,
             max_resident_word_bytes,
-            Some(native_fence),
+            Some(crate::TypedFenceMode::Complete(native_fence)),
         )
     }
+
+    /// Explicit bounded-window signed native event DAG. All lowering is
+    /// checked before session admission; fence-complete dead backing leases
+    /// retire between windows. This route never silently falls back.
+    pub fn open_typed_session_native_fence_windowed(
+        &self,
+        device: DeviceId,
+        graph: &aixr_typed_graph::Graph,
+        limits: &aixr_typed_graph::Limits,
+        config: aixr_typed_graph::SessionConfig,
+        max_resident_word_bytes: u64,
+        native_fence: NativeFenceLimits,
+    ) -> Result<SessionId> {
+        native_fence.validate()?;
+        self.open_typed_session_mode(
+            device,
+            graph,
+            limits,
+            config,
+            max_resident_word_bytes,
+            Some(crate::TypedFenceMode::Windowed(native_fence)),
+        )
+    }
+
     fn open_typed_session_mode(
         &self,
         device: DeviceId,
@@ -1402,7 +1426,7 @@ impl Runtime {
         limits: &aixr_typed_graph::Limits,
         config: aixr_typed_graph::SessionConfig,
         max_resident_word_bytes: u64,
-        native_fence: Option<NativeFenceLimits>,
+        native_fence: Option<crate::TypedFenceMode>,
     ) -> Result<SessionId> {
         if device.runtime != self.id() {
             return Err(Error::ForeignHandle);

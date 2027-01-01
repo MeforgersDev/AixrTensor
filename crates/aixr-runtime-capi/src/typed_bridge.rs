@@ -97,11 +97,18 @@ impl Bridge {
         adapter_index: usize,
         max_resident_word_bytes: u64,
         limits: rt::NativeFenceLimits,
+        windowed: bool,
     ) -> Result<SessionId> {
         let device = self
             .runtime
             .find_device(&format!("vulkan:{adapter_index}"))?;
-        self.open_typed_device(graph, config, device, max_resident_word_bytes, Some(limits))
+        self.open_typed_device(
+            graph,
+            config,
+            device,
+            max_resident_word_bytes,
+            Some((limits, windowed)),
+        )
     }
     fn open_typed_device(
         &self,
@@ -109,7 +116,7 @@ impl Bridge {
         config: TypedSessionConfig,
         device: rt::DeviceId,
         max_resident_word_bytes: u64,
-        native_fence: Option<rt::NativeFenceLimits>,
+        native_fence: Option<(rt::NativeFenceLimits, bool)>,
     ) -> Result<SessionId> {
         let mut s = self.lock();
         if s.closed {
@@ -137,7 +144,15 @@ impl Bridge {
         let native_config = config.native(self.config)?;
         let id = SessionId { token: token(1)? };
         let native = match native_fence {
-            Some(c) => self.runtime.open_typed_session_native_fence(
+            Some((c, true)) => self.runtime.open_typed_session_native_fence_windowed(
+                device,
+                &graph,
+                &l,
+                native_config,
+                max_resident_word_bytes,
+                c,
+            )?,
+            Some((c, false)) => self.runtime.open_typed_session_native_fence(
                 device,
                 &graph,
                 &l,

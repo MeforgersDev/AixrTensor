@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x=64, local_size_y=1, local_size_z=1) in;
+// Only a validated native allocation address retained by the host command
+// owner reaches the push constants. No input descriptor is bound.
+layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer Source {
+    uint words[];
+};
+layout(push_constant, std430) uniform Parameters {
+    Source source;
+    uint count;
+    uint mask;
+} p;
+layout(set=0,binding=0,std430) writeonly buffer Destination { uint words[]; } dst;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if (i<p.count) dst.words[i]=p.source.words[i]^p.mask;
+}

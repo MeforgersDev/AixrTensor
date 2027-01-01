@@ -7,6 +7,9 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
+const TOKEN_NAMESPACE: u64 = 0xA104_0000_0000_0000;
+const TOKEN_LOCAL_BITS: u32 = 24;
+const TOKEN_LOCAL_MASK: u64 = (1 << TOKEN_LOCAL_BITS) - 1;
 macro_rules! token {
     ($t:ident) => {
         #[repr(C)]
@@ -110,11 +113,11 @@ impl Registry {
         if self.scopes.len() >= 8
             || budget == 0
             || budget > 256 * 1024 * 1024
-            || self.next > u32::MAX as u64
+            || self.next > TOKEN_LOCAL_MASK
         {
             return Err(limit());
         }
-        let id = self.next << 32;
+        let id = TOKEN_NAMESPACE | (self.next << TOKEN_LOCAL_BITS);
         self.next += 1;
         self.scopes.insert(
             id,
@@ -171,7 +174,7 @@ impl Scope {
             .checked_add(self.reserved)
             .and_then(|v| v.checked_add(n))
             .is_none_or(|v| v > self.budget)
-            || self.next > u32::MAX as u64
+            || self.next > TOKEN_LOCAL_MASK
         {
             return Err(limit());
         }
@@ -388,5 +391,29 @@ impl Drop for RunPermit {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod namespace_boundary_tests {
+    use super::*;
+    #[test]
+    fn final_scope_and_reserved_id_cannot_wrap() {
+        let mut registry = Registry {
+            scopes: HashMap::new(),
+            next: TOKEN_LOCAL_MASK,
+        };
+        let c = registry.open(4096).unwrap();
+        assert_eq!(
+            c.token,
+            TOKEN_NAMESPACE | (TOKEN_LOCAL_MASK << TOKEN_LOCAL_BITS)
+        );
+        let scope = registry.scope(c).unwrap();
+        scope.next = TOKEN_LOCAL_MASK;
+        scope.reserve(0).unwrap();
+        assert_eq!(scope.id(c), TOKEN_NAMESPACE | 0x0000_FFFF_FFFF_FFFF);
+        assert!(scope.reserve(0).is_err());
+        registry.close(c).unwrap();
+        assert!(registry.open(4096).is_err());
     }
 }

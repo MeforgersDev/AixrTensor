@@ -169,6 +169,8 @@ impl TextSampling {
         Ok(s)
     }
 }
+const TOKEN_NAMESPACE: u64 = 0xA107_0000_0000_0000;
+const TOKEN_LOCAL_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 struct Registry {
     next: u64,
     models: BTreeMap<u64, Worker>,
@@ -177,8 +179,11 @@ struct Registry {
 impl Registry {
     fn next(&mut self) -> Result<u64> {
         let id = self.next;
+        if id > TOKEN_LOCAL_MASK {
+            return Err(Code::Limit);
+        }
         self.next = self.next.checked_add(1).ok_or(Code::Limit)?;
-        Ok(id)
+        Ok(TOKEN_NAMESPACE | id)
     }
     fn model(&self, id: u64) -> Result<&Worker> {
         self.models
@@ -858,4 +863,19 @@ pub unsafe extern "C" fn aixr_text_session_start_tokens_advanced(
         r.sessions.insert(key, model);
         unsafe { write(out, key) }
     })
+}
+
+#[cfg(test)]
+mod namespace_boundary_tests {
+    use super::*;
+    #[test]
+    fn exhausted_text_generation_is_sticky() {
+        let mut registry = Registry {
+            next: TOKEN_LOCAL_MASK,
+            models: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+        };
+        assert_eq!(registry.next().unwrap(), TOKEN_NAMESPACE | TOKEN_LOCAL_MASK);
+        assert!(matches!(registry.next(), Err(Code::Limit)));
+    }
 }

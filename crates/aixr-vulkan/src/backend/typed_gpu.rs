@@ -317,6 +317,10 @@ impl GpuTypedTensor {
     pub fn allocation_bytes(&self) -> u64 {
         self.storage.allocation_bytes()
     }
+    /// True only when the two immutable native tensors retain the same actual device range lease.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.storage.allocation, &other.storage.allocation)
+    }
 }
 
 fn reserve<T>(n: usize) -> Result<Vec<T>> {

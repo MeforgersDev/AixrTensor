@@ -222,6 +222,64 @@ pub unsafe extern "C" fn aixr_async_typed_vulkan_fence_session_open(
     fence: *const FenceConfig,
     out: *mut SessionId,
 ) -> Status {
+    unsafe {
+        open_typed_fence_session(
+            runtime,
+            adapter_index,
+            max_resident_word_bytes,
+            graph,
+            graph_len,
+            config,
+            fence,
+            out,
+            false,
+        )
+    }
+}
+/// Explicit bounded-window signed native session. Completed dead value
+/// backing is retired between native windows; no fallback to CPU or the
+/// complete-issue API. The existing FenceInfo records actual issue waits
+/// and retirement with the same ABI-v1 layout.
+/// # Safety
+/// Both configs readable initialized current-version structures, graph
+/// initialized readable bytes, out writable/disjoint.
+#[no_mangle]
+pub unsafe extern "C" fn aixr_async_typed_vulkan_fence_windowed_session_open(
+    runtime: RuntimeId,
+    adapter_index: usize,
+    max_resident_word_bytes: u64,
+    graph: *const u8,
+    graph_len: usize,
+    config: *const crate::TypedSessionConfig,
+    fence: *const FenceConfig,
+    out: *mut SessionId,
+) -> Status {
+    unsafe {
+        open_typed_fence_session(
+            runtime,
+            adapter_index,
+            max_resident_word_bytes,
+            graph,
+            graph_len,
+            config,
+            fence,
+            out,
+            true,
+        )
+    }
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn open_typed_fence_session(
+    runtime: RuntimeId,
+    adapter_index: usize,
+    max_resident_word_bytes: u64,
+    graph: *const u8,
+    graph_len: usize,
+    config: *const crate::TypedSessionConfig,
+    fence: *const FenceConfig,
+    out: *mut SessionId,
+    windowed: bool,
+) -> Status {
     boundary(|| {
         validate(out.cast_const(), 1)?;
         if unsafe { read(config.cast::<usize>()) }? != size_of::<crate::TypedSessionConfig>()
@@ -239,7 +297,14 @@ pub unsafe extern "C" fn aixr_async_typed_vulkan_fence_session_open(
         let b = bridge::get(runtime)?;
         let id = unsafe {
             with_bytes(graph, graph_len, b.config().max_graph_bytes, |g| {
-                b.open_typed_vulkan_fence(g, config, adapter_index, max_resident_word_bytes, limits)
+                b.open_typed_vulkan_fence(
+                    g,
+                    config,
+                    adapter_index,
+                    max_resident_word_bytes,
+                    limits,
+                    windowed,
+                )
             })
         }?;
         unsafe { write(out, id) }

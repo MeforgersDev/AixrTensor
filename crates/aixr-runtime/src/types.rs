@@ -215,6 +215,14 @@ impl NativeFenceLimits {
         Ok(())
     }
 }
+/// Internal typed fence admission. Public complete and windowed routes
+/// remain distinct, preserving explicit rejection of an oversized complete DAG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypedFenceMode {
+    Complete(NativeFenceLimits),
+    Windowed(NativeFenceLimits),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeFenceCounters {
     pub submissions: u64,

@@ -326,3 +326,15 @@ native ASan and C ASan/UBSan execute actual wide and compact representations,
 ownership/extent checks and bounded malformed corpus; LSan and Windows
 native C execution are separate gates. Native Vulkan integer and sparse
 kernels execute on an actual software adapter, not physical GPU hardware.
+
+## W19: advanced native model, provider, lifetime and ABI evidence
+
+See [W19 milestone](MILESTONE_19.md) and per-path evidence for actual
+ORT provider/typed device/branch PRE, 4,928 actual advanced llama.cpp
+same-file logits, native GPU dense/decoded logical model comparison,
+118,784 exact new low-bit GGML decoded values, actual native driver
+resource experiments and eight compiled C ABI libraries. Separate
+packed activation precision differences, software adapter identity,
+finite differences, exact ownership and external source-only findings
+are retained. Physical GPU and actual Windows C qualification are not
+inferred from software or cross-target compilation.

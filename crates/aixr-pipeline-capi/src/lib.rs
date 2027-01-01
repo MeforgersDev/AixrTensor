@@ -97,18 +97,26 @@ fn ffi(f: impl FnOnce() -> Result<()>) -> i32 {
 fn mutex<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock().map_err(|_| internal("registry lock poisoned"))
 }
+const TOKEN_NAMESPACE: u64 = 0xA106_0000_0000_0000;
+const TOKEN_LOCAL_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 fn handle() -> Result<u64> {
+    handle_from(&NEXT)
+}
+fn handle_from(counter: &AtomicU64) -> Result<u64> {
     loop {
-        let x = NEXT.load(Ordering::Relaxed);
+        let x = counter.load(Ordering::Relaxed);
+        if x > TOKEN_LOCAL_MASK {
+            return Err(internal("opaque handle generation exhausted"));
+        }
         let n = x
             .checked_add(1)
             .ok_or_else(|| internal("opaque handle overflow"))?;
-        if NEXT
+        if counter
             .compare_exchange_weak(x, n, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
-            return Ok(x);
+            return Ok(TOKEN_NAMESPACE | x);
         }
     }
 }
@@ -879,4 +887,18 @@ pub unsafe extern "C" fn aixr_pipeline_purge_device_pool(
             )
         }
     })
+}
+
+#[cfg(test)]
+mod namespace_boundary_tests {
+    use super::*;
+    #[test]
+    fn final_pipeline_generation_never_wraps() {
+        let counter = AtomicU64::new(TOKEN_LOCAL_MASK);
+        assert_eq!(
+            handle_from(&counter).unwrap(),
+            TOKEN_NAMESPACE | TOKEN_LOCAL_MASK
+        );
+        assert!(handle_from(&counter).is_err());
+    }
 }

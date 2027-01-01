@@ -449,6 +449,18 @@ pub(crate) struct DeviceLease {
     generation: u64,
 }
 impl DeviceLease {
+    /// Special address/external allocations must never enter the ordinary
+    /// buffer cache. Their native lifetime still follows the shared lease.
+    pub(crate) fn uncached(allocation: Allocation) -> Self {
+        Self {
+            pool: Weak::new(),
+            entry: Some(Entry {
+                allocation,
+                kind: DeviceKind::Tensor,
+            }),
+            generation: 0,
+        }
+    }
     fn new(pool: &Arc<DevicePool>, entry: Entry, generation: u64) -> Self {
         Self {
             pool: Arc::downgrade(pool),

@@ -222,3 +222,22 @@ points. The half-index milestone (677) is exceeded by 180 points;
 acceptance index, not measured work-hours or a claim of competitor
 feature equivalence. Original catalog and acceptance criteria are unchanged.
 See [W18 native conformance](MILESTONE_18.md) and per-entry evidence.
+
+## W19 qualification and expanded source audit
+
+The frozen W15 [qualification record](competitive-audit/qualification.json)
+now records 115/131 baseline-open acceptance entries and 1,116/1,354
+relative points (82.4%). W19 closes 18 bounded entries / 259 points;
+16 entries / 238 points remain, predominantly physical/provider/ISA/ABI
+qualification and broader model/quant/tokenizer coverage. The original
+denominator remains unchanged.
+
+The [expanded source audit](competitive-audit/EXPANSION_W19.md) examines
+seven additional repositories (JAX, MLX, tinygrad, vLLM, IREE, Triton and
+TensorStore) and deeper source-backed scope from other reference projects.
+The [consolidated index](competitive-audit/expanded-qualification-w19.json)
+contains 41 distinct additional entries / 553 points after duplicate
+cross-linking. Three bounded entries / 26 points are already verified;
+38 entries / 527 points remain, including partial native vmap and
+compute profiling. These are engineering acceptance weights, not hours or
+an exhaustive competitor equivalence score. See [W19](MILESTONE_19.md).

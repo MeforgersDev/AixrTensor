@@ -11,6 +11,8 @@ use std::fmt;
 mod checkpoint;
 mod data;
 mod gradient;
+#[cfg(feature = "vulkan-training")]
+pub mod vulkan_training;
 
 pub use data::Dataset;
 pub use gradient::{BatchGradient, GradientStatistics};

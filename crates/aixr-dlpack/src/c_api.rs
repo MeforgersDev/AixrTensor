@@ -43,7 +43,7 @@ fn registry() -> &'static Mutex<Handles> {
     static REG: OnceLock<Mutex<Handles>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(Handles::default()))
 }
-fn insert(t: InteropTensor) -> Result<DlHandle> {
+pub(crate) fn insert(t: InteropTensor) -> Result<DlHandle> {
     let bytes = t.charge_bytes()?;
     let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
     if r.items.len() >= MAX_HANDLES || bytes > MAX_BYTES - r.logical_bytes {
@@ -70,7 +70,7 @@ fn insert(t: InteropTensor) -> Result<DlHandle> {
     r.logical_bytes += bytes;
     Ok(id)
 }
-fn tensor(id: DlHandle) -> Result<InteropTensor> {
+pub(crate) fn tensor(id: DlHandle) -> Result<InteropTensor> {
     registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -87,7 +87,7 @@ fn set(e: Option<Error>) {
         }
     });
 }
-fn boundary(f: impl FnOnce() -> Result<()>) -> Status {
+pub(crate) fn boundary(f: impl FnOnce() -> Result<()>) -> Status {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => {
             set(None);

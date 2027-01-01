@@ -7,7 +7,19 @@ use crate::{
     Error, Result,
 };
 use ash::vk;
+mod address_native;
 mod async_native;
+mod timestamp_native;
+pub use address_native::AddressXorKernel;
+pub use timestamp_native::{TimestampCapability, TimestampObservation};
+mod external_native;
+#[cfg(target_os = "linux")]
+pub use external_native::ExternalMemoryTicket;
+pub use external_native::{AddressableBuffer, NativeExternalReport, NativeMemoryCapabilities};
+mod resource_arena;
+pub use resource_arena::{ImageArenaInfo, ImageWords, NativeImageArena, ResourceRange};
+mod ggml_gpu;
+pub use ggml_gpu::{GgmlWorkLimit, GpuGgmlMatrix};
 mod sparse_gpu;
 mod typed_async_native;
 mod typed_gpu;

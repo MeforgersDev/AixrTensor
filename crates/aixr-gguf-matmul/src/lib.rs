@@ -1,6 +1,6 @@
 //! Direct borrowed compact GGUF weight matrix product. Native F32 activation,
 //! F32 accumulation in increasing inner-index order. No activation quantization.
-use aixr_gguf::{KBlock, TensorData, Type};
+use aixr_gguf::{KBlock, LowBitBlock, TensorData, Type};
 use aixr_precision::{Bf16, F16};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +127,16 @@ impl<'a> Matrix<'a> {
                     let view =
                         KBlock::new(dtype, block).map_err(|_| Error::InvalidPackedMetadata)?;
                     if !view.has_finite_scales() {
+                        return Err(Error::NonfiniteWeight);
+                    }
+                }
+                true
+            }
+            Type::Tq1_0 | Type::Tq2_0 | Type::Ptq1_0 | Type::Iq4Nl | Type::Iq4Xs => {
+                for block in bytes.chunks_exact(width) {
+                    let reader =
+                        LowBitBlock::new(dtype, block).map_err(|_| Error::InvalidPackedMetadata)?;
+                    if !reader.has_finite_scale() {
                         return Err(Error::NonfiniteWeight);
                     }
                 }
@@ -309,6 +319,14 @@ fn visit_row(dtype: Type, row: &[u8], mut visit: impl FnMut(usize, f32)) {
                 let view = KBlock::new(dtype, b).expect("validated matrix layout");
                 for (i, weight) in view.values().enumerate() {
                     visit(block * 256 + i, weight);
+                }
+            }
+        }
+        Type::Tq1_0 | Type::Tq2_0 | Type::Ptq1_0 | Type::Iq4Nl | Type::Iq4Xs => {
+            for (block, b) in row.chunks_exact(dtype.block().1).enumerate() {
+                let reader = LowBitBlock::new(dtype, b).expect("validated matrix");
+                for (i, w) in reader.values().enumerate() {
+                    visit(block * dtype.block().0 + i, w);
                 }
             }
         }

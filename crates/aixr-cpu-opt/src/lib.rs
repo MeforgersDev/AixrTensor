@@ -11,6 +11,7 @@ mod caps;
 mod error;
 mod gemm;
 mod host_primitive;
+mod isa_portfolio;
 mod layout;
 mod mixed_graph;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -38,6 +39,10 @@ pub use gemm::{
 pub use host_primitive::{
     NativeAlgorithm, NativeHostConfig, NativePrimitiveReport, PrimitiveCache, PrimitiveCacheStats,
     PrimitiveLease, PrimitiveShape, WorkerScratchSet,
+};
+pub use isa_portfolio::{
+    isa_gemm_f32, isa_gemm_f64, IsaCapabilities, IsaGemmLimits, IsaGemmOutcome, IsaGemmReport,
+    IsaGemmShape, IsaKernel,
 };
 pub use mixed_graph::{
     CompiledGraphExecution, GraphStorage, GraphValue, GraphWeight, LinearPostOp, MixedEvidence,

@@ -20,11 +20,16 @@ mod ledger;
 mod memory;
 mod pipeline;
 mod quantized;
+mod relocatable;
 mod spatial;
 mod staging_pool;
 mod suballocation;
 mod transfer;
 
+pub use backend::AddressXorKernel;
+#[cfg(target_os = "linux")]
+pub use backend::ExternalMemoryTicket;
+pub use backend::{AddressableBuffer, NativeExternalReport, NativeMemoryCapabilities};
 pub use backend::{
     AsyncEvent, AsyncEventInfo, AsyncEventKind, AsyncEventStatus, AsyncExecution, AsyncLimits,
     AsyncStats, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp,
@@ -34,14 +39,17 @@ pub use backend::{
     TypedReduction, TypedReductionAlgorithm, TypedReductionLimits, TypedReductionPreference,
     TypedReuse, TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor, UnaryOp, VulkanBackend,
 };
+pub use backend::{GgmlWorkLimit, GpuGgmlMatrix};
 pub use backend::{
     GpuSparseMatrix, GpuSparseSequence, SparseFormat, SparseMatrixSpec, SparsePayload,
     SparseSequenceLimits, SparseSequencePreflight, SparseWorkLimits,
 };
+pub use backend::{ImageArenaInfo, ImageWords, NativeImageArena, ResourceRange};
 pub use backend::{
     SignedFenceDType, SignedFenceEvent, SignedFenceEventInfo, SignedFenceExecution,
     SignedFenceStatus, SignedFenceValues,
 };
+pub use backend::{TimestampCapability, TimestampObservation};
 pub use compact::{GpuCompactOperand, GpuCompactTensor};
 pub use device_pool::{DevicePoolConfig, DevicePoolPurge, DevicePoolUsage};
 pub use driver_budget::{
@@ -54,7 +62,14 @@ pub use instance::{
 };
 pub use ledger::{MemoryBudget, MemoryCategoryUsage, MemoryUsage};
 pub use memory::{GpuBuffer, GpuMask};
+pub use memory::{
+    MemoryCandidateStatus, NativeAttemptStatus, NativeMemoryAttempt, RankedAllocationReport,
+    RankedMemoryCandidate, RankedMemoryPlan, RankedMemoryPolicy,
+};
 pub use quantized::GpuQuantizedWeights;
+pub use relocatable::{
+    RelocatableStore, RelocationHandle, RelocationLimits, RelocationReport, RelocationState,
+};
 pub use spatial::{
     preflight_conv2d, preflight_pool2d, Conv2dOptions, Pool2dOptions, PoolKind, SpatialWorkLimit,
 };

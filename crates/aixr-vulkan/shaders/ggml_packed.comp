@@ -1,0 +1,108 @@
+#version 450
+// Canonical GGML byte wire, unaligned block reads from little-endian words.
+// Independent implementation of the native Aixr KBlock scalar layout.
+// Output is F32 [M,N] for A[M,K] times packed weights W[N,K]^T, or one
+// selected row [K]. No dense intermediate or activation quantization.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer Input { float x[]; } input_data;
+layout(set=0,binding=1,std430) readonly buffer Packed { uint words[]; } weight_data;
+layout(set=0,binding=2,std430) writeonly buffer Output { float y[]; } result;
+layout(set=0,binding=3,std430) readonly buffer Params { uint p[]; } params;
+shared float aa[8][8];
+shared float ww[8][8];
+uint byte_at(uint offset) {
+    return (weight_data.words[offset / 4u] >> ((offset & 3u)*8u)) & 255u;
+}
+uint le16(uint o) { return byte_at(o) | (byte_at(o+1u)<<8u); }
+uint le32(uint o) { return le16(o) | (le16(o+2u)<<16u); }
+float half_at(uint o) { return unpackHalf2x16(le16(o)).x; }
+int signed8(uint raw) { return int(raw)-int(raw>=128u)*256; }
+float decode(uint row,uint k) {
+    uint block_size=params.p[4],block_bytes=params.p[5],row_bytes=params.p[6],kind=params.p[3];
+    uint base=row*row_bytes+(k/block_size)*block_bytes;
+    uint i=k%block_size;
+    if(kind==2u || kind==8u) {
+        uint raw;
+        int code;
+        if(kind==2u){
+            raw=byte_at(base+2u+(i%16u));
+            code=int((raw>>((i/16u)*4u))&15u)-8;
+        } else {code=signed8(byte_at(base+2u+i));}
+        precise float d=half_at(base);
+        precise float value=d*float(code);
+        return value;
+    }
+    uint group16=i/16u,group32=i/32u,lane=i%32u,page=i/128u,plane=group32%4u;
+    if(kind==10u){
+        uint sm=byte_at(base+group16);
+        uint code=(byte_at(base+16u+page*32u+lane)>>(plane*2u))&3u;
+        precise float d=half_at(base+80u)*float(sm&15u);
+        precise float product=d*float(code);
+        precise float minimum=half_at(base+82u)*float(sm>>4u);
+        precise float value=product-minimum;
+        return value;
+    }
+    if(kind==11u){
+        uint low4=(byte_at(base+96u+group16%8u)>>(4u*(group16/8u)))&15u;
+        uint hi2=(byte_at(base+104u+group16%4u)>>(2u*(group16/4u)))&3u;
+        int scale=int(low4|(hi2<<4u))-32;
+        int low2=int((byte_at(base+32u+page*32u+lane)>>(plane*2u))&3u);
+        int correction=(byte_at(base+lane)&(1u<<group32))==0u?4:0;
+        precise float d=half_at(base+108u)*float(scale);
+        precise float value=d*float(low2-correction);
+        return value;
+    }
+    if(kind==12u||kind==13u){
+        uint s,m;
+        if(group32<4u){
+            s=byte_at(base+4u+group32)&63u;
+            m=byte_at(base+8u+group32)&63u;
+        }else{
+            uint packed=byte_at(base+8u+group32);
+            s=(packed&15u)|((byte_at(base+group32)>>6u)<<4u);
+            m=(packed>>4u)|((byte_at(base+4u+group32)>>6u)<<4u);
+        }
+        uint lowbase=kind==13u?48u:16u;
+        uint low=(byte_at(base+lowbase+(group32/2u)*32u+lane)>>((group32%2u)*4u))&15u;
+        uint high=kind==13u && (byte_at(base+16u+lane)&(1u<<group32))!=0u?16u:0u;
+        precise float d=half_at(base)*float(s);
+        precise float product=d*float(low+high);
+        precise float minimum=half_at(base+2u)*float(m);
+        precise float value=product-minimum;
+        return value;
+    }
+    if(kind==14u){
+        uint lo=(byte_at(base+page*64u+(plane%2u)*32u+lane)>>(4u*(plane/2u)))&15u;
+        uint hi=(byte_at(base+128u+page*32u+lane)>>(2u*plane))&3u;
+        int code=int(lo|(hi<<4u))-32;
+        precise float d=half_at(base+208u)*float(signed8(byte_at(base+192u+group16)));
+        precise float value=d*float(code);
+        return value;
+    }
+    precise float scale=uintBitsToFloat(le32(base));
+    precise float value=scale*float(signed8(byte_at(base+4u+i)));
+    return value;
+}
+void main(){
+    uint m=params.p[0],k=params.p[1],n=params.p[2];
+    uint gx=gl_GlobalInvocationID.x,gy=gl_GlobalInvocationID.y;
+    uint lx=gl_LocalInvocationID.x,ly=gl_LocalInvocationID.y;
+    if(params.p[7]!=0u){
+        // Mode 1 binds row token in p[0].
+        if(gy==0u&&gx<k) result.y[gx]=decode(m,gx);
+        return;
+    }
+    precise float acc=0.0;
+    uint tiles=k/8u+uint(k%8u!=0u);
+    for(uint t=0u;t<tiles;++t){
+        uint ka=t*8u+lx,kw=t*8u+ly;
+        aa[ly][lx]=(gy<m&&ka<k)?input_data.x[gy*k+ka]:0.0;
+        ww[ly][lx]=(gx<n&&kw<k)?decode(gx,kw):0.0;
+        barrier();
+        for(uint j=0u;j<8u;++j){
+            if(t*8u+j<k){precise float term=aa[ly][j]*ww[j][lx];acc+=term;}
+        }
+        barrier();
+    }
+    if(gy<m&&gx<n)result.y[gy*n+gx]=acc;
+}

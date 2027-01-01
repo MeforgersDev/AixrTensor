@@ -50,6 +50,8 @@ dependencies = [
  "aixr-gguf-matmul",
  "aixr-model-loader",
  "aixr-precision",
+ "aixr-training-runtime",
+ "aixr-vulkan",
  "sha2",
 ]
 
@@ -244,6 +246,7 @@ version = "0.1.0"
 dependencies = [
  "aixr-graph",
  "aixr-typed-graph",
+ "aixr-vulkan",
  "serde",
  "serde_json",
 ]
@@ -285,6 +288,7 @@ name = "aixr-pipeline-runtime"
 version = "0.1.0"
 dependencies = [
  "aixr-graph",
+ "aixr-typed-graph",
  "aixr-vulkan",
  "serde",
  "serde_json",
@@ -404,6 +408,8 @@ dependencies = [
  "aixr-checkpoint-grad",
  "aixr-core",
  "aixr-nn",
+ "aixr-vulkan",
+ "sha2",
 ]
 
 [[package]]
@@ -449,6 +455,7 @@ name = "aixr-vulkan"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-gguf",
  "aixr-precision",
  "aixr-quant",
  "ash",

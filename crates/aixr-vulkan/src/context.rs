@@ -35,6 +35,8 @@ pub(crate) struct Context {
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) physical: vk::PhysicalDevice,
     pub(crate) memory_budget_extension: bool,
+    pub(crate) buffer_address_extension: bool,
+    pub(crate) external_memory_fd: bool,
     pub(crate) non_coherent_atom_size: u64,
     pub(crate) queue: vk::Queue,
     command_pool: vk::CommandPool,
@@ -107,20 +109,50 @@ impl Context {
                 .enumerate_device_extension_properties(physical)
         }
         .map_err(|e| Error::vk("vkEnumerateDeviceExtensionProperties", e))?;
-        let memory_budget_extension = extensions.iter().any(|extension| unsafe {
-            std::ffi::CStr::from_ptr(extension.extension_name.as_ptr())
-                == ash::ext::memory_budget::NAME
-        });
-        let enabled_extensions: Vec<_> = memory_budget_extension
-            .then_some(ash::ext::memory_budget::NAME.as_ptr())
-            .into_iter()
-            .collect();
+        let has_extension = |name: &std::ffi::CStr| {
+            extensions.iter().any(|extension| unsafe {
+                std::ffi::CStr::from_ptr(extension.extension_name.as_ptr()) == name
+            })
+        };
+        let memory_budget_extension = has_extension(ash::ext::memory_budget::NAME);
+        // Instance requests Vulkan 1.1: only enable the explicitly
+        // advertised KHR extension, not a guessed core-1.2 dispatch path.
+        let mut address_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+        let buffer_address_extension = if has_extension(ash::khr::buffer_device_address::NAME) {
+            let mut queried =
+                vk::PhysicalDeviceFeatures2::default().push_next(&mut address_features);
+            unsafe {
+                instance
+                    .instance
+                    .get_physical_device_features2(physical, &mut queried)
+            };
+            address_features.buffer_device_address != 0
+        } else {
+            false
+        };
+        let external_memory_fd =
+            cfg!(target_os = "linux") && has_extension(ash::khr::external_memory_fd::NAME);
+        let mut enabled_extensions = Vec::new();
+        if memory_budget_extension {
+            enabled_extensions.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
+        if buffer_address_extension {
+            enabled_extensions.push(ash::khr::buffer_device_address::NAME.as_ptr());
+        }
+        if external_memory_fd {
+            enabled_extensions.push(ash::khr::external_memory_fd::NAME.as_ptr());
+        }
         let enabled_features =
             vk::PhysicalDeviceFeatures::default().shader_int64(info.shader_int64);
-        let create_info = vk::DeviceCreateInfo::default()
+        let mut address_enabled = vk::PhysicalDeviceBufferDeviceAddressFeatures::default()
+            .buffer_device_address(buffer_address_extension);
+        let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_features(&enabled_features)
             .enabled_extension_names(&enabled_extensions);
+        if buffer_address_extension {
+            create_info = create_info.push_next(&mut address_enabled);
+        }
         let device = unsafe {
             instance
                 .instance
@@ -148,6 +180,8 @@ impl Context {
             memory,
             physical,
             memory_budget_extension,
+            buffer_address_extension,
+            external_memory_fd,
             non_coherent_atom_size,
             queue,
             command_pool,
@@ -458,6 +492,31 @@ impl Drop for NativeSubmission {
 #[cfg(test)]
 mod native_event_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires actual Vulkan ICD; injected result classification only"]
+    fn real_idle_context_rejects_issue_after_injected_device_lost_result() {
+        let index = std::env::var("AIXR_VULKAN_DEVICE").map_or(0, |v| v.parse().unwrap());
+        let ctx = Context::new(
+            AdapterSelector::Index(index),
+            AdapterPolicy::AnyVulkan,
+            crate::MemoryBudget::UNLIMITED,
+        )
+        .unwrap();
+        let mut work = ctx.submit_native(|_| {}).unwrap();
+        assert!(matches!(work.observe(Duration::MAX), Ok(Some(_))));
+        drop(work);
+        // The VkDevice is deliberately idle and healthy; classify an
+        // *injected* Vulkan error by the production recovery path, not a
+        // real physical device failure or an unobserved pending command.
+        ctx.recover_submit_failure(vk::Result::ERROR_DEVICE_LOST);
+        assert!(matches!(ctx.check_health(), Err(Error::UnusableDevice)));
+        assert!(matches!(
+            ctx.submit_native(|_| {}),
+            Err(Error::UnusableDevice)
+        ));
+        assert!(ctx.may_destroy()); // driver-reported LOST differs from UNKNOWN
+    }
 
     #[test]
     #[ignore = "requires actual Vulkan ICD"]

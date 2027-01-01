@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 pub mod convert;
 pub mod encoder;
 mod kblocks;
+mod lowbit;
+pub use lowbit::LowBitBlock;
 mod mapped;
 pub mod writer;
 pub use kblocks::KBlock;
@@ -78,6 +80,11 @@ pub enum Type {
     Q6K,
     Q8K,
     Bf16,
+    Tq1_0,
+    Tq2_0,
+    Ptq1_0,
+    Iq4Nl,
+    Iq4Xs,
 }
 impl Type {
     fn parse(n: u32) -> Result<Self> {
@@ -93,6 +100,11 @@ impl Type {
             14 => Ok(Self::Q6K),
             15 => Ok(Self::Q8K),
             30 => Ok(Self::Bf16),
+            34 => Ok(Self::Tq1_0),
+            35 => Ok(Self::Tq2_0),
+            143 => Ok(Self::Ptq1_0),
+            20 => Ok(Self::Iq4Nl),
+            23 => Ok(Self::Iq4Xs),
             _ => Err(Error::UnsupportedType(n)),
         }
     }
@@ -102,8 +114,14 @@ impl Type {
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K
         )
     }
+    pub fn is_lowbit(self) -> bool {
+        matches!(
+            self,
+            Self::Tq1_0 | Self::Tq2_0 | Self::Ptq1_0 | Self::Iq4Nl | Self::Iq4Xs
+        )
+    }
     pub fn is_quantized(self) -> bool {
-        self.is_k_quantized() || matches!(self, Self::Q4_0 | Self::Q8_0)
+        self.is_k_quantized() || self.is_lowbit() || matches!(self, Self::Q4_0 | Self::Q8_0)
     }
     pub fn block(self) -> (usize, usize) {
         match self {
@@ -117,6 +135,11 @@ impl Type {
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
             Self::Q8K => (256, 292),
+            Self::Tq1_0 => (256, 54),
+            Self::Tq2_0 => (256, 66),
+            Self::Ptq1_0 => (128, 28),
+            Self::Iq4Nl => (32, 18),
+            Self::Iq4Xs => (256, 136),
         }
     }
 }
@@ -227,6 +250,11 @@ impl<'a> TensorData<'a, '_> {
             Type::Q2K | Type::Q3K | Type::Q4K | Type::Q5K | Type::Q6K | Type::Q8K => {
                 for b in self.bytes.chunks_exact(self.descriptor.dtype.block().1) {
                     out.extend(KBlock::new(self.descriptor.dtype, b)?.values());
+                }
+            }
+            Type::Tq1_0 | Type::Tq2_0 | Type::Ptq1_0 | Type::Iq4Nl | Type::Iq4Xs => {
+                for b in self.bytes.chunks_exact(self.descriptor.dtype.block().1) {
+                    out.extend(LowBitBlock::new(self.descriptor.dtype, b)?.values());
                 }
             }
             Type::Q8_0 => {

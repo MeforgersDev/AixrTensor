@@ -70,7 +70,7 @@ pub(crate) trait GraphBackend: Send + Sync {
         &self,
         _graph: &aixr_typed_graph::ValidatedGraph,
         _max_resident_bytes: u64,
-        _native_fence: Option<crate::NativeFenceLimits>,
+        _native_fence: Option<crate::TypedFenceMode>,
     ) -> Result<u64> {
         Err(Error::UnsupportedDevice("not a typed Vulkan device".into()))
     }
@@ -81,7 +81,7 @@ pub(crate) trait GraphBackend: Send + Sync {
         _external: &aixr_typed_graph::TensorSet,
         _max_resident_bytes: u64,
         _cancel: &aixr_typed_graph::CancellationToken,
-        _native_fence: Option<crate::NativeFenceLimits>,
+        _native_fence: Option<crate::TypedFenceMode>,
     ) -> Result<(aixr_typed_graph::ExecutionReport, crate::TypedVulkanTrace)> {
         Err(Error::UnsupportedDevice("not a typed Vulkan device".into()))
     }
@@ -484,7 +484,7 @@ impl GraphBackend for NativeVulkan {
         &self,
         graph: &aixr_typed_graph::ValidatedGraph,
         max_resident_bytes: u64,
-        native_fence: Option<crate::NativeFenceLimits>,
+        native_fence: Option<crate::TypedFenceMode>,
     ) -> Result<u64> {
         // Every registered context shares adapter identity and device
         // capabilities. Validate each, so a terminal context cannot be
@@ -492,9 +492,15 @@ impl GraphBackend for NativeVulkan {
         let mut estimate = None;
         for context in &self.contexts {
             let n = match native_fence {
-                Some(c) => {
+                Some(crate::TypedFenceMode::Complete(c)) => {
                     context.validate_typed_native_fence(graph, max_resident_bytes, fence_limits(c))
                 }
+                Some(crate::TypedFenceMode::Windowed(c)) => context
+                    .validate_typed_native_fence_windowed(
+                        graph,
+                        max_resident_bytes,
+                        fence_limits(c),
+                    ),
                 None => context.validate_typed(graph, max_resident_bytes),
             }
             .map_err(graph_error)?;
@@ -513,14 +519,21 @@ impl GraphBackend for NativeVulkan {
         external: &aixr_typed_graph::TensorSet,
         max_resident_bytes: u64,
         cancel: &aixr_typed_graph::CancellationToken,
-        native_fence: Option<crate::NativeFenceLimits>,
+        native_fence: Option<crate::TypedFenceMode>,
     ) -> Result<(aixr_typed_graph::ExecutionReport, crate::TypedVulkanTrace)> {
         let lease = self
             .acquire(|| cancel.is_cancelled())?
             .ok_or_else(|| Error::GraphExecution("typed Vulkan cancelled".into()))?;
         let context = &self.contexts[lease.index];
         let (id, report) = match native_fence {
-            Some(c) => context.run_typed_native_fence(
+            Some(crate::TypedFenceMode::Complete(c)) => context.run_typed_native_fence(
+                graph,
+                external,
+                max_resident_bytes,
+                cancel,
+                fence_limits(c),
+            ),
+            Some(crate::TypedFenceMode::Windowed(c)) => context.run_typed_native_fence_windowed(
                 graph,
                 external,
                 max_resident_bytes,
@@ -725,7 +738,7 @@ fn typed_fence_trace(s: aixr_typed_graph::TypedFenceEvidence) -> crate::NativeFe
         }
     }
     crate::NativeFenceTrace {
-        issue_mode: "complete_without_waits",
+        issue_mode: s.issue_mode,
         submitted: counter(s.submitted),
         completed: counter(s.completed),
         events: s

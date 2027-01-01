@@ -1,6 +1,13 @@
 use crate::{context::Context, Error, Result};
 use ash::vk;
 use std::sync::Arc;
+mod ranked;
+mod special;
+pub use ranked::{
+    MemoryCandidateStatus, NativeAttemptStatus, NativeMemoryAttempt, RankedAllocationReport,
+    RankedMemoryCandidate, RankedMemoryPlan, RankedMemoryPolicy,
+};
+pub(crate) use special::{SpecialMemory, SPECIAL_USAGE};
 
 pub(crate) struct Allocation {
     pub(crate) ctx: Arc<Context>,

@@ -28,6 +28,14 @@ pub fn decode_block(dtype: Type, bytes: &[u8], out: &mut [f32]) -> Result<()> {
                 *x = d * f32::from(q as i8);
             }
         }
+        Type::Tq1_0 | Type::Tq2_0 | Type::Ptq1_0 | Type::Iq4Nl | Type::Iq4Xs => {
+            for (x, y) in out
+                .iter_mut()
+                .zip(crate::LowBitBlock::new(dtype, bytes)?.values())
+            {
+                *x = y;
+            }
+        }
         _ => {
             for (x, y) in out.iter_mut().zip(KBlock::new(dtype, bytes)?.values()) {
                 *x = y;
@@ -48,6 +56,11 @@ pub enum EncodeType {
     Q4K,
     Q5K,
     Q6K,
+    Tq1_0,
+    Tq2_0,
+    Ptq1_0,
+    Iq4Nl,
+    Iq4Xs,
 }
 impl EncodeType {
     pub fn dtype(self) -> Type {
@@ -62,6 +75,11 @@ impl EncodeType {
             Self::Q4K => Type::Q4K,
             Self::Q5K => Type::Q5K,
             Self::Q6K => Type::Q6K,
+            Self::Tq1_0 => Type::Tq1_0,
+            Self::Tq2_0 => Type::Tq2_0,
+            Self::Ptq1_0 => Type::Ptq1_0,
+            Self::Iq4Nl => Type::Iq4Nl,
+            Self::Iq4Xs => Type::Iq4Xs,
         }
     }
     pub fn file_type(self) -> u32 {
@@ -76,6 +94,11 @@ impl EncodeType {
             Self::Q4K => 14,
             Self::Q5K => 16,
             Self::Q6K => 18,
+            Self::Tq1_0 => 36,
+            Self::Tq2_0 => 37,
+            Self::Ptq1_0 => 143,
+            Self::Iq4Nl => 25,
+            Self::Iq4Xs => 30,
         }
     }
 }
@@ -93,6 +116,11 @@ impl std::str::FromStr for EncodeType {
             "q4k" => Self::Q4K,
             "q5k" => Self::Q5K,
             "q6k" => Self::Q6K,
+            "tq1_0" => Self::Tq1_0,
+            "tq2_0" => Self::Tq2_0,
+            "ptq1_0" => Self::Ptq1_0,
+            "iq4_nl" => Self::Iq4Nl,
+            "iq4_xs" => Self::Iq4Xs,
             _ => return Err(Error::Invalid("encode dtype")),
         })
     }
@@ -381,6 +409,9 @@ pub fn encode_block(format: EncodeType, x: &[f32], weights: &[f64], out: &mut [u
         }
         Type::Q2K | Type::Q4K | Type::Q5K => unsigned_group_fit(dtype, x, w, out)?,
         Type::Q3K | Type::Q6K => signed_group_fit(dtype, x, w, out)?,
+        Type::Tq1_0 | Type::Tq2_0 | Type::Ptq1_0 | Type::Iq4Nl | Type::Iq4Xs => {
+            crate::lowbit::encode(dtype, x, w, out)?
+        }
         Type::Q8K => unreachable!("activation-only format"),
     }
     Ok(())

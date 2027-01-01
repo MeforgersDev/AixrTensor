@@ -139,6 +139,46 @@ aixr_dlpack_status_t aixr_dlpack_import_self_allocated(DLManagedTensorVersioned 
 int aixr_dlpack_allocate_managed(DLTensor *prototype,DLManagedTensorVersioned **out,void *error_ctx,void (*set_error)(void *,const char *,const char *));
 int aixr_dlpack_cpu_current_work_stream(int32_t device_type,int32_t device_id,void **out);
 uint8_t aixr_dlpack_dtype_supported(DLDevice device,DLDataType dtype);
+/* Direct native consumer of a genuine foreign DLPackExchangeAPIHeader chain.
+ * Unlike aixr_dlpack_native_exchange, this is the official ABI. Traversed
+ * headers and selected 1.4 table must be live immutable readable storage,
+ * all callback addresses valid, required callbacks present. Max 16 links;
+ * unsupported version/cycles reject, no Python-object callback is invoked.
+ * On success info describes the selected official table, not a new provider. */
+typedef struct {
+    DLPackVersion version;
+    uint32_t links_examined,has_borrow_object;
+    size_t header_size,table_size,prev_api_offset,allocator_offset,
+           from_object_offset,to_object_offset,borrow_object_offset,stream_offset;
+} aixr_dlpack_official_info_t;
+aixr_dlpack_status_t aixr_dlpack_official_exchange_info(const DLPackExchangeAPIHeader *header,
+    uint32_t min_minor,aixr_dlpack_official_info_t *out);
+/* Requests a genuinely allocated compact CPU0 tensor through the selected
+ * official allocator, copies the caller's exact scalar payload to it, then
+ * imports an independent native copy and releases the producer token once.
+ * Only prototype device/dtype/ndim/shape fields need initialization.
+ * Callbacks must execute synchronously, never unwind/retain prototype
+ * pointers. A non-NULL result must be a unique live managed token, including
+ * contradictory error returns. Foreign allocator guarantees true readable
+ * metadata and actual writable distinct extent; C ABI cannot prove arbitrary
+ * addresses. Successful result is an opaque Aixr handle; failure leaves out
+ * unchanged. Foreign non-compact, readonly, wrong shape/dtype, unsupported
+ * GPU or incompatible version is rejected. No Python runtime required. */
+aixr_dlpack_status_t aixr_dlpack_official_copy_cpu(const DLPackExchangeAPIHeader *header,
+    uint32_t min_minor,const DLTensor *prototype,const uint8_t *source,size_t source_bytes,
+    aixr_dlpack_tensor_t *out);
+/* Explicit synchronous copy/scatter to an exclusively borrowed writable CPU
+ * versioned destination. Exact source dtype/shape, checked signed strides,
+ * injective scalar ranges and supplied true extent are mandatory; readonly,
+ * unsupported flags, broadcast aliases and borrowed source handles reject.
+ * Destination storage/metadata must be live, distinct, writable, and no
+ * retained aliases/concurrent accesses may exist. The descriptor and deleter
+ * are never consumed and validation failure makes no payload write.
+ * Native source is retained, no native writable pointer escapes. */
+aixr_dlpack_status_t aixr_dlpack_tensor_copy_into_versioned(aixr_dlpack_tensor_t source,
+    DLManagedTensorVersioned *dest,size_t backing_bytes);
+
+
 #ifdef __cplusplus
 }
 #endif

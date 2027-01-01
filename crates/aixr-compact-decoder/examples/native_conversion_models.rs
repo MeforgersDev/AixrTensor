@@ -223,6 +223,8 @@ fn check(
         EncodeType::Q6K => 0.1,
         EncodeType::Q8_0 => 0.05,
         EncodeType::F16 | EncodeType::Bf16 => 0.02,
+        EncodeType::Tq1_0 | EncodeType::Tq2_0 | EncodeType::Ptq1_0 => 1.0,
+        EncodeType::Iq4Nl | EncodeType::Iq4Xs => 0.35,
         _ => 0.,
     };
     assert!(
@@ -235,8 +237,10 @@ fn check(
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let folder = std::path::PathBuf::from(std::env::args_os().nth(1).ok_or("output folder")?);
+    let lowbit = std::env::args().nth(2).as_deref() == Some("--lowbit");
     std::fs::create_dir_all(&folder)?;
-    for tied in [true, false] {
+    let modes: &[bool] = if lowbit { &[true] } else { &[true, false] };
+    for &tied in modes {
         let kind = if tied { "tied" } else { "untied" };
         let source_file = folder.join(format!("{kind}-source.gguf"));
         source(&source_file, tied)?;
@@ -245,17 +249,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .session()?
             .append(&[1, 3, 4, 3, 5, 7])?;
         if tied {
-            for (f, name) in [
-                (EncodeType::Q2K, "q2k"),
-                (EncodeType::Q3K, "q3k"),
-                (EncodeType::Q4K, "q4k"),
-                (EncodeType::Q5K, "q5k"),
-                (EncodeType::Q6K, "q6k"),
-                (EncodeType::Q4_0, "q4_0"),
-                (EncodeType::Q8_0, "q8_0"),
-                (EncodeType::F16, "f16"),
-                (EncodeType::Bf16, "bf16"),
-            ] {
+            let formats: &[(EncodeType, &str)] = if lowbit {
+                &[
+                    (EncodeType::Tq1_0, "tq1_0"),
+                    (EncodeType::Tq2_0, "tq2_0"),
+                    (EncodeType::Ptq1_0, "ptq1_0"),
+                    (EncodeType::Iq4Nl, "iq4_nl"),
+                    (EncodeType::Iq4Xs, "iq4_xs"),
+                ]
+            } else {
+                &[
+                    (EncodeType::Q2K, "q2k"),
+                    (EncodeType::Q3K, "q3k"),
+                    (EncodeType::Q4K, "q4k"),
+                    (EncodeType::Q5K, "q5k"),
+                    (EncodeType::Q6K, "q6k"),
+                    (EncodeType::Q4_0, "q4_0"),
+                    (EncodeType::Q8_0, "q8_0"),
+                    (EncodeType::F16, "f16"),
+                    (EncodeType::Bf16, "bf16"),
+                ]
+            };
+            for &(f, name) in formats {
                 check(
                     &folder.join(format!("tied-{name}.gguf")),
                     &bytes,

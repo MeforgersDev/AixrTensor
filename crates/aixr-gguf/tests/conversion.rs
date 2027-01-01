@@ -168,6 +168,11 @@ fn every_wire_encoder_deterministic_zero_extremes_and_generated_error_bounds() {
             EncodeType::Q5K => 0.11,
             EncodeType::Q6K => 0.06,
             EncodeType::Q8_0 => 0.018,
+            EncodeType::Tq1_0
+            | EncodeType::Tq2_0
+            | EncodeType::Ptq1_0
+            | EncodeType::Iq4Nl
+            | EncodeType::Iq4Xs => unreachable!("new formats have independent tests"),
         };
         for seed in 0..24 {
             let x: Vec<_> = if seed == 0 {
