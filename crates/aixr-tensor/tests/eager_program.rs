@@ -59,7 +59,7 @@ fn cpu_half_dag_executes_real_native_kernels() {
     for dtype in [ElementType::F16, ElementType::BF16] {
         let x = make(vec![1., 2., 3., 4.], &[2, 2], dtype);
         let graph = half_graph(&x);
-        let out = graph.execute(&[x.clone()]).unwrap();
+        let out = graph.execute(std::slice::from_ref(&x)).unwrap();
         assert_eq!(out[0].dtype(), dtype);
         assert_eq!(out[1].dtype(), ElementType::F32);
         assert_eq!(out[1].shape(), &[2, 1]);
@@ -150,7 +150,7 @@ fn graph_admission_guards_wrong_contract_cycles_bounds() {
         }],
         vec![ValueId(0), ValueId(1)],
     );
-    assert!(g.execute(&[integer.clone()]).is_err());
+    assert!(g.execute(std::slice::from_ref(&integer)).is_err());
     assert_eq!(integer.as_i8().unwrap().to_vec().unwrap(), vec![127]);
 }
 #[test]
