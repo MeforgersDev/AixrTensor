@@ -987,3 +987,97 @@ fn attention_empty_and_shape_validation() {
     )
     .is_err());
 }
+
+#[test]
+fn register_tiled_matmul_preserves_native_rounding_and_batches() {
+    // Sizes exercise vector boundaries, both register/column tails and
+    // K block boundaries, with unequal magnitudes to expose reassociation.
+    let mut checked = 0;
+    for (m, k, n) in [
+        (1, 9, 9),
+        (1, 193, 257),
+        (3, 17, 17),
+        (4, 33, 32),
+        (5, 129, 65),
+        (7, 131, 129),
+        (2, 257, 131),
+        (9, 3, 5),
+        (19, 257, 1),
+        (5, 63, 3),
+    ] {
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 17 % 53) as f32 - 26.0) * 0.03125 + (i % 3) as f32 * 0.00013)
+            .collect();
+        let b: Vec<f32> = (0..k * n)
+            .map(|i| ((i * 31 % 47) as f32 - 23.0) * 0.0625 - (i % 5) as f32 * 0.00027)
+            .collect();
+        let t = ops::matmul(
+            &Tensor::from_f32(a.clone(), &[m, k]).unwrap(),
+            &Tensor::from_f32(b.clone(), &[k, n]).unwrap(),
+        )
+        .unwrap();
+        let actual = t.to_vec_f32().unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                let expected = (0..k).fold(0.0f32, |sum, p| sum + a[i * k + p] * b[p * n + j]);
+                assert_eq!(
+                    actual[i * n + j].to_bits(),
+                    expected.to_bits(),
+                    "F32 {m},{k},{n} at {i},{j}"
+                );
+                checked += 1;
+            }
+        }
+        let a: Vec<f64> = a
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| f64::from(v) + (i % 3) as f64 * 1e-12)
+            .collect();
+        let b: Vec<f64> = b
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| f64::from(v) - (i % 5) as f64 * 1e-13)
+            .collect();
+        let t = ops::matmul(
+            &Tensor::from_f64(a.clone(), &[m, k]).unwrap(),
+            &Tensor::from_f64(b.clone(), &[k, n]).unwrap(),
+        )
+        .unwrap();
+        let actual = t.to_vec_f64().unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                let expected = (0..k).fold(0.0f64, |sum, p| sum + a[i * k + p] * b[p * n + j]);
+                assert_eq!(
+                    actual[i * n + j].to_bits(),
+                    expected.to_bits(),
+                    "F64 {m},{k},{n} at {i},{j}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    // Batch-invariant RHS folds without expanding weights or moving rows.
+    let a: Vec<_> = (0..3 * 5 * 17).map(|i| (i % 13) as f32 - 6.).collect();
+    let b: Vec<_> = (0..17 * 35).map(|i| (i % 11) as f32 - 5.).collect();
+    let out = ops::matmul(
+        &Tensor::from_f32(a.clone(), &[3, 5, 17]).unwrap(),
+        &Tensor::from_f32(b.clone(), &[1, 17, 35]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out.shape(), [3, 5, 35]);
+    for (i, row) in out
+        .to_vec_f32()
+        .unwrap()
+        .as_chunks::<35>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        for (j, &v) in row.iter().enumerate() {
+            let expected = (0..17).fold(0.0f32, |sum, p| sum + a[i * 17 + p] * b[p * 35 + j]);
+            assert_eq!(v.to_bits(), expected.to_bits());
+            checked += 1;
+        }
+    }
+    println!("REGISTER_TILED_NATIVE_EXACT {checked} scalars");
+}

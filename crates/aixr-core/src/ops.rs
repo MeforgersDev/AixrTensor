@@ -9,6 +9,7 @@ mod convolution;
 mod encoding;
 mod indexing;
 mod math;
+mod matmul_kernels;
 mod norm;
 mod reduction;
 mod scan;
@@ -30,7 +31,10 @@ pub use reduction::{log_softmax, logsumexp, max, mean, min, softmax, sum};
 pub use scan::{cumulative_sum, scan_add_in_place, triangular, triangular_mask_in_place};
 
 use crate::{DType, Error, Result, Tensor};
-use std::ops::{Add, Div, Mul, Neg, Sub};
+use std::{
+    borrow::Cow,
+    ops::{Add, Div, Mul, Neg, Sub},
+};
 
 /// A deliberately small internal floating-point interface. Each native
 /// implementation evaluates arithmetic at its own storage precision.
@@ -63,11 +67,13 @@ trait Float:
     fn is_nan(self) -> bool;
     fn is_sign_negative(self) -> bool;
     fn read(input: &Tensor) -> Result<Vec<Self>>;
+    fn matmul_read(input: &Tensor) -> Result<Cow<'_, [Self]>>;
+    fn matmul_dense(a: &[Self], b: &[Self], out: &mut [Self], m: usize, k: usize, n: usize);
     fn tensor(data: Vec<Self>, shape: &[usize]) -> Result<Tensor>;
 }
 
 macro_rules! native_float {
-    ($t:ty, $read:ident, $construct:ident) => {
+    ($t:ty, $read:ident, $construct:ident, $dtype:ident, $slice:ident, $kernel:ident) => {
         impl Float for $t {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -116,14 +122,32 @@ macro_rules! native_float {
             fn read(input: &Tensor) -> Result<Vec<Self>> {
                 input.$read()
             }
+            fn matmul_read(input: &Tensor) -> Result<Cow<'_, [Self]>> {
+                if input.dtype() == DType::$dtype {
+                    if let Some(s) = input.$slice()? {
+                        return Ok(Cow::Borrowed(s));
+                    }
+                }
+                Ok(Cow::Owned(input.$read()?))
+            }
+            fn matmul_dense(
+                a: &[Self],
+                b: &[Self],
+                out: &mut [Self],
+                m: usize,
+                k: usize,
+                n: usize,
+            ) {
+                matmul_kernels::$kernel(a, b, out, m, k, n);
+            }
             fn tensor(data: Vec<Self>, shape: &[usize]) -> Result<Tensor> {
                 Tensor::$construct(data, shape)
             }
         }
     };
 }
-native_float!(f32, to_vec_f32, from_f32);
-native_float!(f64, to_vec_f64, from_f64);
+native_float!(f32, to_vec_f32, from_f32, F32, as_f32_slice, matrix_f32);
+native_float!(f64, to_vec_f64, from_f64, F64, as_f64_slice, matrix_f64);
 
 fn promoted(a: &Tensor, b: &Tensor) -> DType {
     if a.dtype() == DType::F64 || b.dtype() == DType::F64 {

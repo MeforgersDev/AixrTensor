@@ -328,35 +328,42 @@ fn matmul_typed<T: Float>(a: &Tensor, b: &Tensor, l: &MatmulLayout) -> Result<Te
     if out_len == 0 || l.k == 0 {
         return T::tensor(output, &l.output);
     }
-    let av = T::read(a)?;
-    let bv = T::read(b)?;
+    // Borrow native contiguous storage; copy only logical strided views
+    // or a dtype promotion. The common dense path has no input copies.
+    let av = T::matmul_read(a)?;
+    let bv = T::matmul_read(b)?;
     let a_batch_strides = broadcast_strides(&l.a_batch, &l.batch)?;
     let b_batch_strides = broadcast_strides(&l.b_batch, &l.batch)?;
     let a_matrix = checked_product(l.m, l.k)?;
     let b_matrix = checked_product(l.k, l.n)?;
     let out_matrix = checked_product(l.m, l.n)?;
     let batch_count = checked_numel(&l.batch)?;
-    // I-K-J order makes B and output row accesses contiguous. Tiling avoids
-    // materializing any transposed matrix or expanded batch copies.
-    const TILE: usize = 32;
-    for batch in 0..batch_count {
-        let a_base = checked_product(strided_offset(batch, &l.batch, &a_batch_strides), a_matrix)?;
-        let b_base = checked_product(strided_offset(batch, &l.batch, &b_batch_strides), b_matrix)?;
-        let out_base = checked_product(batch, out_matrix)?;
-        for ii in (0..l.m).step_by(TILE) {
-            for kk in (0..l.k).step_by(TILE) {
-                for jj in (0..l.n).step_by(TILE) {
-                    for i in ii..ii.saturating_add(TILE).min(l.m) {
-                        for k in kk..kk.saturating_add(TILE).min(l.k) {
-                            let x = av[a_base + i * l.k + k];
-                            for j in jj..jj.saturating_add(TILE).min(l.n) {
-                                let index = out_base + i * l.n + j;
-                                output[index] = output[index] + x * bv[b_base + k * l.n + j];
-                            }
-                        }
-                    }
-                }
-            }
+    // A shared RHS can consume contiguous LHS batches as one taller
+    // matrix without expanding weights, or changing the output order.
+    if l.a_batch == l.batch && b_batch_strides.iter().all(|&s| s == 0) {
+        T::matmul_dense(
+            &av,
+            &bv[..b_matrix],
+            &mut output,
+            checked_product(batch_count, l.m)?,
+            l.k,
+            l.n,
+        );
+    } else {
+        for batch in 0..batch_count {
+            let a_base =
+                checked_product(strided_offset(batch, &l.batch, &a_batch_strides), a_matrix)?;
+            let b_base =
+                checked_product(strided_offset(batch, &l.batch, &b_batch_strides), b_matrix)?;
+            let out_base = checked_product(batch, out_matrix)?;
+            T::matmul_dense(
+                &av[a_base..a_base + a_matrix],
+                &bv[b_base..b_base + b_matrix],
+                &mut output[out_base..out_base + out_matrix],
+                l.m,
+                l.k,
+                l.n,
+            );
         }
     }
     T::tensor(output, &l.output)
