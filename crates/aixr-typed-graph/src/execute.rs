@@ -413,10 +413,19 @@ fn select(cond: &BoolTensor, a: &Value, b: &Value) -> Result<Value> {
         _ => return Err(mismatch()),
     })
 }
+mod scans;
+
 fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
     use Op::*;
     let a = args[0];
     Ok(match *op {
+        CumulativeSum {
+            leading_axes,
+            exclusive,
+            reverse,
+            overflow,
+        } => scans::cumulative_sum(a, args[1], leading_axes, exclusive, reverse, overflow)?,
+        Triangular { upper } => scans::triangular(a, args[1], upper)?,
         FloatBinary { op } => {
             let (a, b) = (floats(a)?, floats(args[1])?);
             Value::Float(match op {

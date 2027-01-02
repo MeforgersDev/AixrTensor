@@ -1096,3 +1096,67 @@ fn actual_native_vmap_matrix_reverse_f32() {
         gpu.stats().dispatches
     );
 }
+
+#[test]
+fn shared_dynamic_scan_axis_and_triangular_mask_preserve_batch_dimension() {
+    let g = tg::Graph {
+        version: 1,
+        inputs: vec![
+            input("x", &[2, 3], tg::DType::I64),
+            input("axis", &[], tg::DType::I64),
+            input("k", &[], tg::DType::I64),
+        ],
+        nodes: vec![
+            node(
+                "sum",
+                &["x", "axis"],
+                tg::Op::CumulativeSum {
+                    leading_axes: 0,
+                    exclusive: false,
+                    reverse: false,
+                    overflow: tg::Overflow::Checked,
+                },
+            ),
+            node("mask", &["sum", "k"], tg::Op::Triangular { upper: true }),
+        ],
+        outputs: vec!["mask".into()],
+    };
+    let spec = VmapSpec {
+        batch: 2,
+        input_axes: BTreeMap::from([
+            ("x".into(), Some(0)),
+            ("axis".into(), None),
+            ("k".into(), None),
+        ]),
+        output_axes: BTreeMap::from([("mask".into(), 0)]),
+    };
+    let plan = lower(&g, &spec, &tg::Limits::default()).unwrap();
+    let x = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let make = |axis| {
+        BTreeMap::from([
+            ("x".into(), i64lit(&[2, 2, 3], &x)),
+            ("axis".into(), i64lit(&[], &[axis])),
+            ("k".into(), i64lit(&[], &[0])),
+        ])
+    };
+    for axis in [-2, -1, 0, 1] {
+        let out = tg::execute_binary(&plan.graph, &make(axis), &tg::Limits::default()).unwrap();
+        let expected: Vec<_> = x
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .flat_map(|batch| {
+                let inp = BTreeMap::from([
+                    ("x".into(), i64lit(&[2, 3], batch)),
+                    ("axis".into(), i64lit(&[], &[axis])),
+                    ("k".into(), i64lit(&[], &[0])),
+                ]);
+                tg::execute_binary(&g, &inp, &tg::Limits::default()).unwrap()["mask"]
+                    .bytes
+                    .clone()
+            })
+            .collect();
+        assert_eq!(out[&plan.outputs["mask"]].bytes, expected);
+    }
+    assert!(tg::execute_binary(&plan.graph, &make(-3), &tg::Limits::default()).is_err());
+}

@@ -167,6 +167,8 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         "ReduceMax",
         "ReduceProd",
         "Gather",
+        "CumSum",
+        "Trilu",
         "GatherElements",
         "GatherND",
         "ScatterND",
@@ -214,6 +216,9 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         if n.op == "GridSample" && m.opset < 16 {
             return Err(invalid("GridSample requires opset 16 or later"));
         }
+        if n.op == "Trilu" && m.opset < 14 {
+            return Err(invalid("Trilu requires opset 14 or later"));
+        }
         for (i, input) in n.inputs.iter().enumerate() {
             if input.is_empty()
                 && matches!(
@@ -222,6 +227,7 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
                         | ("ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd", 1)
                         | ("Squeeze", 1)
                         | ("Slice", 3 | 4)
+                        | ("Trilu", 1)
                         | ("Resize", 1..=3)
                         | ("Split", 1)
                         | ("Dropout", 1 | 2)
@@ -1394,6 +1400,33 @@ impl<'a> Compiler<'a> {
             }
             "ReduceSum" | "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" => {
                 self.reduce(&mut n, &a.shape, dt)?
+            }
+            "CumSum" => {
+                Self::arity(&n, 2, 2)?;
+                // ONNX numeric types represented by this dialect; U8 and Bool
+                // are not in the CumSum type constraint.
+                if !matches!(
+                    dt,
+                    tg::DType::F32 | tg::DType::F64 | tg::DType::I32 | tg::DType::I64
+                ) {
+                    return Err(invalid("unsupported ONNX CumSum dtype"));
+                }
+                Op::CumulativeSum {
+                    leading_axes: 0,
+                    exclusive: Self::flag(&mut n, "exclusive", false)?,
+                    reverse: Self::flag(&mut n, "reverse", false)?,
+                    overflow: Overflow::Wrapping,
+                }
+            }
+            "Trilu" => {
+                Self::arity(&n, 1, 2)?;
+                if n.inputs.len() == 1 || n.inputs[1].is_empty() {
+                    n.inputs.truncate(1);
+                    n.inputs.push(self.i64_constant(vec![], vec![0])?);
+                }
+                Op::Triangular {
+                    upper: Self::flag(&mut n, "upper", true)?,
+                }
             }
             "Gather" | "GatherElements" => {
                 Self::arity(&n, 2, 2)?;

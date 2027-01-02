@@ -346,6 +346,40 @@ pub fn lower_with_invariants(
                         .collect::<Result<Vec<_>>>()?;
                     builder.emit(n.op.clone(), aligned)?
                 }
+                CumulativeSum {
+                    leading_axes,
+                    exclusive,
+                    reverse,
+                    overflow,
+                } => {
+                    if !shared.contains(&n.inputs[1]) {
+                        return Err(bad(format!(
+                            "vmap node {} requires shared scalar scan axis",
+                            n.id
+                        )));
+                    }
+                    let leading_axes = leading_axes
+                        .checked_add(1)
+                        .ok_or_else(|| bad("vmap scan rank overflow"))?;
+                    builder.emit(
+                        CumulativeSum {
+                            leading_axes,
+                            exclusive: *exclusive,
+                            reverse: *reverse,
+                            overflow: *overflow,
+                        },
+                        vec![args[0].clone(), n.inputs[1].clone()],
+                    )?
+                }
+                Triangular { .. } => {
+                    if !shared.contains(&n.inputs[1]) {
+                        return Err(bad(format!(
+                            "vmap node {} requires shared scalar diagonal",
+                            n.id
+                        )));
+                    }
+                    builder.emit(n.op.clone(), vec![args[0].clone(), n.inputs[1].clone()])?
+                }
                 FloatMatmul | IntegerMatmul { .. } => builder.matmul(
                     n.op.clone(),
                     &args,

@@ -19,6 +19,14 @@ pub struct TypedTensor<T: Element> {
     pub(crate) layout: Layout,
 }
 impl<T: Element> TypedTensor<T> {
+    /// Retain the requested triangle in each trailing matrix and assign the
+    /// explicit fill value to excluded positions. No dtype conversion occurs.
+    pub fn triangular(&self, diagonal: i64, upper: bool, fill: T) -> Result<Self> {
+        let mut data = self.to_vec()?;
+        aixr_core::ops::triangular_mask_in_place(&mut data, self.shape(), diagonal, upper, fill)?;
+        Self::from_vec(data, self.shape())
+    }
+
     pub fn from_vec(data: Vec<T>, shape: &[usize]) -> Result<Self> {
         let layout = Layout::contiguous(shape)?;
         if data.len() != layout.numel() {

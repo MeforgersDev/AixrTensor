@@ -141,6 +141,27 @@ fn lane(indices: &[usize], shape: &[usize], axis: Option<usize>) -> usize {
     }
 }
 impl<T: Int> TypedTensor<T> {
+    /// Native logical prefix sum with the explicitly selected overflow policy.
+    pub fn cumulative_sum(
+        &self,
+        axis: usize,
+        exclusive: bool,
+        reverse: bool,
+        policy: OverflowPolicy,
+    ) -> Result<Self> {
+        let mut data = self.to_vec()?;
+        aixr_core::ops::scan_add_in_place(
+            &mut data,
+            self.shape(),
+            axis,
+            exclusive,
+            reverse,
+            T::truncate(0),
+            |a, b| arithmetic(a, b, Arithmetic::Add, policy),
+        )?;
+        Self::from_vec(data, self.shape())
+    }
+
     pub fn arithmetic(&self, b: &Self, op: Arithmetic, policy: OverflowPolicy) -> Result<Self> {
         binary(self, b, |x, y| arithmetic(x, y, op, policy))
     }

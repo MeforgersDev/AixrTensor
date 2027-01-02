@@ -10,6 +10,7 @@ mod indexing;
 mod math;
 mod norm;
 mod reduction;
+mod scan;
 
 pub use attention::{scaled_dot_product_attention, AttentionMask, AttentionOptions};
 pub use convolution::{avg_pool2d, conv2d, max_pool2d, Conv2dOptions, Pool2dOptions};
@@ -21,6 +22,7 @@ pub use math::{
 };
 pub use norm::{layer_norm, rms_norm};
 pub use reduction::{log_softmax, logsumexp, max, mean, min, softmax, sum};
+pub use scan::{cumulative_sum, scan_add_in_place, triangular, triangular_mask_in_place};
 
 use crate::{DType, Error, Result, Tensor};
 use std::ops::{Add, Div, Mul, Neg, Sub};

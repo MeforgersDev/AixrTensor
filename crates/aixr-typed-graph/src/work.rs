@@ -116,6 +116,7 @@ pub(crate) fn node_work(op: &Op, args: &[&ValueInfo], out: &ValueInfo) -> Result
             charge(&mut w, passes, out.elements)?;
         }
         Select => charge(&mut w, 4, out.elements)?,
+        CumulativeSum { .. } | Triangular { .. } => charge(&mut w, 2, out.elements)?,
         QuantizeLinearU8 { .. } | DequantizeLinearU8 { .. } => {
             charge(&mut w, 8, out.elements)?;
             charge(&mut w, 2, args[1].elements)?;

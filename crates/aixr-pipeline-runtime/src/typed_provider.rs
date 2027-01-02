@@ -45,7 +45,8 @@ fn effect(op: &tg::Op) -> Effect {
         | Slice { .. }
         | Concat { .. }
         | Stack { .. }
-        | Select => Effect::Materialize,
+        | Select
+        | Triangular { .. } => Effect::Materialize,
         Gather { .. }
         | GatherAxis { .. }
         | GatherNd { .. }
@@ -56,7 +57,8 @@ fn effect(op: &tg::Op) -> Effect {
         | IntegerScatterNdAdd { .. }
         | FloatScatterNdAdd { .. }
         | ScatterNdSet { .. } => Effect::CheckedIndex,
-        IntegerBinary { .. }
+        CumulativeSum { .. }
+        | IntegerBinary { .. }
         | IntegerUnary { .. }
         | IntegerReduce { .. }
         | IntegerReduceAxes { .. }

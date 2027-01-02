@@ -240,6 +240,19 @@ pub enum Op {
         axis: Option<usize>,
     },
     Select,
+    /// Dynamic scalar axis (I32/I64), prefix sums in logical element order.
+    CumulativeSum {
+        /// Leading mapped dimensions excluded from dynamic axis numbering.
+        #[serde(default)]
+        leading_axes: usize,
+        exclusive: bool,
+        reverse: bool,
+        overflow: Overflow,
+    },
+    /// Dynamic I64 scalar diagonal offset; zero excluded elements.
+    Triangular {
+        upper: bool,
+    },
     FloatReduce {
         op: FloatReduce,
         axis: Option<usize>,

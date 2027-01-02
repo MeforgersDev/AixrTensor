@@ -7018,3 +7018,141 @@ fn native_onnx_channel_normalization_training_and_inference() {
     }
     println!("Native channel normalization {checks} independent scalars, {external} actual ORT, max error {max:e}");
 }
+
+#[test]
+fn native_cumsum_dynamic_axis_and_trilu_offsets() {
+    let shape = [D::N(2), D::N(2), D::N(3)];
+    let vals = [1_i64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let binary = |axis: i64, k: i64| {
+        BTreeMap::from([
+            (
+                "X".into(),
+                tg::BinaryLiteral {
+                    shape: vec![2, 2, 3],
+                    dtype: tg::DType::I64,
+                    bytes: b64(&vals),
+                },
+            ),
+            (
+                "axis".into(),
+                tg::BinaryLiteral {
+                    shape: vec![],
+                    dtype: tg::DType::I64,
+                    bytes: b64(&[axis]),
+                },
+            ),
+            (
+                "k".into(),
+                tg::BinaryLiteral {
+                    shape: vec![],
+                    dtype: tg::DType::I64,
+                    bytes: b64(&[k]),
+                },
+            ),
+        ])
+    };
+    let read = |v: &tg::BinaryLiteral| {
+        v.bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| i64::from_le_bytes(*b))
+            .collect::<Vec<_>>()
+    };
+    for reverse in [false, true] {
+        for exclusive in [false, true] {
+            for upper in [false, true] {
+                let raw = w22_model(
+                    vec![
+                        value(11, "X", 7, &shape),
+                        value(11, "axis", 7, &[]),
+                        value(11, "k", 7, &[]),
+                        node(
+                            "CumSum",
+                            &["X", "axis"],
+                            "Y",
+                            vec![
+                                attr("reverse", i64::from(reverse)),
+                                attr("exclusive", i64::from(exclusive)),
+                            ],
+                        ),
+                        node(
+                            "Trilu",
+                            &["Y", "k"],
+                            "Z",
+                            vec![attr("upper", i64::from(upper))],
+                        ),
+                        value(12, "Y", 7, &shape),
+                        value(12, "Z", 7, &shape),
+                    ],
+                    14,
+                );
+                let parsed = import_typed(&raw, &tg::Limits::default()).unwrap();
+                let mut session =
+                    TypedOnnxSession::new(parsed, Default::default(), Default::default()).unwrap();
+                for axis in [-3_i64, -2, -1, 0, 1, 2] {
+                    let canonical = axis.rem_euclid(3) as usize;
+                    let dims = [2, 2, 3];
+                    for k in [i64::MIN, -2, -1, 0, 1, 2, i64::MAX] {
+                        let out = session.run_binary(&binary(axis, k)).unwrap();
+                        let expected: Vec<i64> = (0..12)
+                            .map(|i| {
+                                let coord = [i / 6, (i / 3) % 2, i % 3];
+                                (0..dims[canonical])
+                                    .filter(|&j| {
+                                        if reverse {
+                                            j > coord[canonical]
+                                                || (!exclusive && j == coord[canonical])
+                                        } else {
+                                            j < coord[canonical]
+                                                || (!exclusive && j == coord[canonical])
+                                        }
+                                    })
+                                    .map(|j| {
+                                        let mut c = coord;
+                                        c[canonical] = j;
+                                        vals[c[0] * 6 + c[1] * 3 + c[2]]
+                                    })
+                                    .sum()
+                            })
+                            .collect();
+                        assert_eq!(read(&out["Y"]), expected);
+                        let triangle: Vec<_> = expected
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| {
+                                let d = (i % 3) as i64 - ((i / 3) % 2) as i64;
+                                if if upper { d >= k } else { d <= k } {
+                                    v
+                                } else {
+                                    0
+                                }
+                            })
+                            .collect();
+                        assert_eq!(read(&out["Z"]), triangle);
+                    }
+                }
+                assert!(session.run_binary(&binary(-4, 0)).is_err());
+                assert!(session.run_binary(&binary(3, 0)).is_err());
+                assert_eq!(session.stats().resident_plans, 1);
+            }
+        }
+    }
+    // Omitted optional offset defaults to the main diagonal; opset 13 must
+    // reject Trilu, which was introduced in opset 14.
+    let model_fields = vec![
+        value(11, "X", 7, &shape),
+        node("Trilu", &["X"], "Z", vec![]),
+        value(12, "Z", 7, &shape),
+    ];
+    assert!(import_typed(&w22_model(model_fields.clone(), 13), &tg::Limits::default()).is_err());
+    let m = import_typed(&w22_model(model_fields, 14), &tg::Limits::default()).unwrap();
+    let mut session = TypedOnnxSession::new(m, Default::default(), Default::default()).unwrap();
+    let mut only_x = binary(0, 0);
+    only_x.remove("axis");
+    only_x.remove("k");
+    assert_eq!(
+        read(&session.run_binary(&only_x).unwrap()["Z"]),
+        vec![1, 2, 3, 0, 5, 6, 7, 8, 9, 0, 11, 12]
+    );
+}

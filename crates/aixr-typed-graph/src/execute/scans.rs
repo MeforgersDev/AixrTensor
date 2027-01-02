@@ -1,0 +1,71 @@
+use super::{bad, mismatch, DType, Result, Value};
+use crate::Overflow;
+
+fn scalar_axis(value: &Value) -> Result<i64> {
+    if !(value.shape().is_empty() || value.shape() == [1]) {
+        return Err(bad("expected a scalar or one-element vector"));
+    }
+    match value {
+        Value::I32(t) => Ok(i64::from(t.to_vec()?[0])),
+        Value::I64(t) => Ok(t.to_vec()?[0]),
+        _ => Err(mismatch()),
+    }
+}
+
+fn canonical_axis(axis: i64, rank: usize) -> Result<usize> {
+    let rank = i64::try_from(rank).map_err(|_| bad("rank overflow"))?;
+    let axis = if axis < 0 {
+        axis.checked_add(rank).ok_or_else(|| bad("axis overflow"))?
+    } else {
+        axis
+    };
+    if axis < 0 || axis >= rank {
+        return Err(bad("cumulative sum axis outside rank"));
+    }
+    Ok(axis as usize)
+}
+
+pub(super) fn cumulative_sum(
+    input: &Value,
+    axis: &Value,
+    leading_axes: usize,
+    exclusive: bool,
+    reverse: bool,
+    overflow: Overflow,
+) -> Result<Value> {
+    let rank = input
+        .shape()
+        .len()
+        .checked_sub(leading_axes)
+        .ok_or_else(|| bad("scan leading axes outside rank"))?;
+    let axis = canonical_axis(scalar_axis(axis)?, rank)? + leading_axes;
+    Ok(match input {
+        Value::Float(t) => {
+            Value::Float(aixr_core::ops::cumulative_sum(t, axis, exclusive, reverse)?)
+        }
+        Value::I32(t) => {
+            Value::I32(t.cumulative_sum(axis, exclusive, reverse, overflow.native())?)
+        }
+        Value::I64(t) => {
+            Value::I64(t.cumulative_sum(axis, exclusive, reverse, overflow.native())?)
+        }
+        Value::U8(t) => Value::U8(t.cumulative_sum(axis, exclusive, reverse, overflow.native())?),
+        Value::Bool(_) => return Err(mismatch()),
+    })
+}
+
+pub(super) fn triangular(input: &Value, k: &Value, upper: bool) -> Result<Value> {
+    if input.shape().len() < 2 || k.dtype() != DType::I64 || !k.shape().is_empty() {
+        return Err(bad(
+            "triangular mask requires matrix and scalar I64 diagonal",
+        ));
+    }
+    let k = scalar_axis(k)?;
+    Ok(match input {
+        Value::Float(t) => Value::Float(aixr_core::ops::triangular(t, k, upper)?),
+        Value::I32(t) => Value::I32(t.triangular(k, upper, 0)?),
+        Value::I64(t) => Value::I64(t.triangular(k, upper, 0)?),
+        Value::U8(t) => Value::U8(t.triangular(k, upper, 0)?),
+        Value::Bool(t) => Value::Bool(t.triangular(k, upper, false)?),
+    })
+}

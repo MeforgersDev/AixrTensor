@@ -515,3 +515,23 @@ unchanged. The new explicit example modes
 `--vision-only-q8-fused-f16-rounded-norm` and
 `--vision-only-q8-fused-f16-fixed-attention` expose the candidates to the
 same original-image reference gate.
+
+## Native prefix scans and triangular masks
+
+The CPU tensor API exposes `ops::cumulative_sum` and `ops::triangular` for
+F32/F64, and integer tensors expose cumulative sums with checked, wrapping,
+or saturating arithmetic. Triangular masks also support typed Boolean
+and integer values. Produced tensors retain logical view order; excluded
+float lanes use positive zero and retained lanes preserve their bit patterns.
+Scans run in linear logical element work, including reverse and exclusive
+directions. Exclusive checked scans do not evaluate an unused final sum.
+
+The typed graph and ONNX importer admit dynamic scalar `CumSum` axes
+(I32/I64, including negative axes) and `Trilu` I64 diagonal offsets
+(opset 14+, default upper/main diagonal). The data shape remains unchanged;
+dynamic scalar values do not require a new compiled plan. Device capability
+admission rejects these two operators on strict Vulkan until native device
+kernels are available. Explicit CPU placement can execute them using the
+same native operations. Graph vmap supports shared scalar axes and
+diagonal offsets, preserving all leading mapped dimensions and rejecting
+per-lane scalar parameters. No implicit device fallback is introduced.

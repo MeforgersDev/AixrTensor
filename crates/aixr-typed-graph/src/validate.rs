@@ -108,7 +108,9 @@ fn arity(op: &Op) -> usize {
         | Gather { .. }
         | IndexSelect { .. }
         | GatherAxis { .. }
-        | GatherNd { .. } => 2,
+        | GatherNd { .. }
+        | CumulativeSum { .. }
+        | Triangular { .. } => 2,
         Select
         | QuantizeLinearU8 { .. }
         | DequantizeLinearU8 { .. }
@@ -182,6 +184,26 @@ fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
     let a = args[0];
     let dt = a.dtype;
     let (shape, dtype) = match op {
+        CumulativeSum { leading_axes, .. } => {
+            let axis = args[1];
+            if a.shape.len() <= *leading_axes
+                || !(dt.is_float() || dt.is_integer())
+                || !matches!(axis.dtype, DType::I32 | DType::I64)
+                || !(axis.shape.is_empty() || axis.shape == [1])
+            {
+                return Err(bad("cumulative sum data or scalar axis contract"));
+            }
+            (a.shape.clone(), dt)
+        }
+        Triangular { .. } => {
+            let k = args[1];
+            if a.shape.len() < 2 || k.dtype != DType::I64 || !k.shape.is_empty() {
+                return Err(bad(
+                    "triangular mask requires rank>=2 and scalar I64 diagonal",
+                ));
+            }
+            (a.shape.clone(), dt)
+        }
         FloatBinary { .. } | IntegerBinary { .. } | Compare { .. } | Logical { .. } => {
             let b = args[1];
             if dt != b.dtype {
