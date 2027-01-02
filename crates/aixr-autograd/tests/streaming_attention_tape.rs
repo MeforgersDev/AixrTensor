@@ -57,9 +57,9 @@ fn native_streaming_tape_recomputes_and_owns_mask() {
         .vjp_graph(&out, &seedvar, GraphAdLimits::default())
         .unwrap();
     let dq = recorded.get(&q).unwrap().unwrap();
-    assert!(t.requires_grad(&dq).unwrap());
+    assert!(t.requires_grad(dq).unwrap());
     assert_eq!(
-        t.value(&dq).unwrap().to_vec_f64().unwrap(),
+        t.value(dq).unwrap().to_vec_f64().unwrap(),
         got.get(&q).unwrap().unwrap().to_vec_f64().unwrap()
     );
     let d = Tensor::ones(q0.shape(), DType::F64).unwrap();
@@ -97,7 +97,7 @@ fn native_streaming_tape_recomputes_and_owns_mask() {
     )
     .unwrap();
     let got_h = t
-        .jvp_graph(&dq, &[(q.clone(), dir.clone())], GraphAdLimits::default())
+        .jvp_graph(dq, &[(q.clone(), dir.clone())], GraphAdLimits::default())
         .unwrap();
     assert_eq!(
         t.value(&got_h).unwrap().to_vec_f64().unwrap(),
@@ -111,7 +111,7 @@ fn native_streaming_tape_recomputes_and_owns_mask() {
         t.value(&j).unwrap().to_vec_f64().unwrap(),
         expected_j.to_vec_f64().unwrap()
     );
-    let rev = t.backward_with_seed(&dq, &d).unwrap();
+    let rev = t.backward_with_seed(dq, &d).unwrap();
     assert_eq!(
         rev.get(&seedvar).unwrap().unwrap().to_vec_f64().unwrap(),
         expected_j.to_vec_f64().unwrap()
@@ -182,7 +182,7 @@ fn mixed_dtype_and_shared_input_recorded_hvp() {
     .unwrap();
     let hvp = t
         .jvp_graph(
-            &recorded.get(&q).unwrap().unwrap(),
+            recorded.get(&q).unwrap().unwrap(),
             &[(q.clone(), dxv.clone())],
             GraphAdLimits::default(),
         )
