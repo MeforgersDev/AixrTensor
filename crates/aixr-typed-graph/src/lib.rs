@@ -33,8 +33,10 @@ use std::fmt;
 pub use validate::{infer_native_value, native_value_info, validate, ValidatedGraph, ValueInfo};
 #[cfg(feature = "vulkan")]
 pub use vulkan::{
-    execute_vulkan, execute_vulkan_cancelled, execute_vulkan_fused_validated,
-    execute_vulkan_validated, validate_vulkan, FusionReport, TypedVulkanReport, TypedVulkanStats,
+    download_vulkan_binary, execute_vulkan, execute_vulkan_cancelled,
+    execute_vulkan_fused_validated, execute_vulkan_resident, execute_vulkan_validated,
+    upload_vulkan_binary, validate_vulkan, FusionReport, ResidentVulkanReport, TypedVulkanReport,
+    TypedVulkanStats,
 };
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphError(String);

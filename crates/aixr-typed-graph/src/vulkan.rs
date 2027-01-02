@@ -1119,3 +1119,237 @@ fn execute_vulkan_internal(
         fusion_report,
     ))
 }
+
+/// Resident-valued result of a validated graph segment. External tensors
+/// retain their native device leases; no input/output tensor bytes are
+/// transferred except uploads of graph-declared constants.
+pub struct ResidentVulkanReport {
+    pub outputs: BTreeMap<String, GpuTypedTensor>,
+    pub admitted_resident_word_bytes: u64,
+    pub executed_nodes: usize,
+    pub stats: TypedVulkanStats,
+}
+/// Execute a concrete validated graph over existing Vulkan buffers. This
+/// entry is intended for composing dynamically shaped graph segments.
+/// Unsupported operations fail preflight; foreign-device tensors, dtype
+/// and shape mismatches are rejected before dispatch. The only readbacks
+/// are native checked-arithmetic status words; outputs remain resident.
+pub fn execute_vulkan_resident(
+    g: &ValidatedGraph,
+    inputs: &BTreeMap<String, GpuTypedTensor>,
+    gpu: &VulkanBackend,
+    max_resident_bytes: u64,
+    cancel: &crate::CancellationToken,
+) -> Result<ResidentVulkanReport> {
+    let checkpoint = || {
+        if cancel.is_cancelled() {
+            Err(bad("resident Vulkan segment cancelled"))
+        } else {
+            Ok(())
+        }
+    };
+    checkpoint()?;
+    let admitted = validate_vulkan(g, gpu, max_resident_bytes)?;
+    if inputs.len()
+        != g.graph
+            .inputs
+            .iter()
+            .filter(|i| i.constant.is_none())
+            .count()
+    {
+        return Err(bad("resident segment input count"));
+    }
+    let mut uses = BTreeMap::<&str, usize>::new();
+    for n in &g.graph.nodes {
+        for id in &n.inputs {
+            *uses.entry(id).or_insert(0) += 1;
+        }
+    }
+    for id in &g.graph.outputs {
+        *uses.entry(id).or_insert(0) += 1;
+    }
+    let mut values = BTreeMap::<&str, GpuTypedTensor>::new();
+    // Validate every external buffer, even unused ones. Reshape to its
+    // identical shape proves ownership and native geometry; it only aliases.
+    for i in &g.graph.inputs {
+        if i.constant.is_some() {
+            if inputs.contains_key(&i.id) {
+                return Err(bad("resident constant override"));
+            }
+            continue;
+        }
+        let t = inputs
+            .get(&i.id)
+            .ok_or_else(|| bad("resident missing input"))?;
+        if t.shape() != i.shape || t.dtype() != dtype(i.dtype)? {
+            return Err(bad("resident input metadata mismatch"));
+        }
+        let checked = vk(gpu.typed_reshape(t, t.shape()))?;
+        if uses.get(i.id.as_str()).copied().unwrap_or(0) != 0 {
+            values.insert(&i.id, checked);
+        }
+    }
+    let before = gpu.stats();
+    for i in &g.graph.inputs {
+        checkpoint()?;
+        if let Some(d) = &i.constant {
+            if uses.get(i.id.as_str()).copied().unwrap_or(0) != 0 {
+                values.insert(&i.id, upload(gpu, d, &i.shape)?);
+            }
+        }
+    }
+    for &index in g.order() {
+        checkpoint()?;
+        let n = &g.graph.nodes[index];
+        let args = n
+            .inputs
+            .iter()
+            .map(|id| {
+                values
+                    .get(id.as_str())
+                    .ok_or_else(|| bad("resident missing argument"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let out =
+            dispatch(gpu, &n.op, &args).map_err(|e| bad(format!("resident node {}: {e}", n.id)))?;
+        let meta = &g.values[&n.id];
+        if out.shape() != meta.shape || out.dtype() != dtype(meta.dtype)? {
+            return Err(bad("resident output metadata mismatch"));
+        }
+        for id in &n.inputs {
+            let rem = uses
+                .get_mut(id.as_str())
+                .ok_or_else(|| bad("resident missing use count"))?;
+            *rem = rem
+                .checked_sub(1)
+                .ok_or_else(|| bad("resident use count underflow"))?;
+            if *rem == 0 {
+                values.remove(id.as_str());
+            }
+        }
+        if uses.get(n.id.as_str()).copied().unwrap_or(0) != 0 {
+            values.insert(&n.id, out);
+        }
+    }
+    checkpoint()?;
+    let outputs = g
+        .graph
+        .outputs
+        .iter()
+        .map(|id| {
+            Ok((
+                id.clone(),
+                values
+                    .remove(id.as_str())
+                    .ok_or_else(|| bad("resident missing output"))?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(ResidentVulkanReport {
+        outputs,
+        admitted_resident_word_bytes: admitted,
+        executed_nodes: g.order().len(),
+        stats: TypedVulkanStats::delta(before, gpu.stats()),
+    })
+}
+
+/// Exact binary upload preserving float payloads. No JSON conversion.
+pub fn upload_vulkan_binary(
+    gpu: &VulkanBackend,
+    value: &crate::BinaryLiteral,
+    limits: &Limits,
+) -> Result<GpuTypedTensor> {
+    crate::binary::check_literal(value, limits)?;
+    if value.bytes.len() > limits.max_logical_bytes {
+        return Err(bad("resident binary input byte budget"));
+    }
+    let b = &value.bytes;
+    let shape = &value.shape;
+    let output = match value.dtype {
+        DType::F32 => gpu.upload_typed(
+            TypedHostData::F32Bits(
+                &b.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|x| u32::from_le_bytes(*x))
+                    .collect::<Vec<_>>(),
+            ),
+            shape,
+        ),
+        DType::F64 => gpu.upload_typed(
+            TypedHostData::F64Bits(
+                &b.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|x| u64::from_le_bytes(*x))
+                    .collect::<Vec<_>>(),
+            ),
+            shape,
+        ),
+        DType::I32 => gpu.upload_typed(
+            TypedHostData::I32(
+                &b.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|x| i32::from_le_bytes(*x))
+                    .collect::<Vec<_>>(),
+            ),
+            shape,
+        ),
+        DType::I64 => gpu.upload_typed(
+            TypedHostData::I64(
+                &b.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|x| i64::from_le_bytes(*x))
+                    .collect::<Vec<_>>(),
+            ),
+            shape,
+        ),
+        DType::U8 => gpu.upload_typed(TypedHostData::U8(b), shape),
+        DType::Bool => gpu.upload_typed(
+            TypedHostData::Bool(&b.iter().map(|&v| v != 0).collect::<Vec<_>>()),
+            shape,
+        ),
+    };
+    vk(output)
+}
+/// Explicit exact binary boundary. The caller decides when to download.
+pub fn download_vulkan_binary(
+    gpu: &VulkanBackend,
+    value: &GpuTypedTensor,
+    limits: &Limits,
+) -> Result<crate::BinaryLiteral> {
+    let dt = match value.dtype() {
+        TypedDType::F32 => DType::F32,
+        TypedDType::F64 => DType::F64,
+        TypedDType::I32 => DType::I32,
+        TypedDType::I64 => DType::I64,
+        TypedDType::U8 => DType::U8,
+        TypedDType::Bool => DType::Bool,
+        _ => return Err(bad("resident dtype outside typed graph schema")),
+    };
+    if value.shape().iter().any(|&d| d > limits.max_elements) {
+        return Err(bad("resident binary output axis budget"));
+    }
+    let info = crate::native_value_info(value.shape().to_vec(), dt, limits)?;
+    if info.logical_bytes > limits.max_logical_bytes {
+        return Err(bad("resident binary output byte budget"));
+    }
+    let bytes = match vk(gpu.download_typed(value))? {
+        TypedValues::F32Bits(v) => v.into_iter().flat_map(u32::to_le_bytes).collect(),
+        TypedValues::F64Bits(v) => v.into_iter().flat_map(u64::to_le_bytes).collect(),
+        TypedValues::I32(v) => v.into_iter().flat_map(i32::to_le_bytes).collect(),
+        TypedValues::I64(v) => v.into_iter().flat_map(i64::to_le_bytes).collect(),
+        TypedValues::U8(v) => v,
+        TypedValues::Bool(v) => v.into_iter().map(u8::from).collect(),
+        _ => return Err(bad("resident binary download dtype")),
+    };
+    let result = crate::BinaryLiteral {
+        shape: value.shape().to_vec(),
+        dtype: dt,
+        bytes,
+    };
+    crate::binary::check_literal(&result, limits)?;
+    Ok(result)
+}

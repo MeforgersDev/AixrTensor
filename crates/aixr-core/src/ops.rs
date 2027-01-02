@@ -10,6 +10,7 @@ mod encoding;
 mod indexing;
 mod math;
 mod matmul_kernels;
+mod matmul_panels;
 mod norm;
 mod reduction;
 mod scan;
@@ -68,12 +69,25 @@ trait Float:
     fn is_sign_negative(self) -> bool;
     fn read(input: &Tensor) -> Result<Vec<Self>>;
     fn matmul_read(input: &Tensor) -> Result<Cow<'_, [Self]>>;
-    fn matmul_dense(a: &[Self], b: &[Self], out: &mut [Self], m: usize, k: usize, n: usize);
+    fn matmul_dense(
+        a: &[Self],
+        b: &[Self],
+        out: &mut [Self],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()>;
+    fn matmul_storage(input: &Tensor) -> Option<&[Self]>;
+    fn matmul_views(
+        a: matmul_panels::MatrixView<'_, Self>,
+        b: matmul_panels::MatrixView<'_, Self>,
+        out: &mut [Self],
+    ) -> Result<()>;
     fn tensor(data: Vec<Self>, shape: &[usize]) -> Result<Tensor>;
 }
 
 macro_rules! native_float {
-    ($t:ty, $read:ident, $construct:ident, $dtype:ident, $slice:ident, $kernel:ident) => {
+    ($t:ty, $read:ident, $construct:ident, $dtype:ident, $slice:ident, $kernel:ident, $storage:ident) => {
         impl Float for $t {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -137,8 +151,26 @@ macro_rules! native_float {
                 m: usize,
                 k: usize,
                 n: usize,
-            ) {
+            ) -> Result<()> {
+                if matmul_panels::use_packed(m, k, n) {
+                    return matmul_panels::$kernel(
+                        matmul_panels::MatrixView::dense(a, m, k)?,
+                        matmul_panels::MatrixView::dense(b, k, n)?,
+                        out,
+                    );
+                }
                 matmul_kernels::$kernel(a, b, out, m, k, n);
+                Ok(())
+            }
+            fn matmul_storage(input: &Tensor) -> Option<&[Self]> {
+                input.$storage()
+            }
+            fn matmul_views(
+                a: matmul_panels::MatrixView<'_, Self>,
+                b: matmul_panels::MatrixView<'_, Self>,
+                out: &mut [Self],
+            ) -> Result<()> {
+                matmul_panels::$kernel(a, b, out)
             }
             fn tensor(data: Vec<Self>, shape: &[usize]) -> Result<Tensor> {
                 Tensor::$construct(data, shape)
@@ -146,8 +178,24 @@ macro_rules! native_float {
         }
     };
 }
-native_float!(f32, to_vec_f32, from_f32, F32, as_f32_slice, matrix_f32);
-native_float!(f64, to_vec_f64, from_f64, F64, as_f64_slice, matrix_f64);
+native_float!(
+    f32,
+    to_vec_f32,
+    from_f32,
+    F32,
+    as_f32_slice,
+    matrix_f32,
+    storage_f32
+);
+native_float!(
+    f64,
+    to_vec_f64,
+    from_f64,
+    F64,
+    as_f64_slice,
+    matrix_f64,
+    storage_f64
+);
 
 fn promoted(a: &Tensor, b: &Tensor) -> DType {
     if a.dtype() == DType::F64 || b.dtype() == DType::F64 {

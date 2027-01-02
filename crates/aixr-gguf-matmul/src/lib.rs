@@ -2,6 +2,7 @@
 //! F32 accumulation in increasing inner-index order. No activation quantization.
 use aixr_gguf::{IqGridBlock, KBlock, LowBitBlock, TensorData, Type};
 use aixr_precision::{Bf16, F16};
+mod activation_panel;
 mod q8_activation;
 pub use q8_activation::Q8ActivationPolicy;
 
@@ -253,10 +254,26 @@ impl<'a> Matrix<'a> {
             .try_reserve_exact(outputs)
             .map_err(|_| Error::Allocation)?;
         output.resize(outputs, 0.0);
-        // Output is [batch,rows]. All row accumulators are written directly
-        // into the output; the only decoded weight lives in a scalar register.
+        // A bounded transposed activation panel keeps independent batch
+        // lanes contiguous and makes every decoded compact coefficient
+        // reusable without strided output updates. Small or oversized
+        // tiles use the original allocation-free scalar path.
+        let mut panel = activation_panel::ActivationPanel::new(
+            self.cols,
+            batch.min(config.activation_tile),
+            self.rows,
+        );
         for tile_start in (0..batch).step_by(config.activation_tile) {
             let tile_end = tile_start.saturating_add(config.activation_tile).min(batch);
+            if let Some(p) = panel.as_mut().filter(|_| tile_end - tile_start >= 4) {
+                p.product(
+                    self,
+                    &activation[tile_start * self.cols..tile_end * self.cols],
+                    &mut output[tile_start * self.rows..tile_end * self.rows],
+                    tile_end - tile_start,
+                );
+                continue;
+            }
             for (r, row) in self.bytes.chunks_exact(self.row_bytes).enumerate() {
                 visit_row(self.dtype, row, |col, weight| {
                     for b in tile_start..tile_end {

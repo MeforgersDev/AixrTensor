@@ -52,7 +52,7 @@ impl Matrix<'_> {
     /// binary16 scale and nearest-with-ties-away signed integers. Use exact
     /// signed integer block dot products, then accumulate scaled F32 blocks.
     /// A tile bounds temporary activation memory; encoded weights remain
-    /// borrowed throughout. This method supports Q8_0 weights only.
+    /// borrowed throughout. This method supports Q8_0 and Q4_0 signed blocks.
     pub fn matmul_q8_activation(
         &self,
         activation: &[f32],
@@ -73,7 +73,7 @@ impl Matrix<'_> {
         config: Config,
         policy: Q8ActivationPolicy,
     ) -> Result<Product> {
-        if self.dtype != Type::Q8_0 {
+        if !matches!(self.dtype, Type::Q8_0 | Type::Q4_0) {
             return Err(Error::UnsupportedActivationPolicy);
         }
         if config.activation_tile == 0 {
@@ -106,6 +106,9 @@ impl Matrix<'_> {
         let fused = policy != Q8ActivationPolicy::ScalarNearestAway;
         let use_simd =
             policy == Q8ActivationPolicy::FusedEightLaneNearestEven && fused_simd::available();
+        let exact_simd = policy != Q8ActivationPolicy::FusedEightLaneNearestEvenPortable
+            && fused_simd::exact_available();
+        let block_width = self.dtype.block().1;
         let mut lanes = Vec::new();
         if fused {
             lanes
@@ -131,25 +134,29 @@ impl Matrix<'_> {
                     lanes.clear();
                     lanes.resize(end - start, [0f32; 8]);
                 }
-                for (block_index, w) in row.as_chunks::<34>().0.iter().enumerate() {
+                for (block_index, w) in row.chunks_exact(block_width).enumerate() {
                     let weight_scale = half([w[0], w[1]]);
+                    let codes: [u8; 32] = match self.dtype {
+                        Type::Q8_0 => w[2..].try_into().expect("checked Q8 block"),
+                        Type::Q4_0 => fused_simd::unpack_q4(
+                            w[2..].try_into().expect("checked Q4 block"),
+                            exact_simd,
+                        ),
+                        _ => unreachable!("checked packed activation weight type"),
+                    };
                     for b in start..end {
                         let a = &packed[(b - start) * per_row + block_index];
                         let scale = weight_scale * a.scale;
                         match policy {
                             Q8ActivationPolicy::ScalarNearestAway => {
-                                let dot = w[2..]
-                                    .iter()
-                                    .zip(&a.values)
-                                    .map(|(&w, &q)| i32::from(w as i8) * i32::from(q))
-                                    .sum::<i32>();
+                                let dot = fused_simd::exact_dot(&codes, &a.values, exact_simd);
                                 output[b * self.rows + r] += scale * dot as f32;
                             }
                             Q8ActivationPolicy::FusedEightLaneNearestEven
                             | Q8ActivationPolicy::FusedEightLaneNearestEvenPortable => {
                                 fused_simd::update(
                                     &mut lanes[b - start],
-                                    w[2..].try_into().expect("checked Q8 block"),
+                                    &codes,
                                     &a.values,
                                     scale,
                                     use_simd,

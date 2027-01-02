@@ -7948,3 +7948,60 @@ fn native_vulkan_dynamic_selection_graphs() {
         gpu.stats().dispatches
     );
 }
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn native_vulkan_composed_dynamic_selection_graph() {
+    use aixr_vulkan::{enumerate_devices, AdapterPolicy, VulkanBackend};
+    use tg::DType::*;
+    let d = enumerate_devices().unwrap().remove(0);
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        assert_eq!(gpu.info().kind, aixr_vulkan::AdapterKind::SoftwareCpu);
+    }
+    let model = w22_model(
+        vec![
+            w22_decl(11, "x", I64, &[2, 3]),
+            w22_decl(11, "mask", Bool, &[3]),
+            node("Compress", &["x", "mask"], "packed", vec![attr("axis", -1)]),
+            node("NonZero", &["packed"], "coords", vec![]),
+            node("Transpose", &["coords"], "y", vec![attrs("perm", &[1, 0])]),
+            value(13, "packed", 7, &[D::N(2), D::S("columns")]),
+            value(13, "coords", 7, &[D::N(2), D::S("hits")]),
+            value(12, "y", 7, &[D::S("hits"), D::N(2)]),
+        ],
+        13,
+    );
+    let l = tg::Limits::default();
+    let m = import_typed(&model, &l).unwrap();
+    for mask in [[1, 0, 1], [0, 1, 0], [0, 0, 0]] {
+        let input = tg::BinaryTensorSet::from([
+            (
+                "x".into(),
+                tensor_nums(I64, vec![2, 3], &[0, 7, 0, 9, 0, 11]),
+            ),
+            ("mask".into(), tensor_nums(Bool, vec![3], &mask)),
+        ]);
+        let before = gpu.stats();
+        let out = m
+            .run_selection_vulkan_binary(&input, &BTreeMap::new(), &gpu, 1 << 20)
+            .unwrap();
+        let after = gpu.stats();
+        assert_eq!(out, w22_run(&model, &input));
+        assert_eq!(after.tensor_upload_bytes - before.tensor_upload_bytes, 52);
+        assert_eq!(
+            after.download_bytes - before.download_bytes,
+            after.validation_download_bytes - before.validation_download_bytes
+                + out["y"].bytes.len() as u64
+        );
+        assert!(m
+            .run_selection_vulkan_binary(&input, &BTreeMap::new(), &gpu, 32)
+            .is_err());
+        let cancel = tg::CancellationToken::new();
+        cancel.cancel();
+        assert!(m
+            .run_selection_vulkan_composed(&input, &BTreeMap::new(), &gpu, 1 << 20, &cancel)
+            .is_err());
+    }
+}

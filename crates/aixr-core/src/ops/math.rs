@@ -322,14 +322,68 @@ fn matmul_layout(a: &[usize], b: &[usize]) -> Result<MatmulLayout> {
         k,
     })
 }
+fn physical_batch_base(t: &Tensor, output_batch: &[usize], mut flat: usize) -> Result<usize> {
+    let source_rank = t.rank().saturating_sub(2);
+    let pad = output_batch.len() - source_rank;
+    let mut base = t.layout().offset();
+    for axis in (0..output_batch.len()).rev() {
+        let coord = flat % output_batch[axis];
+        flat /= output_batch[axis];
+        if axis >= pad && t.shape()[axis - pad] != 1 {
+            base = checked_add(base, checked_product(coord, t.strides()[axis - pad])?)?;
+        }
+    }
+    Ok(base)
+}
+fn matrix_strides(t: &Tensor, left: bool) -> (usize, usize) {
+    if t.rank() == 1 {
+        if left {
+            (0, t.strides()[0])
+        } else {
+            (t.strides()[0], 0)
+        }
+    } else {
+        (t.strides()[t.rank() - 2], t.strides()[t.rank() - 1])
+    }
+}
 fn matmul_typed<T: Float>(a: &Tensor, b: &Tensor, l: &MatmulLayout) -> Result<Tensor> {
     let out_len = checked_numel(&l.output)?;
     let mut output = initialized(out_len, T::ZERO)?;
     if out_len == 0 || l.k == 0 {
         return T::tensor(output, &l.output);
     }
-    // Borrow native contiguous storage; copy only logical strided views
-    // or a dtype promotion. The common dense path has no input copies.
+    // Native same-dtype strided/broadcast operands use physical views.
+    // A matrix transpose or broadcast is not materialized as a dense tensor.
+    if !a.is_contiguous() || !b.is_contiguous() {
+        if let (Some(av), Some(bv)) = (T::matmul_storage(a), T::matmul_storage(b)) {
+            let (ars, acs) = matrix_strides(a, true);
+            let (brs, bcs) = matrix_strides(b, false);
+            let out_matrix = checked_product(l.m, l.n)?;
+            for batch in 0..checked_numel(&l.batch)? {
+                let av = super::matmul_panels::MatrixView::new(
+                    av,
+                    physical_batch_base(a, &l.batch, batch)?,
+                    l.m,
+                    l.k,
+                    ars,
+                    acs,
+                )?;
+                let bv = super::matmul_panels::MatrixView::new(
+                    bv,
+                    physical_batch_base(b, &l.batch, batch)?,
+                    l.k,
+                    l.n,
+                    brs,
+                    bcs,
+                )?;
+                let start = checked_product(batch, out_matrix)?;
+                T::matmul_views(av, bv, &mut output[start..start + out_matrix])?;
+            }
+            return T::tensor(output, &l.output);
+        }
+    }
+    // Borrow native contiguous storage; materialize only a mixed dtype
+    // promotion or strided operand that cannot expose this physical dtype.
     let av = T::matmul_read(a)?;
     let bv = T::matmul_read(b)?;
     let a_batch_strides = broadcast_strides(&l.a_batch, &l.batch)?;
@@ -348,7 +402,7 @@ fn matmul_typed<T: Float>(a: &Tensor, b: &Tensor, l: &MatmulLayout) -> Result<Te
             checked_product(batch_count, l.m)?,
             l.k,
             l.n,
-        );
+        )?;
     } else {
         for batch in 0..batch_count {
             let a_base =
@@ -363,7 +417,7 @@ fn matmul_typed<T: Float>(a: &Tensor, b: &Tensor, l: &MatmulLayout) -> Result<Te
                 l.m,
                 l.k,
                 l.n,
-            );
+            )?;
         }
     }
     T::tensor(output, &l.output)

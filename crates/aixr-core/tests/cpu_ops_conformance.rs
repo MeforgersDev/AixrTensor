@@ -1081,3 +1081,96 @@ fn register_tiled_matmul_preserves_native_rounding_and_batches() {
     }
     println!("REGISTER_TILED_NATIVE_EXACT {checked} scalars");
 }
+
+#[test]
+fn packed_panels_and_physical_strides_preserve_order() {
+    // Non-multiple dimensions span multiple K/N/M cache blocks and
+    // exercise both register tails and nonzero backing offsets.
+    let (m, k, n) = (131, 259, 263);
+    let a: Vec<f32> = (0..m * k)
+        .map(|i| ((i * 7 % 97) as f32 - 48.) * 0.00231)
+        .collect();
+    let w: Vec<f32> = (0..n * k)
+        .map(|i| ((i * 19 % 103) as f32 - 51.) * 0.00379)
+        .collect();
+    let lhs = Tensor::from_f32(a.clone(), &[m, k]).unwrap();
+    let mut backing = vec![0.; k];
+    backing.extend_from_slice(&w);
+    let rhs = Tensor::from_f32(backing, &[n + 1, k])
+        .unwrap()
+        .slice(0, 1, n + 1, 1)
+        .unwrap()
+        .transpose(0, 1)
+        .unwrap();
+    assert!(!rhs.is_contiguous());
+    let got = ops::matmul(&lhs, &rhs).unwrap();
+    let dense = rhs.contiguous().unwrap();
+    let contiguous = ops::matmul(&lhs, &dense).unwrap();
+    assert_eq!(
+        got.to_vec_f32()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        contiguous
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>()
+    );
+    let values = got.to_vec_f32().unwrap();
+    for i in [0, 3, 7, 8, 127, 128, 130] {
+        for j in [0, 7, 15, 16, 31, 32, 127, 128, 255, 256, 262] {
+            let expected = (0..k).fold(0.0f32, |acc, p| acc + a[i * k + p] * w[j * k + p]);
+            assert_eq!(values[i * n + j].to_bits(), expected.to_bits());
+        }
+    }
+    // F64, nonzero offsets + zero-stride broadcast, both batch axes.
+    let m = 9;
+    let k = 137;
+    let n = 17;
+    let weights: Vec<f64> = (0..n * k)
+        .map(|i| ((i * 17 % 61) as f64 - 30.) * 0.001337)
+        .collect();
+    let x: Vec<f64> = (0..2 * m * k * 2)
+        .map(|i| ((i * 13 % 71) as f64 - 35.) * 0.002713)
+        .collect();
+    let x = Tensor::from_f64(x, &[2, 1, m, k * 2])
+        .unwrap()
+        .slice(3, 0, k * 2, 2)
+        .unwrap();
+    let w = Tensor::from_f64(weights.clone(), &[1, 1, n, k])
+        .unwrap()
+        .transpose(2, 3)
+        .unwrap()
+        .broadcast_to(&[1, 3, k, n])
+        .unwrap();
+    let y = ops::matmul(&x, &w).unwrap();
+    assert_eq!(y.shape(), [2, 3, m, n]);
+    let expected = ops::matmul(&x.contiguous().unwrap(), &w.contiguous().unwrap()).unwrap();
+    assert_eq!(
+        y.to_vec_f64()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        expected
+            .to_vec_f64()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>()
+    );
+    // Thin strided path consumes the original transposed row.
+    let x = Tensor::from_f64(vec![0.25; k], &[k]).unwrap();
+    let w = Tensor::from_f64(weights.clone(), &[n, k])
+        .unwrap()
+        .transpose(0, 1)
+        .unwrap();
+    let y = ops::matmul(&x, &w).unwrap().to_vec_f64().unwrap();
+    for (j, &actual) in y.iter().enumerate() {
+        let want = (0..k).fold(0., |v, p| v + 0.25 * weights[j * k + p]);
+        assert_eq!(actual.to_bits(), want.to_bits());
+    }
+}

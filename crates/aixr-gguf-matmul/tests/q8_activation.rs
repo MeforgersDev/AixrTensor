@@ -165,3 +165,103 @@ fn q8_activation_batched_policy_and_ggml() {
     println!("Fused eight-lane Q8 portable policy: {direct_exact} bit-exact actual AVX2 GGML direct dot results.");
     println!("Packed Q8 activation native 27 geometries, {count} independent F64 values, {external} actual GGML values, maximum error {max_error:e}");
 }
+
+#[test]
+fn q4_weights_q8_activation_and_panel_exactness() {
+    let rows = 11;
+    let cols = 96;
+    let batch = 9;
+    let mut w = vec![];
+    for r in 0..rows {
+        for b in 0..cols / 32 {
+            w.extend_from_slice(&[0x3000u16, 0x3400, 0x3800][(r + b) % 3].to_le_bytes());
+            w.extend((0..16).map(|j| ((r * 13 + b * 31 + j * 51) % 256) as u8));
+        }
+    }
+    let x: Vec<_> = (0..batch * cols)
+        .map(|i| ((i * 37 % 503) as f32 - 251.) / 251.)
+        .collect();
+    let m = Matrix::new(Type::Q4_0, rows, cols, &w, Limits::default()).unwrap();
+    let scalar = m
+        .matmul_q8_activation(&x, batch, Config::default())
+        .unwrap();
+    let fused = m
+        .matmul_q8_activation_with_policy(
+            &x,
+            batch,
+            Config::default(),
+            Q8ActivationPolicy::FusedEightLaneNearestEven,
+        )
+        .unwrap();
+    let portable = m
+        .matmul_q8_activation_with_policy(
+            &x,
+            batch,
+            Config::default(),
+            Q8ActivationPolicy::FusedEightLaneNearestEvenPortable,
+        )
+        .unwrap();
+    assert_eq!(
+        fused.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        portable
+            .values
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+    for b in 0..batch {
+        for r in 0..rows {
+            let mut expected = 0f32;
+            for block in 0..cols / 32 {
+                let a = &x[b * cols + block * 32..b * cols + (block + 1) * 32];
+                let d = a.iter().map(|v| v.abs()).fold(0., f32::max) / 127.;
+                let scale = F16::from_f32(d).to_f32();
+                let w = &w[(r * cols / 32 + block) * 18..(r * cols / 32 + block + 1) * 18];
+                let sw = F16::from_bits(u16::from_le_bytes([w[0], w[1]])).to_f32();
+                let dot = a
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let weight =
+                            i32::from((w[2 + i % 16] >> if i < 16 { 0 } else { 4 }) & 15) - 8;
+                        let q = if scale == 0. {
+                            0
+                        } else {
+                            (v * (1. / d)).round().clamp(-127., 127.) as i32
+                        };
+                        weight * q
+                    })
+                    .sum::<i32>();
+                expected += (sw * scale) * dot as f32;
+            }
+            assert_eq!(scalar.values[b * rows + r].to_bits(), expected.to_bits());
+        }
+    }
+    // Default F32 activation path preserves the reference scalar rounding
+    // across the packed batch and its non-multiple tail.
+    let a = m
+        .matmul(
+            &x,
+            batch,
+            Config {
+                activation_tile: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let b = m
+        .matmul(
+            &x,
+            batch,
+            Config {
+                activation_tile: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        a.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        b.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(b.stats.scalar_weight_decodes, rows * cols * 2);
+}

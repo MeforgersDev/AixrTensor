@@ -608,8 +608,37 @@ The strict native Vulkan backend provides resident `typed_nonzero` and
 readback and a separate device output dispatch (omitted for empty output).
 The count and ordered gather profile is bounded to 65,536 elements;
 no CPU tensor scan or fallback is used. The ONNX
-`run_selection_vulkan_binary` route accepts single-node graphs and explicit
-resident-byte limits. General multi-node dynamic Vulkan scheduling is not
-yet supported; the ordinary strict static graph route rejects such graphs.
+`run_selection_vulkan_binary` route now accepts composed graphs with
+explicit resident-byte limits. Dynamic results remain native; subsequent
+supported ordinary nodes lower against the concrete device shapes and run
+through `execute_vulkan_resident`. Exact binary I/O occurs at explicit
+boundaries only, and last-use retirement releases intermediate leases.
+Dynamic metadata is admitted from initial inputs, initializers, and
+compiler-known Shape values; arbitrary computed shape tensors are rejected
+rather than downloaded implicitly. The static graph route still rejects
+data-dependent selection, since static admission cannot predict cardinality.
 These are bounded device functionality profiles, not throughput or
 physical GPU qualification claims.
+
+
+### Packed CPU panels and compact batch execution
+
+The core matmul now selects bounded two-level packed A/B cache panels for
+substantial SIMD-suitable contractions, in addition to the earlier direct
+register tiles. It borrows checked physical views (including transposed,
+sliced, and stride-zero batch axes) without full dense materialization,
+packs only active cache panels, and preserves ascending K order with
+separate native multiply/add. AVX2/AVX-512 partial rows/columns use
+initialized padding and bounded output copies. Scratch failure selects the
+ordered direct path. The previous small/contiguous entry remains available.
+The shape threshold is an initial routing heuristic, not a measured
+performance guarantee.
+
+Compact GGUF default F32 projection now reuses a bounded transposed batch
+activation panel across decoded weight rows, preserving exact scalar
+rounding, with a 2 MiB scratch cap and direct fallback. Explicit Q8
+activation policies also support Q4_0 signed weights; the optimized integer
+dot widens signed bytes before accumulation, without saturating pairwise
+products. Existing model policy selection is unchanged. Full comparative
+performance and physical hardware validation are separate from feature
+implementation.

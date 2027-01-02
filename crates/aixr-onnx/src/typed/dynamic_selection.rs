@@ -424,8 +424,8 @@ impl TypedOnnxSession {
 impl TypedOnnxModel {
     /// Strict single-node dynamic selection on the chosen native Vulkan
     /// adapter. Admission uses metadata only; the device computes the count
-    /// and exact payload. Multi-node graphs require the CPU session until a
-    /// resident dynamic graph scheduler is available.
+    /// and exact payload. Multi-node graphs use the composed resident path
+    /// with metadata-only specialization and no implicit CPU fallback.
     pub fn run_selection_vulkan_binary(
         &self,
         external: &BinaryTensorSet,
@@ -433,6 +433,15 @@ impl TypedOnnxModel {
         gpu: &aixr_vulkan::VulkanBackend,
         max_resident_bytes: u64,
     ) -> Result<BinaryTensorSet> {
+        if self.model.nodes.len() != 1 {
+            return self.run_selection_vulkan_composed(
+                external,
+                bounds,
+                gpu,
+                max_resident_bytes,
+                &tg::CancellationToken::new(),
+            );
+        }
         use aixr_vulkan::{TypedDType as G, TypedHostData as H, TypedValues as V};
         let gpu_err = |e: aixr_vulkan::Error| invalid(format!("native selection Vulkan: {e}"));
         self.validate_bounds(bounds)?;
@@ -628,5 +637,319 @@ impl TypedOnnxModel {
         };
         meta(&value, l)?;
         Ok(BinaryTensorSet::from([(m.outputs[0].name.clone(), value)]))
+    }
+}
+
+#[cfg(feature = "vulkan-coverage")]
+impl TypedOnnxModel {
+    /// Dynamic native GPU composition. Selection counts are read as bounded
+    /// control metadata; intermediate tensor payloads never leave the
+    /// device. Ordinary operators are lowered using their actual resident
+    /// shapes and executed through the validated resident graph dispatcher.
+    ///
+    /// Runtime shape vectors computed by arbitrary arithmetic are not
+    /// downloaded implicitly: only original inputs, immutable initializers
+    /// and compiler-derived Shape metadata can specialize ordinary nodes.
+    pub fn run_selection_vulkan_composed(
+        &self,
+        external: &BinaryTensorSet,
+        bounds: &BTreeMap<String, ShapeBounds>,
+        gpu: &aixr_vulkan::VulkanBackend,
+        max_resident_bytes: u64,
+        cancel: &tg::CancellationToken,
+    ) -> Result<BinaryTensorSet> {
+        use aixr_vulkan::{GpuTypedTensor, TypedDType as G};
+        fn dtype(t: &GpuTypedTensor) -> Result<DType> {
+            Ok(match t.dtype() {
+                G::F32 => DType::F32,
+                G::F64 => DType::F64,
+                G::I32 => DType::I32,
+                G::I64 => DType::I64,
+                G::U8 => DType::U8,
+                G::Bool => DType::Bool,
+                _ => return Err(invalid("resident selection graph dtype")),
+            })
+        }
+        fn gpu_dtype(t: DType) -> G {
+            match t {
+                DType::F32 => G::F32,
+                DType::F64 => G::F64,
+                DType::I32 => G::I32,
+                DType::I64 => G::I64,
+                DType::U8 => G::U8,
+                DType::Bool => G::Bool,
+            }
+        }
+        fn resident_size(t: &GpuTypedTensor) -> u64 {
+            t.resident_bytes().max(4)
+        }
+        fn resident_sum(values: &BTreeMap<String, GpuTypedTensor>) -> Result<u64> {
+            values.values().try_fold(0u64, |v, t| {
+                v.checked_add(resident_size(t))
+                    .ok_or_else(|| invalid("resident graph live bytes overflow"))
+            })
+        }
+        let checkpoint = || {
+            if cancel.is_cancelled() {
+                Err(invalid("dynamic resident graph cancelled"))
+            } else {
+                Ok(())
+            }
+        };
+        let gpu_err = |e: aixr_vulkan::Error| invalid(format!("dynamic native Vulkan: {e}"));
+        checkpoint()?;
+        self.validate_bounds(bounds)?;
+        let m = &self.model;
+        let l = &self.limits;
+        if !self.dynamic_selection() || self.dynamic_nms() || external.len() != m.inputs.len() {
+            return Err(invalid("dynamic resident graph input/operator profile"));
+        }
+        let mut a = Admission {
+            l,
+            bytes: 0,
+            work: 0,
+            nodes: 0,
+            edges: 0,
+        };
+        let mut bindings = BTreeMap::new();
+        let mut uses = BTreeMap::<String, usize>::new();
+        for n in &m.nodes {
+            for id in n.inputs.iter().filter(|id| !id.is_empty()) {
+                *uses.entry(id.clone()).or_insert(0) += 1;
+            }
+        }
+        for d in &m.outputs {
+            *uses.entry(d.name.clone()).or_insert(0) += 1;
+        }
+        let declared = m.intermediates.iter().chain(&m.outputs).fold(
+            BTreeMap::<&str, Vec<&Declaration>>::new(),
+            |mut map, d| {
+                map.entry(&d.name).or_default().push(d);
+                map
+            },
+        );
+        let mut initial = BTreeMap::new();
+        let mut initial_resident = 0u64;
+        // Validate complete initial geometry and admission before transfer.
+        for d in &m.inputs {
+            let v = external
+                .get(&d.name)
+                .ok_or_else(|| invalid("resident missing external value"))?;
+            let info = meta(v, l)?;
+            declare(d, &info, &mut bindings, bounds)?;
+            if let Some(ds) = declared.get(d.name.as_str()) {
+                for d in ds {
+                    declare(d, &info, &mut bindings, bounds)?;
+                }
+            }
+            a.charge(info.logical_bytes, info.elements as u64)?;
+            if uses.get(&d.name).copied().unwrap_or(0) != 0 {
+                initial_resident = initial_resident
+                    .checked_add(
+                        gpu_dtype(info.dtype)
+                            .resident_bytes_for(info.elements.max(1))
+                            .map_err(gpu_err)?,
+                    )
+                    .ok_or_else(|| invalid("initial resident bytes overflow"))?;
+                initial.insert(d.name.clone(), std::borrow::Cow::Borrowed(v));
+            }
+        }
+        for (id, v) in &m.constants {
+            let info = tg::native_value_info(v.shape.clone(), v.data.dtype(), l).map_err(err)?;
+            a.charge(info.logical_bytes, info.elements as u64)?;
+            if let Some(ds) = declared.get(id.as_str()) {
+                for d in ds {
+                    declare(d, &info, &mut bindings, bounds)?;
+                }
+            }
+            if uses.get(id).copied().unwrap_or(0) != 0 {
+                let b = to_binary(v, l)?;
+                meta(&b, l)?;
+                initial_resident = initial_resident
+                    .checked_add(
+                        gpu_dtype(info.dtype)
+                            .resident_bytes_for(info.elements.max(1))
+                            .map_err(gpu_err)?,
+                    )
+                    .ok_or_else(|| invalid("initial resident bytes overflow"))?;
+                initial.insert(id.clone(), std::borrow::Cow::Owned(b));
+            }
+        }
+        if initial_resident > max_resident_bytes {
+            return Err(invalid("dynamic graph initial resident budget"));
+        }
+        let mut values = BTreeMap::<String, GpuTypedTensor>::new();
+        for (id, v) in initial {
+            checkpoint()?;
+            values.insert(id, tg::upload_vulkan_binary(gpu, &v, l).map_err(err)?);
+        }
+        let mut known = BTreeMap::<String, Literal>::new();
+        for original in &m.nodes {
+            checkpoint()?;
+            let mut n = original.clone();
+            let live = resident_sum(&values)?;
+            if live > max_resident_bytes {
+                return Err(invalid("dynamic graph live resident budget"));
+            }
+            if matches!(n.op.as_str(), "NonZero" | "Compress") {
+                let nz = n.op == "NonZero";
+                let arity = if nz { 1 } else { 2 };
+                Compiler::arity(&n, arity, arity)?;
+                a.operations(1, arity)?;
+                let x = values
+                    .get(&n.inputs[0])
+                    .ok_or_else(|| invalid("resident selection input missing"))?;
+                let axis = if nz {
+                    None
+                } else {
+                    match n.attrs.remove("axis") {
+                        None => None,
+                        Some(Attr::Int(i)) => Some(Compiler::axis(i, x.shape().len())?),
+                        _ => return Err(invalid("resident Compress axis")),
+                    }
+                };
+                if !n.attrs.is_empty() {
+                    return Err(invalid("resident selection attributes"));
+                }
+                count(x.len(), 65_536, "resident selection element cap")?;
+                let mask = if nz {
+                    None
+                } else {
+                    let v = values
+                        .get(&n.inputs[1])
+                        .ok_or_else(|| invalid("resident Compress mask missing"))?;
+                    if v.dtype() != G::Bool || v.shape().len() != 1 {
+                        return Err(invalid("resident Compress BOOL mask"));
+                    }
+                    let len = axis.map_or(x.len(), |i| x.shape()[i]).min(v.len());
+                    count(len, 65_536, "resident mask length cap")?;
+                    Some(v)
+                };
+                let work = (x.len() as u64)
+                    .checked_mul(if nz { x.shape().len() as u64 + 2 } else { 3 })
+                    .and_then(|v| v.checked_add(mask.map_or(0, |x| x.len() as u64)))
+                    .ok_or_else(|| invalid("resident selection work overflow"))?;
+                a.charge(0, work)?;
+                let dt = if nz { DType::I64 } else { dtype(x)? };
+                let spare = max_resident_bytes
+                    .checked_sub(live)
+                    .and_then(|v| v.checked_sub(12))
+                    .ok_or_else(|| invalid("dynamic selection resident output budget"))?;
+                let max = l
+                    .max_elements
+                    .min(l.max_logical_bytes.saturating_sub(a.bytes) / dt.bytes())
+                    .min(
+                        usize::try_from(l.max_scalar_work.saturating_sub(a.work))
+                            .unwrap_or(usize::MAX),
+                    )
+                    .min(
+                        usize::try_from((spare / 4 * 4) / dt.bytes() as u64).unwrap_or(usize::MAX),
+                    );
+                let out = match mask {
+                    None => gpu.typed_nonzero(x, max),
+                    Some(mask) => gpu.typed_compress(x, mask, axis, max),
+                }
+                .map_err(gpu_err)?;
+                a.output(out.shape(), dt)?;
+                values.insert(n.outputs[0].clone(), out);
+            } else {
+                let mut c = Compiler::new(m, l);
+                let mut feeds = BTreeMap::new();
+                for (position, id) in n.inputs.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+                    let v = values
+                        .get(id)
+                        .ok_or_else(|| invalid("resident graph missing node input"))?;
+                    if lowering_metadata(&n.op, position) && !c.constants.contains_key(id) {
+                        let host = if let Some(x) = known.get(id).or_else(|| m.constants.get(id)) {
+                            x.clone()
+                        } else if let Some(x) = external.get(id) {
+                            to_literal(x)
+                        } else {
+                            return Err(invalid("resident graph metadata requires an initial value or compiler-known Shape; device tensor readback forbidden"));
+                        };
+                        c.constants.insert(id.clone(), host);
+                    }
+                    if !feeds.contains_key(id) {
+                        c.input(id.clone(), v.shape().to_vec(), dtype(v)?, None)?;
+                        feeds.insert(id.clone(), v.clone());
+                    }
+                }
+                c.lower(n.clone())?;
+                c.graph.outputs = n
+                    .outputs
+                    .iter()
+                    .filter(|id| !id.is_empty())
+                    .cloned()
+                    .collect();
+                let plan = tg::validate(&c.graph, l).map_err(err)?;
+                a.operations(c.graph.nodes.len(), c.edges)?;
+                a.charge(plan.total_logical_bytes(), plan.estimated_scalar_work())?;
+                // Segment admission includes the input leases already
+                // counted as live. Credit only the exact feed payload sum.
+                let credit = resident_sum(&feeds)?;
+                let segment_budget = max_resident_bytes
+                    .checked_sub(live)
+                    .and_then(|v| v.checked_add(credit))
+                    .ok_or_else(|| invalid("resident segment budget"))?;
+                let report =
+                    tg::execute_vulkan_resident(&plan, &feeds, gpu, segment_budget, cancel)
+                        .map_err(err)?;
+                for id in &c.graph.outputs {
+                    if let Some(v) = c.constants.get(id) {
+                        known.insert(id.clone(), v.clone());
+                    }
+                }
+                values.extend(report.outputs);
+            }
+            checkpoint()?;
+            for id in n.outputs.iter().filter(|id| !id.is_empty()) {
+                let v = values
+                    .get(id)
+                    .ok_or_else(|| invalid("resident missing node output"))?;
+                let info = tg::native_value_info(v.shape().to_vec(), dtype(v)?, l).map_err(err)?;
+                for &d in &info.shape {
+                    count(d, l.max_elements, "resident output axis")?;
+                }
+                if let Some(ds) = declared.get(id.as_str()) {
+                    for d in ds {
+                        declare(d, &info, &mut bindings, bounds)?;
+                    }
+                }
+            }
+            // Last consumer retirement; aliases keep their device lease.
+            for id in n.inputs.iter().filter(|id| !id.is_empty()) {
+                let rem = uses
+                    .get_mut(id)
+                    .ok_or_else(|| invalid("resident use count missing"))?;
+                *rem = rem
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid("resident use count underflow"))?;
+                if *rem == 0 {
+                    values.remove(id);
+                    known.remove(id);
+                }
+            }
+            for id in &n.outputs {
+                if uses.get(id).copied().unwrap_or(0) == 0 {
+                    values.remove(id);
+                    known.remove(id);
+                }
+            }
+            if resident_sum(&values)? > max_resident_bytes {
+                return Err(invalid("dynamic graph live output budget"));
+            }
+        }
+        let mut output = BinaryTensorSet::new();
+        for d in &m.outputs {
+            checkpoint()?;
+            let v = values
+                .get(&d.name)
+                .ok_or_else(|| invalid("resident missing graph output"))?;
+            output.insert(
+                d.name.clone(),
+                tg::download_vulkan_binary(gpu, v, l).map_err(err)?,
+            );
+        }
+        Ok(output)
     }
 }

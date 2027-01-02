@@ -181,6 +181,21 @@ impl Tensor {
         Ok(bytes)
     }
 
+    // Internal borrowed backing for checked strided matrix views. A
+    // physical slice alone must never be interpreted as logical layout.
+    pub(crate) fn storage_f32(&self) -> Option<&[f32]> {
+        match &self.storage {
+            Storage::F32(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub(crate) fn storage_f64(&self) -> Option<&[f64]> {
+        match &self.storage {
+            Storage::F64(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// Obtain an immutable slice only if the logical layout is contiguous
     /// and the physical storage dtype is exactly F32.
     pub fn as_f32_slice(&self) -> Result<Option<&[f32]>> {
