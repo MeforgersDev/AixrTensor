@@ -152,10 +152,49 @@ void integer_range_lane(uint i,uint dt){
     bool ignored;
     store_value(i,add_words(start,mul_word_index(step,i,ignored)),dt);
 }
+bool selection_present(uint at,uint dt){
+    uvec2 v=read_x(at,dt);
+    return dt==5u||dt==6u?!is_zero(v,dt):any(notEqual(v,uvec2(0u)));
+}
 void main(){
     uint i=gl_GlobalInvocationID.x;
     if(i>=p.words[0])return;
     uint op=p.words[1],dt=p.words[3],rank=p.words[4];
+    // Value-dependent selection: count on the device, read only the
+    // scalar cardinality on the host, then allocate the exact output.
+    if(op==15u){
+        if(i!=0u)return;
+        uint hits=0u;
+        for(uint j=0u;j<p.words[5];j++)if(selection_present(j,dt))hits++;
+        z.words[0]=hits;return;
+    }
+    if(op==16u){
+        if(i!=0u)return;
+        uint hits=p.words[6],col=0u;
+        for(uint j=0u;j<p.words[5];j++){
+            if(!selection_present(j,dt))continue;
+            uint linear=j;
+            for(uint a=rank;a>0u;a--){
+                uint extent=p.words[6u+a];
+                uint coord=linear%extent;linear/=extent;
+                store_value((a-1u)*hits+col,uvec2(coord,0u),3u);
+            }
+            col++;
+        }
+        return;
+    }
+    if(op==17u){
+        uint axis_len=p.words[5],mask_len=p.words[6],inner=p.words[7],hits=p.words[8];
+        uint slot=0u;
+        for(uint j=0u;j<mask_len;j++){
+            if(read_y(j,2u).x==0u)continue;
+            for(uint k=0u;k<inner;k++){
+                store_value((i*hits+slot)*inner+k,read_x((i*axis_len+j)*inner+k,dt),dt);
+            }
+            slot++;
+        }
+        return;
+    }
     if(op==2u){
         uint rows=p.words[5],cols=p.words[6];
         uint row=(i/cols)%rows,col=i%cols;

@@ -7647,3 +7647,304 @@ fn native_vulkan_float_range_dynamic_graph() {
         }
     }
 }
+
+fn w41_selection_graph(
+    op: &str,
+    dt: tg::DType,
+    shape: &[usize],
+    axis: Option<i64>,
+    mask_len: usize,
+) -> Enc {
+    let mut fields = vec![w22_decl(11, "x", dt, shape)];
+    if op == "NonZero" {
+        fields.extend([
+            node(op, &["x"], "y", vec![]),
+            value(12, "y", 7, &[D::N(shape.len() as i64), D::Any]),
+        ]);
+    } else {
+        fields.push(w22_decl(11, "mask", tg::DType::Bool, &[mask_len]));
+        fields.push(node(
+            op,
+            &["x", "mask"],
+            "y",
+            axis.map(|a| vec![attr("axis", a)]).unwrap_or_default(),
+        ));
+        let output = match axis {
+            None => vec![D::Any],
+            Some(a) => {
+                let a = a.rem_euclid(shape.len() as i64) as usize;
+                shape
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &n)| if i == a { D::Any } else { D::N(n as i64) })
+                    .collect()
+            }
+        };
+        fields.push(value(12, "y", onnx_type(dt), &output));
+    }
+    w22_model(fields, 13)
+}
+#[test]
+fn w41_dynamic_selection_native_exact_and_compose() {
+    use tg::DType::*;
+    let l = tg::Limits::default();
+    // Reuse one model with unchanged input shapes but different masks and
+    // output cardinalities, then consume dynamic coordinates in Transpose.
+    let model = w22_model(
+        vec![
+            w22_decl(11, "x", I64, &[2, 3]),
+            w22_decl(11, "mask", Bool, &[3]),
+            node("Compress", &["x", "mask"], "packed", vec![attr("axis", -1)]),
+            node("NonZero", &["packed"], "coords", vec![]),
+            node("Transpose", &["coords"], "y", vec![attrs("perm", &[1, 0])]),
+            value(13, "packed", 7, &[D::N(2), D::S("columns")]),
+            value(13, "coords", 7, &[D::N(2), D::S("hits")]),
+            value(12, "y", 7, &[D::S("hits"), D::N(2)]),
+        ],
+        13,
+    );
+    let mut session = TypedOnnxSession::new(
+        import_typed(&model, &l).unwrap(),
+        BTreeMap::new(),
+        PlanLimits::default(),
+    )
+    .unwrap();
+    let mut input = tg::BinaryTensorSet::from([
+        (
+            "x".into(),
+            tensor_nums(I64, vec![2, 3], &[0, 7, 0, 9, 0, 11]),
+        ),
+        ("mask".into(), tensor_nums(Bool, vec![3], &[1, 0, 1])),
+    ]);
+    let out = session.run_binary(&input).unwrap();
+    assert_eq!(out["y"], tensor_nums(I64, vec![2, 2], &[1, 0, 1, 1]));
+    input.insert("mask".into(), tensor_nums(Bool, vec![3], &[0, 1, 0]));
+    assert_eq!(
+        session.run_binary(&input).unwrap()["y"],
+        tensor_nums(I64, vec![1, 2], &[0, 0])
+    );
+    input.insert("mask".into(), tensor_nums(Bool, vec![3], &[0, 0, 0]));
+    assert_eq!(
+        session.run_binary(&input).unwrap()["y"],
+        tensor_nums(I64, vec![0, 2], &[])
+    );
+    assert_eq!(session.stats().resident_plans, 0);
+    assert_eq!(session.stats().misses, 3);
+    // Exact raw payload selection, including negative zero and signaling NaN.
+    let x = tg::BinaryLiteral {
+        shape: vec![5],
+        dtype: F32,
+        bytes: [0u32, 0x80000000, 0x7f800001, 0xff800000, 0x3f800000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect(),
+    };
+    let model = w41_selection_graph("NonZero", F32, &[5], None, 0);
+    assert_eq!(
+        w22_run(
+            &model,
+            &tg::BinaryTensorSet::from([("x".into(), x.clone())])
+        )["y"],
+        tensor_nums(I64, vec![1, 3], &[2, 3, 4])
+    );
+    let model = w41_selection_graph("Compress", F32, &[5], None, 7);
+    let input = tg::BinaryTensorSet::from([
+        ("x".into(), x.clone()),
+        (
+            "mask".into(),
+            tensor_nums(Bool, vec![7], &[0, 1, 1, 0, 0, 1, 1]),
+        ),
+    ]);
+    let out = w22_run(&model, &input);
+    assert_eq!(out["y"].shape, [2]);
+    assert_eq!(out["y"].bytes, &x.bytes[4..12]);
+    // Rank-zero ONNX specification: shape [0, nonzero_count].
+    for (v, hits) in [(0, 0), (1, 1)] {
+        let model = w41_selection_graph("NonZero", I32, &[], None, 0);
+        let out = w22_run(
+            &model,
+            &tg::BinaryTensorSet::from([("x".into(), tensor_nums(I32, vec![], &[v]))]),
+        );
+        assert_eq!(out["y"], tensor_nums(I64, vec![0, hits], &[]));
+    }
+    // Real literal entry point and declaration bounds.
+    let model = w41_selection_graph("NonZero", Bool, &[2, 2], None, 0);
+    let m = import_typed(&model, &l).unwrap();
+    let external = tg::TensorSet::from([(
+        "x".into(),
+        tg::Literal {
+            shape: vec![2, 2],
+            data: tg::Data::Bool(vec![false, true, true, false]),
+        },
+    )]);
+    assert!(m.specialize(&external, &BTreeMap::new()).is_err());
+    let mut session = TypedOnnxSession::new(m, BTreeMap::new(), PlanLimits::default()).unwrap();
+    let out = session.run(&external).unwrap();
+    assert!(!out.fallback_used);
+    assert!(matches!(&out.outputs["y"].data,tg::Data::I64(v) if v==&[0,1,1,0]));
+}
+#[test]
+fn w41_dynamic_selection_admission() {
+    use tg::DType::*;
+    let model = w41_selection_graph("NonZero", I64, &[2, 3], None, 0);
+    let input = tg::BinaryTensorSet::from([("x".into(), tensor_nums(I64, vec![2, 3], &[1; 6]))]);
+    for limits in [
+        tg::Limits {
+            max_elements: 8,
+            ..Default::default()
+        },
+        tg::Limits {
+            max_scalar_work: 10,
+            ..Default::default()
+        },
+        tg::Limits {
+            max_logical_bytes: 80,
+            ..Default::default()
+        },
+    ] {
+        let mut s = TypedOnnxSession::new(
+            import_typed(&model, &limits).unwrap(),
+            BTreeMap::new(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+        assert!(s.run_binary(&input).is_err());
+        assert_eq!(s.stats().resident_plans, 0);
+    }
+    let model = w41_selection_graph("Compress", I32, &[4], None, 2);
+    let bad = tg::BinaryTensorSet::from([
+        ("x".into(), tensor_nums(I32, vec![4], &[1, 2, 3, 4])),
+        (
+            "mask".into(),
+            tg::BinaryLiteral {
+                shape: vec![2],
+                dtype: Bool,
+                bytes: vec![2, 0],
+            },
+        ),
+    ]);
+    let mut s = TypedOnnxSession::new(
+        import_typed(&model, &tg::Limits::default()).unwrap(),
+        BTreeMap::new(),
+        PlanLimits::default(),
+    )
+    .unwrap();
+    assert!(s.run_binary(&bad).is_err());
+}
+#[test]
+#[ignore = "requires official ONNX Runtime typed binary reference driver"]
+fn actual_ort_w41_dynamic_selection() {
+    use tg::DType::*;
+    let driver = std::env::var("AIXR_TYPED_DYNAMIC_ORT").expect("ORT reference driver");
+    let mut cases = 0;
+    let mut scalars = 0;
+    for dt in [F32, F64, I32, I64, U8, Bool] {
+        for shape in [vec![7], vec![2, 3, 2], vec![2, 0, 4]] {
+            let values: Vec<_> = (0..shape.iter().product::<usize>())
+                .map(|i| if i % 3 == 0 { 0 } else { (i + 1) as i64 })
+                .collect();
+            let x = tensor_nums(dt, shape.clone(), &values);
+            let model = w41_selection_graph("NonZero", dt, &shape, None, 0);
+            let input = tg::BinaryTensorSet::from([("x".into(), x.clone())]);
+            let got = w22_run(&model, &input);
+            // ORT 1.22 registers NonZero only for F32, I32, I64,
+            // U8 and BOOL; test F64 independently with coordinate math.
+            let selected: Vec<_> = values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (v != 0).then_some(i))
+                .collect();
+            let mut coordinates = Vec::new();
+            for (axis, &extent) in shape.iter().enumerate() {
+                let stride = shape[axis + 1..].iter().product::<usize>();
+                coordinates.extend(selected.iter().map(|&i| ((i / stride) % extent) as i64));
+            }
+            assert_eq!(
+                got["y"],
+                tensor_nums(I64, vec![shape.len(), selected.len()], &coordinates)
+            );
+            if dt != F64 {
+                assert_eq!(got, reference_case(&driver, &model, &input));
+                cases += 1;
+                scalars += got["y"].bytes.len() / 8;
+            }
+            for axis in [None, Some(0), Some(-1)] {
+                // ONNX ignores excess condition values and drops trailing
+                // unmentioned data; cover both lengths and empty output.
+                for mask in [vec![1, 0, 1, 1, 0, 1, 0, 1], vec![1], vec![0, 0]] {
+                    let model = w41_selection_graph("Compress", dt, &shape, axis, mask.len());
+                    let input = tg::BinaryTensorSet::from([
+                        ("x".into(), x.clone()),
+                        ("mask".into(), tensor_nums(Bool, vec![mask.len()], &mask)),
+                    ]);
+                    let got = w22_run(&model, &input);
+                    assert_eq!(
+                        got,
+                        reference_case(&driver, &model, &input),
+                        "dtype={dt:?} shape={shape:?} axis={axis:?} mask={mask:?}"
+                    );
+                    cases += 1;
+                    scalars += got["y"].bytes.len() / dt.bytes();
+                }
+            }
+        }
+    }
+    println!("NATIVE_DYNAMIC_SELECTION_ORT cases={cases} exact_scalars={scalars}");
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn native_vulkan_dynamic_selection_graphs() {
+    use aixr_vulkan::{enumerate_devices, AdapterPolicy, VulkanBackend};
+    use tg::DType::*;
+    let d = enumerate_devices().unwrap().remove(0);
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        assert_eq!(gpu.info().kind, aixr_vulkan::AdapterKind::SoftwareCpu);
+    }
+    let limits = tg::Limits::default();
+    let mut cases = 0;
+    let mut scalars = 0;
+    for dt in [F32, F64, I32, I64, U8, Bool] {
+        for shape in [vec![2, 3, 2], vec![2, 0, 4], vec![]] {
+            let values: Vec<_> = (0..shape.iter().product::<usize>())
+                .map(|i| if i % 3 == 1 { 0 } else { (i + 1) as i64 })
+                .collect();
+            let x = tensor_nums(dt, shape.clone(), &values);
+            let model = w41_selection_graph("NonZero", dt, &shape, None, 0);
+            let input = tg::BinaryTensorSet::from([("x".into(), x.clone())]);
+            let m = import_typed(&model, &limits).unwrap();
+            let got = m
+                .run_selection_vulkan_binary(&input, &BTreeMap::new(), &gpu, 1 << 20)
+                .unwrap();
+            assert_eq!(got, w22_run(&model, &input));
+            cases += 1;
+            scalars += got["y"].bytes.len() / 8;
+            let axes = if shape.is_empty() {
+                vec![None]
+            } else {
+                vec![None, Some(0), Some(-1)]
+            };
+            for axis in axes {
+                let mask = [1, 0, 1, 1, 0, 1];
+                let model = w41_selection_graph("Compress", dt, &shape, axis, mask.len());
+                let input = tg::BinaryTensorSet::from([
+                    ("x".into(), x.clone()),
+                    ("mask".into(), tensor_nums(Bool, vec![mask.len()], &mask)),
+                ]);
+                let m = import_typed(&model, &limits).unwrap();
+                let got = m
+                    .run_selection_vulkan_binary(&input, &BTreeMap::new(), &gpu, 1 << 20)
+                    .unwrap();
+                assert_eq!(got, w22_run(&model, &input));
+                cases += 1;
+                scalars += got["y"].bytes.len() / dt.bytes();
+            }
+        }
+    }
+    println!(
+        "NATIVE_VULKAN_DYNAMIC_SELECTION cases={cases} scalars={scalars} dispatches={}",
+        gpu.stats().dispatches
+    );
+}

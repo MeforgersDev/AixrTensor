@@ -167,6 +167,8 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         "ReduceMax",
         "ReduceProd",
         "Gather",
+        "NonZero",
+        "Compress",
         "OneHot",
         "Range",
         "CumSum",
@@ -200,6 +202,7 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
             return Err(invalid(format!("unsupported typed operator {}", n.op)));
         }
         let valid_outputs = match n.op.as_str() {
+            "NonZero" | "Compress" => n.outputs.len() == 1 && !n.outputs[0].is_empty(),
             "TopK" => n.outputs.len() == 2 && !n.outputs[1].is_empty(),
             "MaxPool" => (1..=2).contains(&n.outputs.len()) && !n.outputs[0].is_empty(),
             "Split" => n.outputs.iter().all(|x| !x.is_empty()),
@@ -519,6 +522,11 @@ impl TypedOnnxModel {
         bounds: &BTreeMap<String, ShapeBounds>,
     ) -> Result<tg::Graph> {
         self.validate_bounds(bounds)?;
+        if self.dynamic_selection() {
+            return Err(invalid(
+                "data-dependent selection requires TypedOnnxSession",
+            ));
+        }
         if self.dynamic_nms() {
             return Err(invalid(
                 "NMS requires runtime data-dependent output shape; use TypedOnnxSession",
@@ -654,6 +662,9 @@ impl TypedOnnxSession {
         Ok(plan)
     }
     pub fn run(&mut self, external: &tg::TensorSet) -> Result<tg::ExecutionReport> {
+        if self.model.dynamic_selection() {
+            return self.run_selection(external);
+        }
         if self.model.dynamic_nms() {
             return self.run_nms(external);
         }
@@ -677,6 +688,9 @@ impl TypedOnnxSession {
         tg::execute_validated(&plan, external).map_err(err)
     }
     pub fn run_binary(&mut self, external: &tg::BinaryTensorSet) -> Result<tg::BinaryTensorSet> {
+        if self.model.dynamic_selection() {
+            return self.run_binary_selection(external);
+        }
         if self.model.dynamic_nms() {
             return self.run_binary_nms(external);
         }
@@ -1796,6 +1810,7 @@ mod control;
 #[cfg(feature = "vulkan-coverage")]
 pub use control::ResidentRegionReport;
 mod dynamic_nms;
+mod dynamic_selection;
 mod spatial_multi;
 #[cfg(feature = "vulkan-coverage")]
 mod vulkan_graph;

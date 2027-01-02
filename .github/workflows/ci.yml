@@ -151,6 +151,7 @@ jobs:
           cargo test --locked -p aixr-onnx --features vulkan-coverage --test typed_dynamic native_vulkan_one_hot_dynamic_depth_graph -- --ignored --nocapture
           cargo test --locked -p aixr-onnx --features vulkan-coverage --test typed_dynamic native_vulkan_integer_range_dynamic_graph -- --ignored --nocapture
           cargo test --locked -p aixr-onnx --features vulkan-coverage --test typed_dynamic native_vulkan_float_range_dynamic_graph -- --ignored --nocapture
+          cargo test --locked -p aixr-onnx --features vulkan-coverage --test typed_dynamic native_vulkan_dynamic_selection_graphs -- --ignored --nocapture
       - name: Native Vulkan device allocation reuse and lifetime
         run: |
           cargo test --locked -p aixr-vulkan --test vulkan_device_pool -- --ignored --test-threads=1 --nocapture

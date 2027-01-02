@@ -86,7 +86,7 @@ Use `--allow-software-vulkan` only when intentionally testing a software adapter
 | **Model execution** | Selected Llama, Qwen, Gemma, encoder and multimodal architecture profiles; native GGUF/SafeTensors loading, paged/packed KV, grouped prefill and continuous scheduling |
 | **Memory and placement** | Bounded host pools, device storage, immutable shared KV pages, explicit data residency, generation-safe storage, transfer routes and topology-aware planning |
 | **Training** | Optimizers, microbatch accumulation, global clipping, checkpoints, collective execution and bounded sharded training profiles |
-| **Interoperability** | ONNX import for supported operators, C ABIs, DLPack, GGUF, SafeTensors and Zarr v3 storage |
+| **Interoperability** | ONNX import for supported operators, runtime-sized NonZero/Compress selection, C ABIs, DLPack, GGUF, SafeTensors and Zarr v3 storage |
 | **Mathematical research** | Formula evaluation and directional derivatives, configurable numerical policies, deterministic fixtures and candidate/reference comparison |
 
 Coverage is operator-, dtype-, layout-, model- and device-specific. See [runtime extensions](docs/NATIVE_RUNTIME_EXTENSIONS.md) and individual crate contracts for the supported profiles.

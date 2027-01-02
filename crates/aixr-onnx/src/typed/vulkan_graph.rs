@@ -9,6 +9,11 @@ impl TypedOnnxModel {
         bounds: &BTreeMap<String, ShapeBounds>,
     ) -> Result<tg::ValidatedGraph> {
         self.validate_bounds(bounds)?;
+        if self.dynamic_selection() {
+            return Err(invalid(
+                "strict Vulkan data-dependent selection requires resident dynamic dispatch",
+            ));
+        }
         if self.dynamic_nms() {
             return Err(invalid(
                 "strict Vulkan data-dependent NMS graph unsupported",

@@ -588,3 +588,28 @@ ONNX Range supports scalar I32/I64/F32/F64 inputs in this typed dialect,
 and caches plans by the scalar metadata, not solely their shapes. Shared
 scalar Range can be broadcast through vmap without per-sample graph
 execution. ONNX I16 Range is not admitted by this typed graph dialect.
+
+### Runtime-sized ONNX selection
+
+The native CPU typed session admits `NonZero` and `Compress` using
+the actual input cardinality, with exact-size output and no padded values.
+Graphs containing these operators can continue through supported typed
+operators at their concrete runtime output shapes. The session revalidates
+declared dimensions and cumulative byte, node, edge and scalar-work limits;
+it does not export an unguarded static graph or retain stale plans.
+Binary identity/selection preserves the six represented dtype payloads,
+including IEEE signed zeros and NaN bits. Scalar NonZero follows ONNX's
+`[0, count]` shape rather than ONNX Runtime 1.22's scalar-specific
+`[1, count]` implementation. ONNX Runtime 1.22 does not register F64
+NonZero, so F64 uses independent coordinate checks instead.
+
+The strict native Vulkan backend provides resident `typed_nonzero` and
+`typed_compress`, with one device count dispatch, a four-byte cardinality
+readback and a separate device output dispatch (omitted for empty output).
+The count and ordered gather profile is bounded to 65,536 elements;
+no CPU tensor scan or fallback is used. The ONNX
+`run_selection_vulkan_binary` route accepts single-node graphs and explicit
+resident-byte limits. General multi-node dynamic Vulkan scheduling is not
+yet supported; the ordinary strict static graph route rejects such graphs.
+These are bounded device functionality profiles, not throughput or
+physical GPU qualification claims.

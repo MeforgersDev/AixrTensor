@@ -478,3 +478,82 @@ fn resident_float_range_shape_guard_and_ordered_add() {
             .is_err());
     }
 }
+
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn native_dynamic_selection_resident_count_and_payload() {
+    let g = backend();
+    let bits = [
+        0u32,
+        0x8000_0000,
+        0x7f80_0001,
+        0xff80_0000,
+        1,
+        0,
+        0x3f80_0000,
+        0x7fc1_2345,
+        0,
+        0,
+        0x8000_0001,
+        0x8000_0000,
+    ];
+    let x = g.upload_typed(H::F32Bits(&bits), &[2, 2, 3]).unwrap();
+    let before = g.stats();
+    let out = g.typed_nonzero(&x, 100).unwrap();
+    let after = g.stats();
+    assert_eq!(after.dispatches - before.dispatches, 2);
+    assert_eq!(after.tensor_upload_bytes, before.tensor_upload_bytes);
+    assert_eq!(after.download_bytes - before.download_bytes, 4);
+    assert_eq!(
+        after.validation_download_bytes - before.validation_download_bytes,
+        4
+    );
+    assert_eq!(out.shape(), &[3, 6]);
+    let selected = [2, 3, 4, 6, 7, 10];
+    let expected: Vec<i64> = [6, 3, 1]
+        .into_iter()
+        .zip([2, 2, 3])
+        .flat_map(|(stride, dim)| selected.map(|i| (i / stride % dim) as i64))
+        .collect();
+    assert_eq!(g.download_typed(&out).unwrap(), V::I64(expected));
+    assert!(g.typed_nonzero(&x, 17).is_err());
+    let mask = g
+        .upload_typed(H::Bool(&[false, true, true, true]), &[4])
+        .unwrap();
+    let before = g.stats();
+    let out = g.typed_compress(&x, &mask, Some(2), 8).unwrap();
+    let after = g.stats();
+    assert_eq!(after.dispatches - before.dispatches, 2);
+    assert_eq!(after.download_bytes - before.download_bytes, 4);
+    assert_eq!(after.tensor_upload_bytes, before.tensor_upload_bytes);
+    assert_eq!(out.shape(), &[2, 2, 2]);
+    assert_eq!(
+        g.download_typed(&out).unwrap(),
+        V::F32Bits(
+            bits.as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|row| [row[1], row[2]])
+                .collect()
+        )
+    );
+    let packed = g
+        .upload_typed(H::U8(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), &[2, 5])
+        .unwrap();
+    let mask = g
+        .upload_typed(H::Bool(&[true, false, true, false, true]), &[5])
+        .unwrap();
+    let out = g.typed_compress(&packed, &mask, Some(1), 6).unwrap();
+    assert_eq!(out.shape(), &[2, 3]);
+    assert_eq!(
+        g.download_typed(&out).unwrap(),
+        V::U8(vec![1, 3, 5, 6, 8, 10])
+    );
+    let empty = g.upload_typed(H::I32(&[]), &[0, 5]).unwrap();
+    let out = g.typed_compress(&empty, &mask, Some(1), 0).unwrap();
+    assert_eq!(out.shape(), &[0, 3]);
+    let out = g.typed_nonzero(&empty, 0).unwrap();
+    assert_eq!(out.shape(), &[2, 0]);
+    let scalar = g.upload_typed(H::I64(&[i64::MIN]), &[]).unwrap();
+    assert_eq!(g.typed_nonzero(&scalar, 0).unwrap().shape(), &[0, 1]);
+}

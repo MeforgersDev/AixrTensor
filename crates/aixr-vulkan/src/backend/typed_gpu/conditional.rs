@@ -586,3 +586,157 @@ impl VulkanBackend {
         Ok(out)
     }
 }
+
+impl VulkanBackend {
+    // Bounded serial count keeps the device work deterministic and avoids
+    // a host tensor download. Larger parallel scans are a separate profile.
+    fn selection_count(&self, input: &GpuTypedTensor, len: usize) -> Result<usize> {
+        const MAX_SELECTION: usize = 65_536;
+        if len > input.len() || len > MAX_SELECTION {
+            return Err(Error::Limit {
+                name: "native dynamic selection count",
+                requested: len as u64,
+                maximum: input.len().min(MAX_SELECTION) as u64,
+            });
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        self.validate_conditional_output(&[], TypedDType::I32)?;
+        let p = WordPlan {
+            kernel: Kernel::TypedConditional,
+            shape: vec![],
+            elements: 1,
+            params: vec![1, 15, 0, input.dtype as u32, 0, len as u32],
+            groups: [1, 1, 1],
+        };
+        let scalar =
+            self.dispatch_typed_extra(input, input, Some(input), TypedDType::I32, p, false)?;
+        match self.download_words(&scalar.storage, true)?.as_slice() {
+            [v] if (*v as usize) <= len => Ok(*v as usize),
+            _ => Err(Error::Internal(
+                "native selection cardinality outside input".into(),
+            )),
+        }
+    }
+    /// Exact row-major NonZero coordinates from resident values, with IEEE
+    /// signed-zero and NaN handling by bits. Only a 4-byte count crosses back.
+    pub fn typed_nonzero(
+        &self,
+        input: &GpuTypedTensor,
+        max_output_elements: usize,
+    ) -> Result<GpuTypedTensor> {
+        self.typed_check(input)?;
+        let rank = input.shape().len();
+        // Validate required I64 capability before the first dispatch.
+        self.validate_conditional_output(&[rank, 0], TypedDType::I64)?;
+        let hits = self.selection_count(input, input.len())?;
+        let shape = vec![rank, hits];
+        let elements = self.validate_conditional_output(&shape, TypedDType::I64)?;
+        if elements > max_output_elements {
+            return Err(Error::Limit {
+                name: "native NonZero output elements",
+                requested: elements as u64,
+                maximum: max_output_elements as u64,
+            });
+        }
+        if elements == 0 {
+            return Ok(GpuTypedTensor {
+                storage: self.empty_or_output(0)?,
+                shape,
+                dtype: TypedDType::I64,
+            });
+        }
+        let mut params = vec![
+            1,
+            16,
+            0,
+            input.dtype as u32,
+            rank as u32,
+            input.len() as u32,
+            hits as u32,
+        ];
+        params.extend(input.shape().iter().map(|&v| v as u32));
+        memory::f32_buffer_bytes(params.len(), self.info().max_storage_buffer_range)?;
+        let p = WordPlan {
+            kernel: Kernel::TypedConditional,
+            shape,
+            elements,
+            params,
+            groups: [1, 1, 1],
+        };
+        self.dispatch_typed_extra(input, input, Some(input), TypedDType::I64, p, false)
+    }
+    /// Device Compress with a resident rank-one BOOL mask. Omitted axis
+    /// selects over flattened input; a supplied axis uses native row-major
+    /// slices. Output cardinality is counted on-device before allocation.
+    pub fn typed_compress(
+        &self,
+        input: &GpuTypedTensor,
+        mask: &GpuTypedTensor,
+        axis: Option<usize>,
+        max_output_elements: usize,
+    ) -> Result<GpuTypedTensor> {
+        self.typed_check(input)?;
+        self.typed_check(mask)?;
+        if mask.dtype != TypedDType::Bool
+            || mask.shape().len() != 1
+            || axis.is_some_and(|i| i >= input.shape().len())
+        {
+            return Err(Error::InvalidShape(
+                "native Compress axis or BOOL mask".into(),
+            ));
+        }
+        if input.len() > 65_536 {
+            return Err(Error::Limit {
+                name: "native Compress input elements",
+                requested: input.len() as u64,
+                maximum: 65_536,
+            });
+        }
+        let axis_len = axis.map_or(input.len(), |i| input.shape()[i]);
+        let mask_len = axis_len.min(mask.len());
+        let hits = self.selection_count(mask, mask_len)?;
+        let mut shape = axis.map_or_else(|| vec![hits], |_| input.shape().to_vec());
+        if let Some(i) = axis {
+            shape[i] = hits;
+        }
+        let elements = self.validate_conditional_output(&shape, input.dtype)?;
+        if elements > max_output_elements {
+            return Err(Error::Limit {
+                name: "native Compress output elements",
+                requested: elements as u64,
+                maximum: max_output_elements as u64,
+            });
+        }
+        if elements == 0 {
+            return Ok(GpuTypedTensor {
+                storage: self.empty_or_output(0)?,
+                shape,
+                dtype: input.dtype,
+            });
+        }
+        let (_, strides) = strides(input.shape())?;
+        let inner = axis.map_or(1, |i| strides[i]);
+        let outer = elements / (hits * inner as usize);
+        let p = WordPlan {
+            kernel: Kernel::TypedConditional,
+            shape,
+            elements,
+            params: vec![
+                outer as u32,
+                17,
+                0,
+                input.dtype as u32,
+                0,
+                axis_len as u32,
+                mask_len as u32,
+                inner,
+                hits as u32,
+            ],
+            groups: [groups_for(outer as u32, 64), 1, 1],
+        };
+        memory::f32_buffer_bytes(p.params.len(), self.info().max_storage_buffer_range)?;
+        self.dispatch_typed_extra(input, mask, Some(input), input.dtype, p, false)
+    }
+}
