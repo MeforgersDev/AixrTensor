@@ -1,0 +1,95 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "row_common.glsl"
+#include "attention_math.glsl"
+// Token-major packed ragged GQA. The metadata contains only sequence
+// prefixes/positions, optional CSR blocks, and optional per-head slopes.
+// Each workgroup independently computes one query/head/64-value tile.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Queries { float values[]; } query;
+layout(set=0,binding=1,std430) readonly buffer Keys { float values[]; } key;
+layout(set=0,binding=2,std430) readonly buffer Values { uint values[]; } value;
+layout(set=0,binding=3,std430) readonly buffer Metadata { uint values[]; } meta;
+layout(set=0,binding=4,std430) writeonly buffer Output { uint values[]; } output_data;
+layout(set=0,binding=5,std430) readonly buffer Params { uint values[]; } params;
+shared float partial_dot[64];
+void main(){
+    uint seqs=params.values[0],total_q=params.values[1],qh=params.values[2],kh=params.values[3];
+    uint depth=params.values[4],width=params.values[5],flags=params.values[7];
+    float scale=uintBitsToFloat(params.values[6]);
+    uint qt=gl_WorkGroupID.x,h=gl_WorkGroupID.y,lane=gl_LocalInvocationID.x;
+    uint vi=gl_WorkGroupID.z*64u+lane;
+    if(qt>=total_q||h>=qh)return;
+    // Largest prefix <= qt handles repeated offsets for empty sequences.
+    uint l=0u,r=seqs;
+    while(l+1u<r){uint m=l+(r-l)/2u;if(meta.values[m]<=qt)l=m;else r=m;}
+    uint seq=l, qi=qt-meta.values[seq], kvh=h/(qh/kh);
+    uint ks=meta.values[params.values[11]+seq], ke=meta.values[params.values[11]+seq+1u], klen=ke-ks;
+    uint qp=meta.values[params.values[12]+seq]+qi, kp=meta.values[params.values[13]+seq];
+    uint lo=0u,hi=0xffffffffu;
+    if((flags&2u)!=0u){
+        uint left=params.values[8],right=params.values[9];
+        lo=qp-min(qp,left);hi=qp+min(0xffffffffu-qp,right);
+    }
+    if((flags&1u)!=0u)hi=min(hi,qp);
+    uint start=lo<=kp?0u:min(klen,lo-kp);
+    uint end=hi<kp?0u:((hi-kp)>=klen?klen:(hi-kp)+1u);
+    uint begin=0u,finish=1u;
+    bool sparse=(flags&4u)!=0u;
+    if(sparse){
+        uint row=meta.values[params.values[14]+seq]+qi/params.values[18];
+        begin=meta.values[params.values[15]+row];
+        finish=meta.values[params.values[15]+row+1u];
+    }
+    uint result=0u;
+    float maximum=0.0,mass=0.0;
+    if((flags&128u)!=0u){maximum=uintBitsToFloat(meta.values[params.values[21]+h]);mass=1.0;}
+    bool bad=false;
+    uint qb=(qt*qh+h)*depth;
+    for(uint slot=begin;slot<finish;++slot){
+        uint first=start,last=end;
+        if(sparse){
+            uint bs=params.values[19], block=meta.values[params.values[16]+slot]*bs;
+            first=max(first,block);last=min(last,block+min(bs,klen-block));
+        }
+        for(uint j=first;j<last;++j){
+            uint token=ks+j,kb=(token*kh+kvh)*depth;
+            precise float dot=0.0;
+            for(uint d=lane;d<depth;d+=64u){precise float term=query.values[qb+d]*key.values[kb+d];dot+=term;}
+            partial_dot[lane]=dot;
+            barrier();
+            for(uint step=32u;step>0u;step>>=1u){if(lane<step)partial_dot[lane]+=partial_dot[lane+step];barrier();}
+            precise float score=partial_dot[0]*scale;
+            if((flags&8u)!=0u){
+                uint pos=kp+j;
+                float diff=pos>=qp?float(pos-qp):-float(qp-pos);
+                if((flags&32u)!=0u)diff=-abs(diff);
+                score+=uintBitsToFloat(meta.values[params.values[17]+h])*diff;
+            }
+            if((flags&64u)!=0u)score+=uintBitsToFloat(meta.values[params.values[20]+token]);
+            if(isnan(score)||isinf(score)){bad=true;break;}
+            if((flags&16u)!=0u){
+                float cap=uintBitsToFloat(params.values[10]);
+                // Bound tanh input to avoid overflow even for extreme finite
+                // score/cap; saturation beyond 20 is F32-exact.
+                score=cap*tanh(clamp(score/cap,-20.0,20.0));
+            }
+            float old_weight=0.0,new_weight=1.0;
+            if(mass==0.0){maximum=score;mass=1.0;}
+            else{
+                float m=max(maximum,score);
+                precise float a=mass*exp(maximum-m),b=exp(score-m);
+                float total=a+b;
+                old_weight=a/total;new_weight=b/total;
+                maximum=m;mass=total;
+            }
+            if(vi<width&&new_weight!=0.0){
+                uint idx=(token*kh+kvh)*width+vi;
+                result=blend_bits(result,value.values[idx],old_weight,new_weight);
+            }
+            barrier(); // all lanes finished reading the shared dot
+        }
+        if(bad)break;
+    }
+    if(vi<width)output_data.values[(qt*qh+h)*width+vi]=bad?QUIET_NAN_BITS:result;
+}

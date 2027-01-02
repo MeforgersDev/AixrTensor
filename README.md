@@ -4,7 +4,7 @@
   <a href="https://github.com/MeforgersDev/AixrTensor/actions/workflows/ci.yml"><img alt="Native conformance CI" src="https://github.com/MeforgersDev/AixrTensor/actions/workflows/ci.yml/badge.svg?branch=main" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0--only-blue" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-native-24262c" />
-  <img alt="Backends" src="https://img.shields.io/badge/backends-CPU%20%7C%20Vulkan-5455b4" />
+  <img alt="Backends" src="https://img.shields.io/badge/backends-CPU%20%7C%20Vulkan%20%7C%20CUDA-5455b4" />
 </div>
 
 AixrTensor is a Rust-native tensor and numerical computing library with
@@ -16,7 +16,7 @@ execution without a Python runtime.
 
 ```toml
 [dependencies]
-aixr-tensor = { git = "https://github.com/MeforgersDev/AixrTensor.git", rev = "835520ff26333682143f387b189b244e8aabe3ea", default-features = false, features = ["math"] }
+aixr-tensor = { git = "https://github.com/MeforgersDev/AixrTensor.git", branch = "main", default-features = false, features = ["math"] }
 ```
 
 ```rust
@@ -44,12 +44,12 @@ cargo run --locked -p aixr-core --example first_tensor
 
 | Area | Native functionality |
 | :--- | :--- |
-| Tensor operations | Checked shapes, strided views, broadcasting, indexing, reductions, convolution, normalization and matrix products |
+| Tensor operations | Checked shapes, views, broadcasting, index/slice updates, sorting, TopK, variance, convolution, normalization and matrix products |
 | Numerical computing | FFT, dense linear algebra, SVD, symmetric eigendecomposition, sparse operations and formula evaluation |
-| CPU kernels | SIMD and packed GEMM, multithreaded CPU execution paths, compact and quantized matrix products |
-| Attention | Streaming scaled dot-product, grouped-query partitioned kernels, packed/paged KV and selected MLA model execution |
+| CPU kernels | SIMD and packed GEMM, worker-aware standard matmul, reusable packed weights, compact and quantized products |
+| Attention | Streaming forward/backward, grouped and ragged attention, compact F16/BF16, sparse score policies, analytical directional derivatives and packed KV |
 | Automatic differentiation | Reverse- and forward-mode differentiation, higher-order derivatives and gradient checkpointing |
-| Graph execution | Typed graphs, optimization, shape specialization, allocation planning and runtime sessions |
+| Graph execution | Typed graphs, checked eager programs, optimization, shape specialization, allocation planning and runtime sessions |
 | Model execution | Selected text, encoder, encoder-decoder, hybrid and multimodal model profiles |
 | Training | Optimizers, mixed-precision components, microbatching, checkpoints and bounded distributed training |
 | Interoperability | Native C interfaces, DLPack, supported ONNX operators, GGUF, SafeTensors and Zarr |
@@ -61,14 +61,15 @@ Coverage varies by operator, dtype, layout, backend and model. See the
 
 | Path | Supported profile |
 | :--- | :--- |
-| CPU tensor | F32/F64; typed integer/Boolean operations in dedicated APIs |
-| Compact precision | F16/BF16 storage and selected native matrix products |
+| CPU tensor | F32/F64, typed integer/Boolean and a device-aware eager facade |
+| Compact precision | F16/BF16 storage, selected native operations and streaming attention |
 | Quantization | Selected GGUF and native low-bit formats |
-| Vulkan | Native compute, resident buffers, selected typed, compact and quantized operations |
-| CUDA, Metal, ROCm | No dedicated native backend in the current release |
+| Vulkan | Native typed/compact compute, resident dense/ragged attention forward and backward |
+| CUDA | Optional native Driver API F32 buffers, matrix products and causal attention |
+| Metal, ROCm | No dedicated backend in the current release |
 
-CPU and software Vulkan execution are validated on supported paths. Physical
-Intel/NVIDIA and multi-device performance qualification is separate.
+Supported CPU and software Vulkan paths are validated through conformance suites.
+Physical Intel/NVIDIA, CUDA device execution and multi-device performance qualification are separate.
 
 ### Cargo features
 
@@ -84,9 +85,10 @@ build only the functionality they need.
 | `formats` | ONNX, GGUF, DLPack and model loading |
 | `model` | Decoders, text runtime, tokenizers and sessions |
 | `training` | Neural-network modules, transformers and training |
-| `vulkan` | Optional native accelerator paths |
+| `vulkan` | Optional native Vulkan accelerator paths |
+| `cuda` | Optional native NVIDIA CUDA Driver API path |
 
-See the [Rust crate guide](crates/aixr-tensor/README.md) for all combinations.
+See the [Rust crate guide](crates/aixr-tensor/README.md) for all combinations. Pin a qualified revision for reproducible downstream builds.
 
 ## Examples
 
@@ -121,7 +123,9 @@ multimodal numerical qualification and physical GPU tests remain separate.
 - [Runtime features](docs/NATIVE_RUNTIME_EXTENSIONS.md)
 - [Validation](docs/VALIDATION.md)
 - [Public Rust API](crates/aixr-tensor/README.md)
+- [Tensor and attention execution profiles](docs/NATIVE_TENSOR_ATTENTION.md)
 - [Vulkan attention](crates/aixr-vulkan/ATTENTION.md)
+- [CUDA backend](crates/aixr-cuda/README.md)
 - [Development](docs/DEVELOPMENT.md)
 
 ## License

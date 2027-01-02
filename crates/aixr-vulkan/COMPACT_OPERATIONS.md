@@ -95,3 +95,85 @@ odd lengths and row/word crossings, exact F16 subnormal and BF16 finite
 extreme encodings, vector operation, overflow, malformed shapes/foreign
 buffers, empty inner dimensions and persistent storage transfer counters.
 Software Vulkan correctness is not physical GPU qualification.
+
+## Direct compact grouped-query attention
+
+`VulkanBackend::compact_attention_buffers(query,key,value,shape,kv_batches,options)`
+accepts any mix of resident F32 and packed F16/BF16 operands, with at least
+one compact operand. The compact metadata is rank 2: Q [batches*Q,D],
+K [kv_batches*K,D], V [kv_batches*K,Dv]. Adjacent Q groups share each KV
+group; no K/V repetition or whole-buffer widening is performed. The output
+is contiguous resident F32. Its operation uses the ordinary top-left causal
+rule, optional shared/per-Q-group allow-mask and validated explicit or default
+scale. All-masked or empty-key rows return zero. Compact format admission
+rejects nonfinite encodings and BF16 subnormals as before.
+
+`compact_attention.comp` decodes only the addressed lane from a packed word,
+retains the F32 streaming reduction and online weighted-average semantics,
+and dispatches one 64-lane workgroup per query/group/value tile. The six
+storage descriptors and eight parameter words match the ordinary attention
+ABI except additional operand tags in flags (Q bits 8:9, K 10:11, V 12:13)
+and Q/KV group ratio in word seven. Output beyond 64 value columns
+recomputes scores. The implementation has no dense Q×K buffer or
+intermediate transfer. This is forward only, not an FP16 arithmetic or
+hardware tensor-core claim.
+
+Test: `cargo test --locked -p aixr-vulkan --test compact_attention -- --ignored --nocapture`
+requires an actual ICD. It compares independent dense F64 results on the
+explicitly decoded compact inputs, tests mixed operands, odd word boundaries,
+GQA, mask and empty-key behavior, and checks exactly one native dispatch
+with no tensor upload/readback in the call.
+
+Observed software-device verification (Mesa llvmpipe 25.0.7): 24 native
+dispatch cases, 9,990 scalar comparisons against independent F64, no
+tensor staging/transfer during the operation, exactly 32 parameter bytes
+per nonempty dispatch. The shader was compiled with glslang 15.2.0 and
+validated with SPIRV-Tools 2025.1 targeting Vulkan 1.1; the archived
+source and SPIR-V pass the SHA256 manifest. Physical hardware, half-precision
+arithmetic acceleration, and backward kernels are not qualified here.
+
+### Explicit resident bridges
+
+`typed_f32_buffer` and `typed_f32_from_buffer` retain the same checked,
+same-context immutable F32 backing; the latter adds checked canonical
+shape metadata. They dispatch or transfer nothing. `compact_reshape`
+checks rank one/two and exact count while retaining the same packed lease.
+`GpuCompactTensor::shares_storage` compares native leases.
+`copy_compact_tensor` explicitly copies canonical packed words in a
+same-device transfer, and `download_compact_tensor` explicitly reads back
+exact packed bits (rejecting invalid nonzero odd-tail padding), without
+converting the numbers. No raw pointer or implicit transfer is exposed.
+
+## General resident compact precision operations
+
+`compact_binary_buffers` accepts equal-shape compact F16/BF16 tensors
+(including mixed formats) and an explicit output format. Native add, subtract,
+multiply, divide, maximum and minimum widen only the two lanes addressed
+by each invocation, compute in F32, then encode an entire output packed
+word using integer round-to-nearest-ties-to-even. Odd tails stay zero.
+`compact_unary_buffer` uses the same path for neg, abs, ReLU, exp, log,
+sqrt, tanh, sigmoid and SiLU. Comparisons are rejected because a Bool result
+has different storage; broadcast is not implicit. Division by zero, invalid
+log/sqrt domains, nonfinite or overflow encodings and nonzero BF16
+subnormal output encodings reject. A separate native packed validation
+dispatch checks every output word, transferring only one four-byte flag
+to host; there is no widened intermediate tensor. Signed-zero choices for
+extrema and transcendental rounding or F32 subnormal arithmetic are not
+claimed bitwise portable across Vulkan drivers.
+
+`compact_reduce_rows_buffer` accepts explicit contiguous row geometry
+including flattened whole-tensor reductions. It uses the existing scaled,
+compensated row reduction formula on direct packed loads and returns
+F32 sum, mean, min, max or logsumexp; empty rows and numerical overflow
+use the ordinary F32 row-reduction policy. `compact_sum_rows_buffer` is
+the sum convenience entry point. `compact_norm_rows_buffer` implements
+unweighted layer/RMS normalization on direct packed loads, with F32
+statistics and F32 output. The normalization uses bounded scaled Welford
+or scaled RMS accumulation. Each row operation has no expanded input
+allocation; its workgroup is one row and checked dispatch limits apply.
+
+The new tests/compact_ops.rs fixture compares packed integer output bits
+against independent host codec rounding for arithmetic and midpoint ties,
+and compares row outputs to dense F64 references. It checks native counters
+and explicit reject conditions. The shaders and fixture compile, and
+archived SPIR-V was validated; execution is reserved for device qualification.

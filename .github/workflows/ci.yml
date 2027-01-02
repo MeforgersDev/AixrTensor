@@ -35,6 +35,8 @@ jobs:
           }
       - name: CPU conformance
         run: cargo test --locked
+      - name: Optional CUDA host contracts
+        run: cargo test --locked -p aixr-cuda
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Release build
@@ -125,7 +127,9 @@ jobs:
       - name: Actual software Vulkan reduction and normalization
         run: cargo test --locked -p aixr-vulkan --test vulkan_rows -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan batched matmul and attention
-        run: cargo test --locked -p aixr-vulkan --test vulkan_attention -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked -p aixr-vulkan --test vulkan_attention --test compact_attention --test ragged_attention -- --ignored --test-threads=1 --nocapture
+      - name: Native eager facade resident operations
+        run: cargo test --locked -p aixr-tensor --features vulkan --test eager -- --include-ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan graph execution
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"
@@ -136,7 +140,7 @@ jobs:
       - name: Actual software Vulkan indexing and deterministic scatter
         run: cargo test --locked -p aixr-vulkan --test vulkan_indexing -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan compact FP16 and BF16
-        run: cargo test --locked -p aixr-vulkan --test vulkan_compact -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked -p aixr-vulkan --test vulkan_compact --test compact_ops -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan compact Q4 and Q8
         run: cargo test --locked -p aixr-vulkan --test vulkan_quantized -- --ignored --test-threads=1 --nocapture
       - name: Actual software Vulkan adapter identity and reusable sessions

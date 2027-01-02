@@ -82,6 +82,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aixr-cuda"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "aixr-decoder"
 version = "0.1.0"
 
@@ -90,6 +97,7 @@ name = "aixr-dlpack"
 version = "0.1.0"
 dependencies = [
  "aixr-core",
+ "aixr-cuda",
  "aixr-integer",
  "aixr-precision",
  "memmap2",
@@ -393,6 +401,7 @@ dependencies = [
  "aixr-core",
  "aixr-cpu-executor",
  "aixr-cpu-opt",
+ "aixr-cuda",
  "aixr-decoder",
  "aixr-dlpack",
  "aixr-dynamic",

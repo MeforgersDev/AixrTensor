@@ -13,6 +13,10 @@ pub struct GpuCompactTensor {
     pub(crate) format: FloatFormat,
 }
 impl GpuCompactTensor {
+    /// True only for the same native device range lease.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }

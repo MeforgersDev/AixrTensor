@@ -242,7 +242,8 @@ fn select_compress(
 fn lowering_metadata(op: &str, position: usize) -> bool {
     match op {
         "Range" => position < 3,
-        "ReduceSum" | "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" | "Reshape"
+        "ReduceSum" | "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" | "ReduceL1"
+        | "ReduceL2" | "ReduceSumSquare" | "ReduceLogSum" | "ReduceLogSumExp" | "Reshape"
         | "Expand" | "Squeeze" | "Unsqueeze" | "TopK" | "Split" | "OneHot" => position == 1,
         "GRU" | "LSTM" => position == 4,
         "Dropout" => matches!(position, 1 | 2),

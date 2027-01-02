@@ -8005,3 +8005,508 @@ fn native_vulkan_composed_dynamic_selection_graph() {
             .is_err());
     }
 }
+
+#[test]
+fn index_extrema_axes_and_ties_native() {
+    let mut compared = 0;
+    for dt in [
+        tg::DType::F32,
+        tg::DType::F64,
+        tg::DType::I32,
+        tg::DType::I64,
+        tg::DType::U8,
+    ] {
+        let shape = vec![3, 4, 2];
+        let data: Vec<i64> = (0..24)
+            .map(|i| {
+                let v = (i * 7 + i / 5) % 4;
+                if dt == tg::DType::I64 {
+                    i64::MAX - v
+                } else {
+                    v
+                }
+            })
+            .collect();
+        for axis in 0..3 {
+            for keep in [false, true] {
+                for last in [false, true] {
+                    for largest in [false, true] {
+                        let mut outshape = shape.clone();
+                        if keep {
+                            outshape[axis] = 1;
+                        } else {
+                            outshape.remove(axis);
+                        }
+                        let m = w22_model(
+                            vec![
+                                w22_decl(11, "X", dt, &shape),
+                                node(
+                                    if largest { "ArgMax" } else { "ArgMin" },
+                                    &["X"],
+                                    "Y",
+                                    vec![
+                                        attr("axis", axis as i64 - 3),
+                                        attr("keepdims", i64::from(keep)),
+                                        attr("select_last_index", i64::from(last)),
+                                    ],
+                                ),
+                                w22_decl(12, "Y", tg::DType::I64, &outshape),
+                            ],
+                            13,
+                        );
+                        let inputs = tg::BinaryTensorSet::from([(
+                            "X".into(),
+                            tensor_nums(dt, shape.clone(), &data),
+                        )]);
+                        let result = w22_run(&m, &inputs);
+                        let inner: usize = shape[axis + 1..].iter().product();
+                        let outer: usize = shape[..axis].iter().product();
+                        let width = shape[axis];
+                        let mut expected = vec![];
+                        for o in 0..outer {
+                            for i in 0..inner {
+                                let mut jbest = 0;
+                                for j in 1..width {
+                                    let v = data[(o * width + j) * inner + i];
+                                    let b = data[(o * width + jbest) * inner + i];
+                                    if (largest && v > b) || (!largest && v < b) || (last && v == b)
+                                    {
+                                        jbest = j;
+                                    }
+                                }
+                                expected.push(jbest as i64);
+                            }
+                        }
+                        compared += expected.len();
+                        assert_eq!(
+                            result["Y"],
+                            tensor_nums(tg::DType::I64, outshape, &expected)
+                        );
+                        if let Ok(driver) = std::env::var("AIXR_TYPED_DYNAMIC_ORT") {
+                            if matches!(dt, tg::DType::F32 | tg::DType::I64) {
+                                assert_eq!(reference_case(&driver, &m, &inputs), result);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("ArgMax/ArgMin independent exact indices {compared}");
+}
+
+#[test]
+fn index_extrema_nan_and_empty_contract() {
+    let dt = tg::DType::F64;
+    let input = tg::BinaryTensorSet::from([(
+        "X".into(),
+        w22_float(
+            dt,
+            &[2, 3],
+            &[f64::NAN, 3., 3., f64::NAN, f64::NAN, f64::NAN],
+        ),
+    )]);
+    for last in [false, true] {
+        let m = w22_model(
+            vec![
+                w22_decl(11, "X", dt, &[2, 3]),
+                node(
+                    "ArgMax",
+                    &["X"],
+                    "Y",
+                    vec![
+                        attr("axis", 1),
+                        attr("keepdims", 0),
+                        attr("select_last_index", i64::from(last)),
+                    ],
+                ),
+                w22_decl(12, "Y", tg::DType::I64, &[2]),
+            ],
+            13,
+        );
+        let result = w22_run(&m, &input);
+        assert_eq!(
+            result["Y"],
+            tensor_nums(
+                tg::DType::I64,
+                vec![2],
+                if last { &[2, 2] } else { &[1, 0] }
+            )
+        );
+    }
+    let m = w22_model(
+        vec![
+            w22_decl(11, "X", dt, &[2, 0]),
+            node(
+                "ArgMin",
+                &["X"],
+                "Y",
+                vec![attr("axis", 1), attr("keepdims", 0)],
+            ),
+            w22_decl(12, "Y", tg::DType::I64, &[2]),
+        ],
+        13,
+    );
+    let limits = tg::Limits::default();
+    let model = import_typed(&m, &limits).unwrap();
+    let mut session = TypedOnnxSession::new(model, BTreeMap::new(), PlanLimits::default()).unwrap();
+    assert!(session
+        .run_binary(&tg::BinaryTensorSet::from([(
+            "X".into(),
+            w22_float(dt, &[2, 0], &[])
+        )]))
+        .is_err());
+}
+
+#[test]
+fn composite_norm_reductions_versions_and_empty_axes() {
+    let mut compared = 0;
+    for dt in [tg::DType::F32, tg::DType::F64] {
+        for opset in [13, 18] {
+            for kind in ["ReduceL1", "ReduceL2", "ReduceSumSquare"] {
+                for (axes, noop, keep) in [
+                    (vec![-1], false, false),
+                    (vec![0, 1], false, true),
+                    (vec![], false, true),
+                    (vec![], true, false),
+                ] {
+                    if opset == 13 && noop {
+                        continue;
+                    }
+                    let shape = [2, 3];
+                    let data = [-3., 4., 0., -1., 2., -2.];
+                    let canonical: Vec<_> = if axes.is_empty() && !noop {
+                        vec![0, 1]
+                    } else {
+                        axes.iter()
+                            .map(|&i| if i < 0 { (i + 2) as usize } else { i as usize })
+                            .collect()
+                    };
+                    let outshape: Vec<_> = shape
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &d)| {
+                            if canonical.contains(&i) {
+                                keep.then_some(1)
+                            } else {
+                                Some(d)
+                            }
+                        })
+                        .collect();
+                    let mut attrs_v = vec![attr("keepdims", i64::from(keep))];
+                    let mut fields = vec![
+                        w22_decl(11, "X", dt, &shape),
+                        w22_decl(12, "Y", dt, &outshape),
+                    ];
+                    let input =
+                        tg::BinaryTensorSet::from([("X".into(), w22_float(dt, &shape, &data))]);
+                    if opset == 13 {
+                        attrs_v.push(attrs("axes", &axes));
+                        fields.push(node(kind, &["X"], "Y", attrs_v));
+                    } else {
+                        attrs_v.push(attr("noop_with_empty_axes", i64::from(noop)));
+                        fields.push(c64("AX", &axes));
+                        fields.push(node(kind, &["X", "AX"], "Y", attrs_v));
+                    }
+                    let m = w22_model(fields, opset);
+                    let output = w22_run(&m, &input);
+                    let mut expected = vec![0.; outshape.iter().product()];
+                    for (i, &v) in data.iter().enumerate() {
+                        let coord = [i / 3, i % 3];
+                        let mut flat = 0;
+                        for j in 0..2 {
+                            if !canonical.contains(&j) {
+                                flat = flat * shape[j] + coord[j];
+                            }
+                        }
+                        expected[flat] += if kind == "ReduceL1" { v.abs() } else { v * v };
+                    }
+                    if kind == "ReduceL2" {
+                        for v in &mut expected {
+                            *v = v.sqrt();
+                        }
+                    }
+                    let vals = w22_values(&output["Y"]);
+                    assert_eq!(output["Y"].shape, outshape);
+                    for (a, b) in vals.iter().zip(&expected) {
+                        assert!((a - b).abs() < 1e-5);
+                    }
+                    if !noop {
+                        if let Ok(driver) = std::env::var("AIXR_TYPED_DYNAMIC_ORT") {
+                            let reference = reference_case(&driver, &m, &input);
+                            assert_eq!(reference["Y"].shape, outshape);
+                            for (a, b) in vals.iter().zip(w22_values(&reference["Y"])) {
+                                assert!((a - b).abs() < 1e-5);
+                            }
+                        }
+                    }
+                    compared += vals.len();
+                }
+            }
+        }
+    }
+    println!("Composite norms independent values {compared}");
+}
+
+#[test]
+fn composite_norm_dynamic_axes_cache_scalar_empty_and_overflow() {
+    let dt = tg::DType::F64;
+    let bytes = w22_model(
+        vec![
+            w22_decl(11, "X", dt, &[2, 3]),
+            w22_decl(11, "AX", tg::DType::I64, &[1]),
+            value(12, "Y", onnx_type(dt), &[D::Any]),
+            node("ReduceL2", &["X", "AX"], "Y", vec![attr("keepdims", 0)]),
+        ],
+        18,
+    );
+    let model = import_typed(&bytes, &tg::Limits::default()).unwrap();
+    let mut session = TypedOnnxSession::new(model, BTreeMap::new(), PlanLimits::default()).unwrap();
+    for axis in [0, 1, 0] {
+        let input = tg::BinaryTensorSet::from([
+            (
+                "X".into(),
+                w22_float(dt, &[2, 3], &[3., 4., 0., 0., 0., 5.]),
+            ),
+            ("AX".into(), axis_tensor(&[axis])),
+        ]);
+        let output = session.run_binary(&input).unwrap();
+        assert_eq!(
+            w22_values(&output["Y"]),
+            if axis == 0 {
+                vec![3., 4., 5.]
+            } else {
+                vec![5., 5.]
+            }
+        );
+    }
+    assert!(session.stats().hits >= 1);
+    for (shape, data, outshape, expected) in [
+        (vec![], vec![-2.], vec![], vec![2.]),
+        (vec![2, 0], vec![], vec![1, 1], vec![0.]),
+        (vec![1], vec![f64::MAX], vec![1], vec![f64::INFINITY]),
+    ] {
+        let m = w22_model(
+            vec![
+                w22_decl(11, "X", dt, &shape),
+                node("ReduceL2", &["X"], "Y", vec![]),
+                w22_decl(12, "Y", dt, &outshape),
+            ],
+            13,
+        );
+        let output = w22_run(
+            &m,
+            &tg::BinaryTensorSet::from([("X".into(), w22_float(dt, &shape, &data))]),
+        );
+        assert_eq!(w22_values(&output["Y"]), expected);
+    }
+}
+
+#[test]
+fn typed_integer_composite_norms_checked_and_exact() {
+    for dt in [tg::DType::I32, tg::DType::I64] {
+        for opset in [13, 18] {
+            for (op, expected) in [
+                ("ReduceL1", vec![7, 5]),
+                ("ReduceL2", vec![5, 3]),
+                ("ReduceSumSquare", vec![25, 9]),
+            ] {
+                let mut fields = vec![w22_decl(11, "X", dt, &[2, 3]), w22_decl(12, "Y", dt, &[2])];
+                if opset == 13 {
+                    fields.push(node(
+                        op,
+                        &["X"],
+                        "Y",
+                        vec![attrs("axes", &[1]), attr("keepdims", 0)],
+                    ));
+                } else {
+                    fields.push(c64("AX", &[1]));
+                    fields.push(node(op, &["X", "AX"], "Y", vec![attr("keepdims", 0)]));
+                }
+                let m = w22_model(fields, opset);
+                let got = w22_run(
+                    &m,
+                    &tg::BinaryTensorSet::from([(
+                        "X".into(),
+                        tensor_nums(dt, vec![2, 3], &[-3, 4, 0, -1, 2, -2]),
+                    )]),
+                );
+                assert_eq!(got["Y"], tensor_nums(dt, vec![2], &expected));
+            }
+        }
+        let limit = if dt == tg::DType::I32 {
+            i64::from(i32::MAX)
+        } else {
+            i64::MAX
+        };
+        let m = w22_model(
+            vec![
+                w22_decl(11, "X", dt, &[1]),
+                node("ReduceL2", &["X"], "Y", vec![]),
+                w22_decl(12, "Y", dt, &[1]),
+            ],
+            13,
+        );
+        let parsed = import_typed(&m, &tg::Limits::default()).unwrap();
+        let mut session =
+            TypedOnnxSession::new(parsed, BTreeMap::new(), PlanLimits::default()).unwrap();
+        let v = if dt == tg::DType::I32 {
+            46340
+        } else {
+            3037000499
+        };
+        let input = tg::BinaryTensorSet::from([("X".into(), tensor_nums(dt, vec![1], &[v]))]);
+        assert_eq!(
+            session.run_binary(&input).unwrap()["Y"],
+            tensor_nums(dt, vec![1], &[v])
+        );
+        assert!(session
+            .run_binary(&tg::BinaryTensorSet::from([(
+                "X".into(),
+                tensor_nums(dt, vec![1], &[limit])
+            )]))
+            .is_err());
+    }
+}
+
+#[test]
+fn typed_log_reductions_stable_and_infinite() {
+    let dt = tg::DType::F64;
+    for opset in [13, 18] {
+        for op in ["ReduceLogSum", "ReduceLogSumExp"] {
+            let mut fields = vec![w22_decl(11, "X", dt, &[3, 2]), w22_decl(12, "Y", dt, &[3])];
+            if opset == 13 {
+                fields.push(node(
+                    op,
+                    &["X"],
+                    "Y",
+                    vec![attrs("axes", &[-1]), attr("keepdims", 0)],
+                ));
+            } else {
+                fields.push(c64("AX", &[-1]));
+                fields.push(node(op, &["X", "AX"], "Y", vec![attr("keepdims", 0)]));
+            }
+            let m = w22_model(fields, opset);
+            let data = if op == "ReduceLogSum" {
+                vec![1., 2., 0., 0., f64::INFINITY, 0.]
+            } else {
+                vec![
+                    1000.,
+                    1000.,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    1.,
+                ]
+            };
+            let expected = if op == "ReduceLogSum" {
+                vec![3_f64.ln(), f64::NEG_INFINITY, f64::INFINITY]
+            } else {
+                vec![1000. + 2_f64.ln(), f64::NEG_INFINITY, f64::INFINITY]
+            };
+            let got = w22_run(
+                &m,
+                &tg::BinaryTensorSet::from([("X".into(), w22_float(dt, &[3, 2], &data))]),
+            );
+            for (a, b) in w22_values(&got["Y"]).iter().zip(expected) {
+                assert!(*a == b || (a - b).abs() < 1e-12, "{op}: {a} vs {b}");
+            }
+        }
+    }
+    let m = w22_model(
+        vec![
+            w22_decl(11, "X", dt, &[3, 0]),
+            node(
+                "ReduceLogSumExp",
+                &["X"],
+                "Y",
+                vec![attrs("axes", &[1]), attr("keepdims", 0)],
+            ),
+            w22_decl(12, "Y", dt, &[3]),
+        ],
+        13,
+    );
+    let got = w22_run(
+        &m,
+        &tg::BinaryTensorSet::from([("X".into(), w22_float(dt, &[3, 0], &[]))]),
+    );
+    assert_eq!(w22_values(&got["Y"]), vec![f64::NEG_INFINITY; 3]);
+}
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "requires actual Vulkan backend; no CPU fallback"]
+fn native_vulkan_index_extrema_strict_graph() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let dev = enumerate_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == AdapterKind::SoftwareCpu)
+        .expect("software Vulkan adapter");
+    let gpu =
+        VulkanBackend::new_expected_uuid(dev.index, dev.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    let l = tg::Limits::default();
+    for dt in [tg::DType::F32, tg::DType::I32, tg::DType::I64] {
+        for (kind, last, expected) in [
+            ("ArgMax", false, vec![1, 0]),
+            ("ArgMax", true, vec![2, 1]),
+            ("ArgMin", false, vec![0, 2]),
+            ("ArgMin", true, vec![0, 3]),
+        ] {
+            let base = if dt == tg::DType::I64 {
+                9_007_199_254_740_993
+            } else {
+                0
+            };
+            let m = w22_model(
+                vec![
+                    w22_decl(11, "X", dt, &[2, 4]),
+                    node(
+                        kind,
+                        &["X"],
+                        "Y",
+                        vec![
+                            attr("axis", -1),
+                            attr("keepdims", 0),
+                            attr("select_last_index", i64::from(last)),
+                        ],
+                    ),
+                    w22_decl(12, "Y", tg::DType::I64, &[2]),
+                ],
+                13,
+            );
+            let data: Vec<_> = [1, 7, 7, 2, 8, 8, 0, 0]
+                .into_iter()
+                .map(|v| v + base)
+                .collect();
+            let lit = match dt {
+                tg::DType::F32 => tg::Data::F32(
+                    data.iter()
+                        .map(|&v| tg::FloatScalar::from_value(v as f64))
+                        .collect(),
+                ),
+                tg::DType::I32 => tg::Data::I32(data.iter().map(|&v| v as i32).collect()),
+                tg::DType::I64 => tg::Data::I64(data),
+                _ => unreachable!(),
+            };
+            let input = tg::TensorSet::from([(
+                "X".into(),
+                tg::Literal {
+                    shape: vec![2, 4],
+                    data: lit,
+                },
+            )]);
+            let parsed = import_typed(&m, &l).unwrap();
+            let result = parsed
+                .run_vulkan_graph(&input, &BTreeMap::new(), &gpu, 1 << 20)
+                .unwrap();
+            assert!(!result.fallback_used);
+            assert!(result.stats.dispatches > 0);
+            assert_eq!(result.outputs["Y"].shape, [2]);
+            let tg::Data::I64(actual) = &result.outputs["Y"].data else {
+                panic!("I64 index expected")
+            };
+            assert_eq!(actual, &expected);
+        }
+    }
+}

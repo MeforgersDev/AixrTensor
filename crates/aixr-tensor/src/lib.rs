@@ -19,6 +19,11 @@ pub use aixr_core::{
     ops, DType, DeviceId, Error, Layout, LogicalOffsets, Result, Tensor, MAX_RANK,
 };
 
+#[cfg(feature = "math")]
+pub mod eager;
+#[cfg(feature = "math")]
+pub use eager::{Binary as EagerBinary, EagerDevice, EagerTensor, ElementType};
+
 /// Common imports without pulling unrelated execution or model symbols into
 /// downstream namespaces.
 pub mod prelude {
@@ -95,6 +100,9 @@ pub use aixr_bench as bench;
 
 #[cfg(feature = "vulkan")]
 pub use aixr_vulkan as vulkan;
+
+#[cfg(feature = "cuda")]
+pub use aixr_cuda as cuda;
 
 /// Compile-time availability; not a device probe or operator capability set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

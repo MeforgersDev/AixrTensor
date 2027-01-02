@@ -1,0 +1,134 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "row_common.glsl"
+#include "compact_elementwise_common.glsl"
+// One 64-lane workgroup computes one contiguous packed row. Output uses raw
+// F32 bits so exceptional outputs can be emitted without float arithmetic.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X { uint values[]; } x;
+layout(set=0,binding=1,std430) readonly buffer Y { uint values[]; } y;
+layout(set=0,binding=2,std430) writeonly buffer Z { uint values[]; } z;
+layout(set=0,binding=3,std430) readonly buffer Params { uint values[]; } params;
+shared uint partial_value[64];
+shared uint partial_flags[64];
+shared float partial_sum[64];
+uint load_bits(uint idx){return compact_decode_bits(compact_lane(x.values[idx/2u],idx),params.values[3]);}
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint rows = params.values[0], cols = params.values[1], op = params.values[2];
+    // This is a uniform branch per group; no barrier can diverge.
+    if (row >= rows) return;
+    if (cols == 0u) {
+        if (lane == 0u) z.values[row] = op == 0u ? 0u : (op == 4u ? NEG_INF_BITS : QUIET_NAN_BITS);
+        return;
+    }
+
+    bool logarithmic = op == 4u;
+    bool extreme = op == 2u || op == 3u || logarithmic;
+    bool minimum = op == 3u;
+    uint value = extreme ? (minimum ? POS_INF_BITS : NEG_INF_BITS) : 0u;
+    uint flags = 0u;
+    uint base = row * cols;
+    for (uint col = lane; col < cols; col += 64u) {
+        uint bits = load_bits(base + col);
+        flags |= class_flag(bits);
+        if (extreme) {
+            if (!nan_bits(bits)) value = select_extreme(value, bits, minimum);
+        } else if (finite_bits(bits)) {
+            value = max(value, bits & 0x7fffffffu);
+        }
+    }
+    partial_flags[lane] = flags;
+    partial_value[lane] = value;
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (lane < step) {
+            partial_flags[lane] |= partial_flags[lane + step];
+            uint a = partial_value[lane], b = partial_value[lane + step];
+            partial_value[lane] = extreme ? select_extreme(a,b,minimum) : max(a,b);
+        }
+        barrier();
+    }
+    flags = partial_flags[0];
+    if ((flags & FLAG_NAN) != 0u) {
+        if (lane == 0u) z.values[row] = QUIET_NAN_BITS;
+        return;
+    }
+    if (logarithmic) {
+        uint maximum=partial_value[0];
+        if (maximum==POS_INF_BITS || maximum==NEG_INF_BITS) {
+            if (lane==0u) z.values[row]=maximum;
+            return;
+        }
+        float max_value=uintBitsToFloat(maximum);
+        precise float sum_exp=0.0;
+        precise float correction=0.0;
+        for(uint col=lane;col<cols;col+=64u){
+            precise float term=exp_shifted(load_bits(base+col),max_value);
+            precise float adjusted=term-correction;
+            precise float next_sum=sum_exp+adjusted;
+            correction=(next_sum-sum_exp)-adjusted;
+            sum_exp=next_sum;
+        }
+        partial_sum[lane]=sum_exp;
+        barrier();
+        for(uint step=32u;step>0u;step>>=1u){
+            if(lane<step) partial_sum[lane]+=partial_sum[lane+step];
+            barrier();
+        }
+        if(lane==0u){
+            // At least one input equals the maximum. If all other
+            // exp terms round to zero, log(1)=+0. Keep the maximum's
+            // raw finite bits even when subnormal, except -0 + +0 = +0.
+            float denom=partial_sum[0];
+            z.values[row]=denom==1.0
+                ? ((maximum&0x7fffffffu)==0u?0u:maximum)
+                : floatBitsToUint(max_value+log(denom));
+        }
+        return;
+    }
+    if (extreme) {
+        if (lane == 0u) z.values[row] = partial_value[0];
+        return;
+    }
+    if ((flags & FLAG_POS_INF) != 0u || (flags & FLAG_NEG_INF) != 0u) {
+        if (lane == 0u) {
+            z.values[row] = (flags & (FLAG_POS_INF | FLAG_NEG_INF)) == (FLAG_POS_INF | FLAG_NEG_INF)
+                ? QUIET_NAN_BITS : ((flags & FLAG_POS_INF) != 0u ? POS_INF_BITS : NEG_INF_BITS);
+        }
+        return;
+    }
+    // Rescale by the largest magnitude before accumulation. This avoids
+    // intermediate overflow on finite inputs with mixed large signs, and lets
+    // mean divide by the element count before restoring scale.
+    float scale = uintBitsToFloat(partial_value[0]);
+    if (partial_value[0] == 0u) {
+        if (lane == 0u) z.values[row] = 0u;
+        return;
+    }
+    precise float local_sum = 0.0;
+    precise float correction = 0.0;
+    for (uint col = lane; col < cols; col += 64u) {
+        precise float term = uintBitsToFloat(load_bits(base + col)) / scale;
+        precise float adjusted = term - correction;
+        precise float next_sum = local_sum + adjusted;
+        correction = (next_sum - local_sum) - adjusted;
+        local_sum = next_sum;
+    }
+    partial_sum[lane] = local_sum;
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (lane < step) partial_sum[lane] += partial_sum[lane + step];
+        barrier();
+    }
+    if (lane == 0u) {
+        float result = partial_sum[0];
+        if (op == 1u) result /= float(cols);
+        if (abs(result) > 1.0 && scale > max_finite() / abs(result)) {
+            z.values[row] = result < 0.0 ? NEG_INF_BITS : POS_INF_BITS;
+        } else {
+            z.values[row] = floatBitsToUint(result * scale);
+        }
+    }
+}

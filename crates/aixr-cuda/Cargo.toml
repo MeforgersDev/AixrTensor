@@ -1,0 +1,9 @@
+[package]
+name = "aixr-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Explicit native CUDA Driver API backend for AixrTensor"
+
+[dependencies]
+libloading = "=0.8.9"

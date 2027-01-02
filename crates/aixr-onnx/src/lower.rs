@@ -125,6 +125,7 @@ fn convert(
     float_scalars: &BTreeMap<String, (FloatType, f64)>,
     used_constants: &mut BTreeSet<String>,
     limits: &Limits,
+    composite_sum: bool,
 ) -> Result<(Node, Spec)> {
     use Operation::*;
     let op = match node.op.as_str() {
@@ -149,6 +150,7 @@ fn convert(
         "Cast" => Cast,
         "Concat" => Concat,
         "ReduceSum" => Sum,
+        "ReduceMean" if composite_sum => Sum,
         "ReduceMean" => Mean,
         "ReduceMax" => Max,
         "ReduceMin" => Min,
@@ -168,7 +170,7 @@ fn convert(
     let count = node.inputs.len();
     if !(if op == Reshape {
         count == 2
-    } else if op == Sum {
+    } else if op == Sum && !composite_sum {
         (1..=2).contains(&count)
     } else if op == Clamp {
         (1..=3).contains(&count)
@@ -190,7 +192,7 @@ fn convert(
     };
     // ReduceSum changed at opset 13 (optional INT64 tensor input). The other
     // reduction operators still take the axes attribute until opset 18.
-    let sum_axes = if op == Sum && count == 2 {
+    let sum_axes = if op == Sum && !composite_sum && count == 2 {
         let id = node.inputs.pop().unwrap();
         if id.is_empty() {
             Some(&[][..])
@@ -238,12 +240,12 @@ fn convert(
         }
         Sum | Mean | Max | Min | LogSumExp => {
             let keepdim = flag(&mut node.attrs, "keepdims", true)?;
-            let noop = if op == Sum {
+            let noop = if op == Sum && !composite_sum {
                 flag(&mut node.attrs, "noop_with_empty_axes", false)?
             } else {
                 false
             };
-            let attribute_axes = if op == Sum {
+            let attribute_axes = if op == Sum && !composite_sum {
                 // Old ReduceSum axes attributes must not be accepted as
                 // opset-13 inputs; leave them for the unsupported-attrs check.
                 Vec::new()
@@ -256,7 +258,7 @@ fn convert(
             };
             let axes = static_axes(
                 &a.shape,
-                if op == Sum {
+                if op == Sum && !composite_sum {
                     sum_axes.unwrap_or(&[])
                 } else {
                     &attribute_axes
@@ -486,6 +488,53 @@ fn expand_dynamic_clip(
         operator("Min", vec![middle, bounds[1].clone()], node.output),
     ])
 }
+/// Opset-13 composite reductions admit one input, axes/keepdims attributes.
+/// Return the synthetic reduction identifier separately so only our internal
+/// node may use the old attribute form of native sum.
+fn expand_composite(
+    node: Operator,
+    reserved: &mut BTreeSet<String>,
+    serial: &mut usize,
+) -> Result<(Vec<Operator>, String)> {
+    if node.inputs.len() != 1 {
+        return Err(invalid("incorrect composite reduction arity"));
+    }
+    let kind = &node.op;
+    let input = node.inputs[0].clone();
+    let mut result = Vec::new();
+    let transformed = if kind == "ReduceLogSum" {
+        input
+    } else {
+        let id = fresh_id(reserved, serial)?;
+        if kind == "ReduceL1" {
+            result.push(operator("Abs", vec![input], id.clone()));
+        } else {
+            result.push(operator("Mul", vec![input.clone(), input], id.clone()));
+        }
+        id
+    };
+    let finish = match kind.as_str() {
+        "ReduceL2" => Some("Sqrt"),
+        "ReduceLogSum" => Some("Log"),
+        _ => None,
+    };
+    let sum_id = if finish.is_some() {
+        fresh_id(reserved, serial)?
+    } else {
+        node.output.clone()
+    };
+    result.push(Operator {
+        op: "ReduceMean".into(),
+        inputs: vec![transformed],
+        output: sum_id.clone(),
+        attrs: node.attrs,
+    });
+    if let Some(op) = finish {
+        result.push(operator(op, vec![sum_id.clone()], node.output));
+    }
+    Ok((result, sum_id))
+}
+
 pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
     let mut reserved: BTreeSet<String> = model
         .inputs
@@ -577,6 +626,7 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
                     .zip(node.inputs.get(2).and_then(|id| float_scalars.get(id)))
                     .is_some_and(|((_, lo), (_, hi))| lo > hi));
         let old_inputs = graph.inputs.len();
+        let mut composite_sum_id = None;
         let expanded = if dynamic_clip {
             expand_dynamic_clip(
                 node,
@@ -587,6 +637,13 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
                 &mut graph,
                 limits,
             )?
+        } else if matches!(
+            node.op.as_str(),
+            "ReduceL1" | "ReduceL2" | "ReduceSumSquare" | "ReduceLogSum"
+        ) {
+            let (ops, sum_id) = expand_composite(node, &mut reserved, &mut serial)?;
+            composite_sum_id = Some(sum_id);
+            ops
         } else if matches!(node.op.as_str(), "Max" | "Min") {
             expand_variadic(node, &mut reserved, &mut serial)?
         } else {
@@ -612,6 +669,7 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
             return Err(invalid("expanded ONNX nodes exceed limit"));
         }
         for op in expanded {
+            let composite_sum = composite_sum_id.as_ref() == Some(&op.output);
             let (mut native, spec) = convert(
                 op,
                 &specs,
@@ -619,6 +677,7 @@ pub(crate) fn lower(model: Model, limits: &Limits) -> Result<Graph> {
                 &float_scalars,
                 &mut used_constants,
                 limits,
+                composite_sum,
             )?;
             total = total
                 .checked_add(shape_elements(&spec.shape, limits)?)

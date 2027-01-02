@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Q {float values[];} query;
+layout(set=0,binding=1,std430) readonly buffer K {float values[];} key;
+layout(set=0,binding=2,std430) readonly buffer V {float values[];} value;
+layout(set=0,binding=3,std430) readonly buffer G {float values[];} grad_out;
+layout(set=0,binding=4,std430) readonly buffer Metadata {uint values[];} meta;
+layout(set=0,binding=5,std430) writeonly buffer Stats {float values[];} stats;
+layout(set=0,binding=6,std430) readonly buffer Params {uint values[];} params;
+#include "ragged_backward_common.glsl"
+void main(){
+    uint qh=params.values[2],kh=params.values[3],depth=params.values[4],width=params.values[5],row=gl_GlobalInvocationID.x;
+    if(row>=params.values[1]*qh)return;
+    uint qt=row/qh,h=row%qh,seq=locate(qt,0u),qi=qt-meta.values[seq],kvh=h/(qh/kh);
+    uint ks=meta.values[params.values[11]+seq],ke=meta.values[params.values[11]+seq+1u];
+    precise float maximum=0.0,mass=0.0,mean_dp=0.0;
+    if((params.values[7]&128u)!=0u){maximum=uintBitsToFloat(meta.values[params.values[21]+h]);mass=1.0;}
+    for(uint kt=ks;kt<ke;++kt){
+        uint ki=kt-ks;
+        if(!allowed(seq,qi,ki))continue;
+        uint kr=kt*kh+kvh;
+        vec2 sg=score_gain(seq,qi,ki,h,row*depth,kr*depth);
+        float g=dp(row*width,kr*width,width);
+        if(!finite_val(sg.x)||!finite_val(sg.y)||!finite_val(g)){mass=fault();break;}
+        if(mass==0.0){maximum=sg.x;mass=1.0;mean_dp=g;}
+        else{
+            float m=max(maximum,sg.x);
+            precise float a=mass*exp(maximum-m),b=exp(sg.x-m);
+            precise float total=a+b;
+            mean_dp=(a/total)*mean_dp+(b/total)*g;
+            maximum=m;mass=total;
+        }
+    }
+    stats.values[row*3u]=maximum;
+    stats.values[row*3u+1u]=mass;
+    stats.values[row*3u+2u]=mean_dp;
+}

@@ -166,6 +166,13 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         "ReduceMin",
         "ReduceMax",
         "ReduceProd",
+        "ArgMax",
+        "ArgMin",
+        "ReduceL2",
+        "ReduceL1",
+        "ReduceSumSquare",
+        "ReduceLogSum",
+        "ReduceLogSumExp",
         "Gather",
         "NonZero",
         "Compress",
@@ -229,7 +236,18 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
                 && matches!(
                     (n.op.as_str(), i),
                     ("ReduceSum", 1)
-                        | ("ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd", 1)
+                        | (
+                            "ReduceMean"
+                                | "ReduceMin"
+                                | "ReduceMax"
+                                | "ReduceProd"
+                                | "ReduceL1"
+                                | "ReduceL2"
+                                | "ReduceSumSquare"
+                                | "ReduceLogSum"
+                                | "ReduceLogSumExp",
+                            1
+                        )
                         | ("Squeeze", 1)
                         | ("Slice", 3 | 4)
                         | ("Trilu", 1)
@@ -334,7 +352,10 @@ pub fn import_typed(bytes: &[u8], limits: &tg::Limits) -> Result<TypedOnnxModel>
             "ReduceSum" | "Reshape" | "Expand" | "Squeeze" | "Unsqueeze" | "TopK" | "Split" => {
                 &[(1, tg::DType::I64)]
             }
-            "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" if model.opset >= 18 => {
+            "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" | "ReduceL1" | "ReduceL2"
+            | "ReduceSumSquare" | "ReduceLogSum" | "ReduceLogSumExp"
+                if model.opset >= 18 =>
+            {
                 &[(1, tg::DType::I64)]
             }
             "GRU" | "LSTM" => &[(4, tg::DType::I32)],
@@ -1233,6 +1254,10 @@ impl<'a> Compiler<'a> {
         let rank = a.shape.len();
         match n.op.as_str() {
             "TopK" => return self.lower_topk(n, a),
+            "ArgMax" | "ArgMin" => return self.lower_arg_extremum(n, a),
+            "ReduceL2" | "ReduceL1" | "ReduceSumSquare" | "ReduceLogSum" | "ReduceLogSumExp" => {
+                return self.lower_composite_reduction(n, a)
+            }
             "Split" => return self.lower_split(n, a),
             "Dropout" => return self.lower_dropout(n, a),
             "Resize" => return self.lower_resize(n, a),

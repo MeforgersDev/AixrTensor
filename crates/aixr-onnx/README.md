@@ -89,3 +89,37 @@ opset-13 model with graph optimizations disabled:
 `ORT_HOME=/path/to/onnxruntime-linux-x64-1.22.0 sh tests/reference/run_reduction_ort.sh`.
 W15 qualified 41 F32 + 41 F64 values against independent native arithmetic;
 maximum reference absolute error F32 8.71615037923e-8, F64 zero.
+
+### Additional typed reduction coverage
+
+The typed importer (`import_typed` / `TypedOnnxSession`) admits ArgMax
+and ArgMin with a nonempty selected axis, signed/negative axis numbering,
+keepdims and first/last tie selection. Indices and integer inputs are
+never converted to floating point. F32/F64 NaNs are excluded when an
+ordered value exists; all-NaN lanes use the requested tie policy.
+The ONNX spec does not define a portable NaN ordering.
+
+F32/F64 and checked I32/I64 ReduceL1, ReduceL2 and ReduceSumSquare lower into native checked
+elementwise and sum operations: opsets 13–17 use axes attributes, opset
+18+ uses optional I64 input axes including dynamic external metadata.
+No-op reduction still performs the composite elementwise transform.
+Empty reduced sets give zero; squares use the native dtype and may
+overflow or underflow in floating precision. Signed integer operations
+reject overflowing absolute values, products and accumulations. Integer
+ReduceL2 returns the exact floor square root of the admitted nonnegative
+sum, unlike the rounding of a float-based approximation; extreme inputs
+whose squared sum exceeds the integer dtype are rejected. Compact-float
+composite norms and unsupported unsigned norm dtypes are not admitted by
+this typed profile. ReduceLogSum and stable max-shift ReduceLogSumExp admit
+F32/F64, with explicit negative infinity for empty LogSumExp reductions.
+
+The legacy float-only opset-13 importer likewise admits L1, L2,
+SumSquare and LogSum. It already provides native LogSumExp. It rejects
+ArgMax/ArgMin because its graph output cannot express the required I64
+dtype; use the typed importer for index reductions. These paths are native
+graph compositions, not external runtime calls.
+
+A feature-gated, explicitly ignored native Vulkan index-extrema test
+requires a real software Vulkan adapter and checks dispatches, exact
+indices and absence of CPU fallback. Device-specific coverage remains
+separate from the CPU profile.

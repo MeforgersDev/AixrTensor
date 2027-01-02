@@ -185,3 +185,44 @@ verification uses `tests/run_sanitizers.sh`: Rust ASan tests and a separately
 instrumented C ASan/UBSan consumer. Set `AIXR_SANITIZER_DETECT_LEAKS=0`
 only if LeakSanitizer cannot run in the environment, and report that gate
 separately rather than claiming leak sanitization.
+
+## Optional CUDA device interchange
+
+The `cuda` Cargo feature adds bounded scalar F32 CUDA device interchange
+through the native `aixr-cuda` Driver API backend. GPU device pointers
+are never dereferenced as host addresses. The default CPU APIs and their
+managed ABI are unchanged.
+
+* `plan_cuda_f32_descriptor` validates host-readable metadata only:
+  CUDA device ordinal (kDLCUDA = 2), scalar F32, bounded shape/extent,
+  compact row-major strides (singleton axes exempt), aligned byte offsets
+  and numeric address overflow. It does not prove device ownership.
+* `with_cuda_f32_descriptor` borrows the actual owning CUDA buffer on
+  the producer thread, checks context identity and exact logical shape,
+  synchronizes the producer context, and lends versioned READ_ONLY
+  descriptor metadata to a synchronous callback. A final synchronization
+  is attempted after callback return or unwind. There is no payload copy,
+  no transferred managed token, and no cross-thread deleter. The native
+  CUDA context and buffer are intentionally thread-affine; foreign
+  consumers must not retain, free, write, or asynchronously access that
+  loan after return. This is not a general managed GPU export.
+* `import_versioned_cuda_copy` consumes a live foreign versioned CUDA
+  token with same-thread producer callback and caller-provided truthful
+  backing extent/completion. The selected CUDA context checks actual
+  pointer context and allocated range through driver queries, then makes
+  a synchronized device-to-device copy. The original producer's deleter
+  runs on every acquired-token outcome. This is a real device copy, not
+  zero-copy import or hidden host staging. A different context is rejected;
+  empty tensors perform no payload read. Source lifetime/stream completion
+  remain the unsafe caller's responsibility.
+
+Supported GPU scope is contiguous F32 only; generic Vulkan raw pointers,
+CUDA external contexts and arbitrary striding are not claimed. CPU metadata
+fixtures test range, device, stride, dtype and empty/scalar validation without
+hardware. The ignored `cuda_scoped_loan_and_same_context_d2d_copy` fixture
+requires a physical NVIDIA CUDA device to validate actual driver exchange:
+
+```sh
+cargo test --locked -p aixr-dlpack --features cuda --test cuda_descriptor
+cargo test --locked -p aixr-dlpack --features cuda --test cuda_descriptor -- --ignored
+```

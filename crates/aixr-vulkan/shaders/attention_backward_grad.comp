@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// One scalar owner per invocation: no atomics, no overlapping writes, and
+// deterministic loop order for reductions over query heads and rows.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Queries { uint values[]; } query;
+layout(set=0,binding=1,std430) readonly buffer Keys { uint values[]; } key;
+layout(set=0,binding=2,std430) readonly buffer Values { uint values[]; } value;
+layout(set=0,binding=3,std430) readonly buffer Grad { float values[]; } grad_out;
+layout(set=0,binding=4,std430) readonly buffer Mask { uint values[]; } mask;
+layout(set=0,binding=5,std430) readonly buffer Stats { float values[]; } stats;
+layout(set=0,binding=6,std430) writeonly buffer Output { float values[]; } output_data;
+layout(set=0,binding=7,std430) readonly buffer Params { uint values[]; } params;
+#include "attention_backward_common.glsl"
+void main(){
+    uint batches=params.values[0], qlen=params.values[1], klen=params.values[2], depth=params.values[3], width=params.values[4];
+    uint ratio=params.values[7], mode=params.values[8], idx=gl_GlobalInvocationID.x;
+    uint count=mode==0u?batches*qlen*depth:(batches/ratio)*klen*(mode==1u?depth:width);
+    if(idx>=count) return;
+    float scale=uintBitsToFloat(params.values[5]);
+    precise float acc=0.0;
+    if(mode==0u){
+        uint row=idx/depth, d=idx%depth, b=row/qlen, qi=row%qlen, kv=b/ratio;
+        float mass=stats.values[row*3u+1u];
+        if(mass>0.0){
+            float maximum=stats.values[row*3u], delta=stats.values[row*3u+2u];
+            for(uint ki=0u;ki<klen;++ki){
+                if(!allowed_key(b,qi,ki)) continue;
+                uint kb=(kv*klen+ki)*depth;
+                float p=exp(score(row*depth,kb,depth,scale)-maximum)/mass;
+                if(p==0.0) continue;
+                precise float ds=scale*p*(dp(row*width,(kv*klen+ki)*width,width)-delta);
+                precise float term=ds*kval(kb+d);acc+=term;
+            }
+        }
+    }else{
+        uint extent=mode==1u?depth:width;
+        uint row=idx/extent, c=idx%extent, kv=row/klen, ki=row%klen;
+        uint kb=row*depth;
+        for(uint b=kv*ratio;b<(kv+1u)*ratio;++b){
+            for(uint qi=0u;qi<qlen;++qi){
+                if(!allowed_key(b,qi,ki)) continue;
+                uint qr=b*qlen+qi;
+                float mass=stats.values[qr*3u+1u];
+                if(mass==0.0) continue;
+                float p=exp(score(qr*depth,kb,depth,scale)-stats.values[qr*3u])/mass;
+                if(p==0.0) continue;
+                if(mode==1u){
+                    precise float ds=scale*p*(dp(qr*width,row*width,width)-stats.values[qr*3u+2u]);
+                    precise float term=ds*qval(qr*depth+c);acc+=term;
+                }else{
+                    precise float term=p*grad_out.values[qr*width+c];acc+=term;
+                }
+            }
+        }
+    }
+    output_data.values[idx]=acc;
+}

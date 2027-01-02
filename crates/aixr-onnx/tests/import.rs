@@ -1158,3 +1158,45 @@ fn expanded_variadic_and_runtime_clip_actual_native_and_ort() {
     }
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn static_composite_norms_and_logsum() {
+    let l = Limits::default();
+    for (op, expected) in [
+        ("ReduceL1", vec![7., 5.]),
+        ("ReduceL2", vec![5., 3.]),
+        ("ReduceSumSquare", vec![25., 9.]),
+        ("ReduceLogSum", vec![1_f64.ln(), 3_f64.ln()]),
+    ] {
+        let data = if op == "ReduceLogSum" {
+            vec![-3., 4., 0., 1., 1., 1.]
+        } else {
+            vec![-3., 4., 0., -1., 2., -2.]
+        };
+        let m = model(vec![
+            tensor("X", 11, &[2, 3], 9, f64s(&data)),
+            node(
+                op,
+                &["X"],
+                "Y",
+                vec![attrs("axes", &[-1]), attr("keepdims", 0)],
+            ),
+            val(12, "Y", 11, &[2]),
+        ]);
+        let graph = import(&m, &l).unwrap();
+        let got = aixr_graph::execute(&graph, &TensorSet::new(), &l).unwrap();
+        for (a, b) in values(&got, "Y").iter().zip(&expected) {
+            assert!((a - b).abs() < 1e-12, "{op}: {a} vs {b}");
+        }
+    }
+    for op in ["ArgMax", "ArgMin"] {
+        // Legacy graph's schema cannot represent I64 output; never fake it
+        // by returning rounded floating-point indices.
+        let m = model(vec![
+            tensor("X", 11, &[2], 9, f64s(&[1., 2.])),
+            node(op, &["X"], "Y", vec![]),
+            val(12, "Y", 7, &[1]),
+        ]);
+        assert!(import(&m, &l).is_err());
+    }
+}

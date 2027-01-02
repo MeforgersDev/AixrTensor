@@ -62,10 +62,11 @@ pub use backend::{
 pub use backend::{AddressableBuffer, NativeExternalReport, NativeMemoryCapabilities};
 pub use backend::{
     AsyncEvent, AsyncEventInfo, AsyncEventKind, AsyncEventStatus, AsyncExecution, AsyncLimits,
-    AsyncStats, AttentionMask, AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp,
-    ExecutionStats, GpuTypedTensor, GpuTypedView, PartitionedAttentionResult, PressureReclaimStats,
-    RowReduction, TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLayout,
-    TypedLogical, TypedMatmulAccumulator, TypedMatmulAlgorithm, TypedOverflow, TypedPackedStrategy,
+    AsyncStats, AttentionBackwardLimits, AttentionBackwardResult, AttentionMask,
+    AttentionMaskLayout, AttentionOptions, AttentionShape, BinaryOp, ExecutionStats,
+    GpuTypedTensor, GpuTypedView, PartitionedAttentionResult, PressureReclaimStats, RowReduction,
+    TypedArithmetic, TypedCompare, TypedDType, TypedHostData, TypedLayout, TypedLogical,
+    TypedMatmulAccumulator, TypedMatmulAlgorithm, TypedOverflow, TypedPackedStrategy,
     TypedReduction, TypedReductionAlgorithm, TypedReductionLimits, TypedReductionPreference,
     TypedReuse, TypedScatter, TypedUnary, TypedValues, TypedViewDescriptor, UnaryOp, VulkanBackend,
 };
@@ -93,6 +94,11 @@ pub use backend::{ImageArenaInfo, ImageWords, NativeImageArena, ResourceRange};
 pub use backend::{
     NativeCollectiveKind, NativeCollectiveLimits, NativeCollectiveOutcome, NativeCollectiveReport,
     NativeCollectiveRoute, NativeRankGroup, NativeRankTransfer,
+};
+pub use backend::{
+    RaggedAlibiDistance, RaggedAttentionBackwardResult, RaggedAttentionLayout,
+    RaggedAttentionLimits, RaggedAttentionOptions, RaggedAttentionResult, RaggedAttentionShape,
+    RaggedBlockCsr,
 };
 pub use backend::{
     SignedFenceDType, SignedFenceEvent, SignedFenceEventInfo, SignedFenceExecution,

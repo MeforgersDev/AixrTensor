@@ -566,6 +566,122 @@ impl Tape {
         Ok(())
     }
 
+    fn graph_attention_direction(
+        &mut self,
+        input: usize,
+        direction: Option<Var>,
+        dtype: DType,
+    ) -> Result<usize> {
+        let d = if let Some(d) = direction {
+            if self.value(&d)?.dtype() != dtype {
+                self.cast(&d, dtype)?
+            } else {
+                d
+            }
+        } else {
+            self.constant(Tensor::zeros(self.nodes[input].value.shape(), dtype)?)?
+        };
+        self.checked_index(&d)
+    }
+    fn graph_attention_directions(
+        &mut self,
+        inputs: [usize; 3],
+        directions: [Option<Var>; 3],
+    ) -> Result<[usize; 3]> {
+        let dtype = self.attention_dtype(inputs);
+        let [a, b, c] = directions;
+        Ok([
+            self.graph_attention_direction(inputs[0], a, dtype)?,
+            self.graph_attention_direction(inputs[1], b, dtype)?,
+            self.graph_attention_direction(inputs[2], c, dtype)?,
+        ])
+    }
+    fn graph_attention_vjp(
+        &mut self,
+        inputs: [usize; 3],
+        seed: usize,
+        saved: &SavedAttention,
+    ) -> Result<[Var; 3]> {
+        let values = self.attention_vjp_values(inputs, &self.nodes[seed].value, saved)?;
+        let required = inputs
+            .iter()
+            .chain(std::iter::once(&seed))
+            .any(|&i| self.nodes[i].requires_grad);
+        let [a, b, c] = values;
+        let mut node = |value, component| {
+            self.push(
+                value,
+                required,
+                Op::StreamingAttentionVjp {
+                    inputs,
+                    seed,
+                    component,
+                    saved: saved.clone(),
+                },
+            )
+        };
+        Ok([node(a, 0)?, node(b, 1)?, node(c, 2)?])
+    }
+    fn graph_attention_jvp(
+        &mut self,
+        inputs: [usize; 3],
+        directions: [usize; 3],
+        saved: &SavedAttention,
+    ) -> Result<Var> {
+        let value = self.attention_jvp_values(inputs, self.attention_values(directions), saved)?;
+        let required = inputs
+            .iter()
+            .chain(&directions)
+            .any(|&i| self.nodes[i].requires_grad);
+        self.push(
+            value,
+            required,
+            Op::StreamingAttentionJvp {
+                inputs,
+                directions,
+                saved: saved.clone(),
+            },
+        )
+    }
+    fn graph_attention_vjp_jvp(
+        &mut self,
+        inputs: [usize; 3],
+        seed: usize,
+        directions: [usize; 3],
+        seed_direction: Option<usize>,
+        saved: &SavedAttention,
+    ) -> Result<[Var; 3]> {
+        let values = self.attention_vjp_jvp_values(
+            inputs,
+            &self.nodes[seed].value,
+            self.attention_values(directions),
+            seed_direction.map(|i| &self.nodes[i].value),
+            saved,
+        )?;
+        let required = inputs
+            .iter()
+            .chain(&directions)
+            .chain(std::iter::once(&seed))
+            .chain(seed_direction.iter())
+            .any(|&i| self.nodes[i].requires_grad);
+        let [a, b, c] = values;
+        let mut node = |value, component| {
+            self.push(
+                value,
+                required,
+                Op::StreamingAttentionVjpJvp {
+                    inputs,
+                    seed,
+                    directions,
+                    seed_direction,
+                    component,
+                    saved: saved.clone(),
+                },
+            )
+        };
+        Ok([node(a, 0)?, node(b, 1)?, node(c, 2)?])
+    }
+
     fn record_reverse(&mut self, root: usize, seed: Var) -> Result<RecordedGradients> {
         let mut adjoints = slots(root + 1)?;
         if self.nodes[root].requires_grad {
@@ -580,6 +696,59 @@ impl Tape {
             // recording appends do not borrow the original node.
             match self.nodes[index].op.clone() {
                 Op::Leaf => {}
+                Op::StreamingAttention {
+                    query,
+                    key,
+                    value,
+                    saved,
+                } => {
+                    let inputs = [query, key, value];
+                    let grads =
+                        self.graph_attention_vjp(inputs, self.checked_index(&g)?, &saved)?;
+                    for (parent, d) in inputs.into_iter().zip(grads) {
+                        self.graph_emit(&mut adjoints, parent, d)?;
+                    }
+                }
+                Op::StreamingAttentionVjp {
+                    inputs,
+                    seed,
+                    component,
+                    saved,
+                } => {
+                    let mut dir = [None, None, None];
+                    dir[component] = Some(g);
+                    let directions = self.graph_attention_directions(inputs, dir)?;
+                    let grads =
+                        self.graph_attention_vjp_jvp(inputs, seed, directions, None, &saved)?;
+                    for (parent, d) in inputs.into_iter().zip(grads) {
+                        self.graph_emit(&mut adjoints, parent, d)?;
+                    }
+                    if self.nodes[seed].requires_grad {
+                        let d = self.graph_attention_jvp(inputs, directions, &saved)?;
+                        self.graph_emit(&mut adjoints, seed, d)?;
+                    }
+                }
+                Op::StreamingAttentionJvp {
+                    inputs,
+                    directions,
+                    saved,
+                } => {
+                    let seed = self.checked_index(&g)?;
+                    let grads =
+                        self.graph_attention_vjp_jvp(inputs, seed, directions, None, &saved)?;
+                    for (parent, d) in inputs.into_iter().zip(grads) {
+                        self.graph_emit(&mut adjoints, parent, d)?;
+                    }
+                    let grads = self.graph_attention_vjp(inputs, seed, &saved)?;
+                    for (parent, d) in directions.into_iter().zip(grads) {
+                        self.graph_emit(&mut adjoints, parent, d)?;
+                    }
+                }
+                Op::StreamingAttentionVjpJvp { .. } => {
+                    return Err(Error::InvalidArgument(
+                        "third-order streaming attention is unsupported".into(),
+                    ));
+                }
                 Op::CustomPointwise { rules } => {
                     for (input, partial) in rules {
                         if self.nodes[input].requires_grad {
@@ -917,6 +1086,42 @@ impl Tape {
             let mut mark = |parent| needed[parent] = true;
             match &self.nodes[index].op {
                 Op::Leaf => {}
+                Op::StreamingAttention {
+                    query, key, value, ..
+                } => {
+                    mark(*query);
+                    mark(*key);
+                    mark(*value);
+                }
+                Op::StreamingAttentionVjp { inputs, seed, .. } => {
+                    for &i in inputs {
+                        mark(i);
+                    }
+                    mark(*seed);
+                }
+                Op::StreamingAttentionJvp {
+                    inputs, directions, ..
+                } => {
+                    for &i in inputs.iter().chain(directions) {
+                        mark(i);
+                    }
+                }
+                Op::StreamingAttentionVjpJvp {
+                    inputs,
+                    seed,
+                    directions,
+                    seed_direction,
+                    ..
+                } => {
+                    for &i in inputs
+                        .iter()
+                        .chain(directions)
+                        .chain(std::iter::once(seed))
+                        .chain(seed_direction.iter())
+                    {
+                        mark(i);
+                    }
+                }
                 Op::CustomPointwise { rules } => {
                     for &(input, _) in rules {
                         mark(input);
@@ -967,6 +1172,82 @@ impl Tape {
             let y = self.handle(index);
             let d = match self.nodes[index].op.clone() {
                 Op::Leaf => None,
+                Op::StreamingAttention {
+                    query,
+                    key,
+                    value,
+                    saved,
+                } => {
+                    let inputs = [query, key, value];
+                    let dir = inputs.map(|i| tangent[i].clone());
+                    if dir.iter().any(Option::is_some) {
+                        let directions = self.graph_attention_directions(inputs, dir)?;
+                        Some(self.graph_attention_jvp(inputs, directions, &saved)?)
+                    } else {
+                        None
+                    }
+                }
+                Op::StreamingAttentionVjp {
+                    inputs,
+                    seed,
+                    component,
+                    saved,
+                } => {
+                    let dir = inputs.map(|i| tangent[i].clone());
+                    let seed_direction = tangent[seed]
+                        .as_ref()
+                        .map(|d| self.checked_index(d))
+                        .transpose()?;
+                    if dir.iter().any(Option::is_some) || seed_direction.is_some() {
+                        let directions = self.graph_attention_directions(inputs, dir)?;
+                        let grads = self.graph_attention_vjp_jvp(
+                            inputs,
+                            seed,
+                            directions,
+                            seed_direction,
+                            &saved,
+                        )?;
+                        Some(grads[component].clone())
+                    } else {
+                        None
+                    }
+                }
+                Op::StreamingAttentionJvp {
+                    inputs,
+                    directions,
+                    saved,
+                } => {
+                    if inputs.iter().any(|&i| tangent[i].is_some()) {
+                        return Err(Error::InvalidArgument("forward-over-forward streaming attention primal derivative is unsupported; use forward-over-reverse".into()));
+                    }
+                    let dir = directions.map(|i| tangent[i].clone());
+                    if dir.iter().any(Option::is_some) {
+                        let directions = self.graph_attention_directions(inputs, dir)?;
+                        Some(self.graph_attention_jvp(inputs, directions, &saved)?)
+                    } else {
+                        None
+                    }
+                }
+                Op::StreamingAttentionVjpJvp {
+                    inputs,
+                    seed,
+                    directions,
+                    seed_direction,
+                    ..
+                } => {
+                    if inputs
+                        .iter()
+                        .chain(&directions)
+                        .chain(std::iter::once(&seed))
+                        .chain(seed_direction.iter())
+                        .any(|&i| tangent[i].is_some())
+                    {
+                        return Err(Error::InvalidArgument(
+                            "third-order streaming attention is unsupported".into(),
+                        ));
+                    }
+                    None
+                }
                 Op::CustomPointwise { rules } => {
                     let mut result = None;
                     for (input, partial) in rules {

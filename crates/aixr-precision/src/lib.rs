@@ -2,6 +2,7 @@
 //! caller-scoped precision calibration. No external tensor implementation,
 //! no dense weight materialization during compact matmul, and no promise
 //! that calibration transfers to unseen data or entire models.
+mod attention;
 mod calibration;
 mod codec;
 mod compact;
@@ -10,6 +11,7 @@ mod matmul;
 mod metrics;
 mod reference;
 
+pub use attention::{compact_attention_backward, compact_attention_forward};
 pub use calibration::{
     calibrated_matmul, CalibrationAttempt, CalibrationReport, CalibrationResult, FallbackPolicy,
     PrecisionMode, Selection,

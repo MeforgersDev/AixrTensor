@@ -5,6 +5,7 @@ use std::ffi::c_void;
 pub const DLPACK_MAJOR: u32 = 1;
 pub const DLPACK_MINOR: u32 = 4;
 pub const K_DL_CPU: i32 = 1;
+pub const K_DL_CUDA: i32 = 2;
 pub const K_DL_INT: u8 = 0;
 pub const K_DL_UINT: u8 = 1;
 pub const K_DL_FLOAT: u8 = 2;

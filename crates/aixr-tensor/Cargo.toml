@@ -8,6 +8,7 @@ description = "Composable public Rust entry point for the AixrTensor native work
 
 [dependencies]
 aixr-core = { path = "../aixr-core" }
+aixr-cuda = { path = "../aixr-cuda", optional = true }
 aixr-linalg = { path = "../aixr-linalg", optional = true }
 aixr-signal = { path = "../aixr-signal", optional = true }
 aixr-sparse = { path = "../aixr-sparse", optional = true }
@@ -59,5 +60,6 @@ model = ["formats", "dep:aixr-decoder", "dep:aixr-compact-decoder", "dep:aixr-to
 training = ["grad", "dep:aixr-nn", "dep:aixr-transformer", "dep:aixr-training-runtime", "dep:aixr-collective"]
 bench = ["dep:aixr-bench"]
 vulkan = ["dep:aixr-vulkan", "aixr-graph?/vulkan", "aixr-typed-graph?/vulkan", "aixr-runtime?/vulkan", "aixr-onnx?/vulkan-coverage", "aixr-compact-decoder?/vulkan-model", "aixr-pipeline-runtime?/vulkan", "aixr-training-runtime?/vulkan-training"]
+cuda = ["math", "dep:aixr-cuda", "aixr-dlpack?/cuda"]
 full-cpu = ["math", "grad", "graph", "runtime", "formats", "model", "training", "bench"]
 full-vulkan = ["full-cpu", "vulkan", "aixr-compact-decoder/vulkan-adapter-training"]

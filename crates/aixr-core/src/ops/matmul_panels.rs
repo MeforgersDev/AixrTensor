@@ -477,3 +477,304 @@ macro_rules! entry {
 }
 entry!(matrix_f32, f32, tile_f32);
 entry!(matrix_f64, f64, tile_f64);
+
+#[derive(Clone, Copy)]
+struct RightPanel {
+    column: usize,
+    depth_start: usize,
+    columns: usize,
+    depth: usize,
+    start: usize,
+    length: usize,
+}
+struct PackedRight<T> {
+    kernel: Isa,
+    geometry: Geometry,
+    panels: Vec<RightPanel>,
+    payload: Vec<T>,
+    bytes: usize,
+}
+impl<T: Float> PackedRight<T> {
+    fn new(view: MatrixView<'_, T>, max_bytes: usize) -> Result<Self> {
+        let kernel = isa();
+        let geometry = Geometry::for_type::<T>(kernel);
+        let g = geometry;
+        // Preflight all panel payload and metadata before any allocation.
+        let panel_count = view
+            .cols
+            .div_ceil(g.nc)
+            .checked_mul(view.rows.div_ceil(g.kc))
+            .ok_or(Error::Overflow)?;
+        let padded_n = view
+            .cols
+            .div_ceil(g.nr)
+            .checked_mul(g.nr)
+            .ok_or(Error::Overflow)?;
+        let elements = view.rows.checked_mul(padded_n).ok_or(Error::Overflow)?;
+        let bytes = elements
+            .checked_mul(std::mem::size_of::<T>())
+            .and_then(|x| {
+                x.checked_add(panel_count.checked_mul(std::mem::size_of::<RightPanel>())?)
+            })
+            .ok_or(Error::Overflow)?;
+        if bytes > max_bytes {
+            return Err(Error::Allocation("prepared RHS exceeds byte budget".into()));
+        }
+        let mut panels = Vec::new();
+        panels
+            .try_reserve_exact(panel_count)
+            .map_err(|_| Error::Allocation("prepared RHS metadata".into()))?;
+        let mut payload = initialized(elements, T::ZERO)?;
+        let mut start = 0usize;
+        for column in (0..view.cols).step_by(g.nc) {
+            let columns = (view.cols - column).min(g.nc);
+            for depth_start in (0..view.rows).step_by(g.kc) {
+                let depth = (view.rows - depth_start).min(g.kc);
+                let length = columns.div_ceil(g.nr) * g.nr * depth;
+                pack_right(
+                    view,
+                    &mut payload[start..start + length],
+                    column,
+                    depth_start,
+                    columns,
+                    depth,
+                    g,
+                );
+                panels.push(RightPanel {
+                    column,
+                    depth_start,
+                    columns,
+                    depth,
+                    start,
+                    length,
+                });
+                start += length;
+            }
+        }
+        debug_assert_eq!(start, payload.len());
+        Ok(Self {
+            kernel,
+            geometry,
+            panels,
+            payload,
+            bytes,
+        })
+    }
+    fn execute(
+        &self,
+        a: MatrixView<'_, T>,
+        c: &mut [T],
+        n: usize,
+        kernel: TileKernel<T>,
+    ) -> Result<()> {
+        let g = self.geometry;
+        if c.is_empty() || a.cols == 0 {
+            return Ok(());
+        }
+        let mut ap = initialized(g.a_capacity()?, T::ZERO)?;
+        for p in &self.panels {
+            let bp = &self.payload[p.start..p.start + p.length];
+            for ic in (0..a.rows).step_by(g.mc) {
+                let mc = (a.rows - ic).min(g.mc);
+                pack_left(a, &mut ap, ic, p.depth_start, mc, p.depth, g);
+                for it in 0..mc.div_ceil(g.mr) {
+                    let rows = (mc - it * g.mr).min(g.mr);
+                    let ap = &ap[it * p.depth * g.mr..(it + 1) * p.depth * g.mr];
+                    for jt in 0..p.columns.div_ceil(g.nr) {
+                        let cols = (p.columns - jt * g.nr).min(g.nr);
+                        let bp = &bp[jt * p.depth * g.nr..(jt + 1) * p.depth * g.nr];
+                        let start = (ic + it * g.mr) * n + p.column + jt * g.nr;
+                        let end = start + (rows - 1) * n + cols;
+                        kernel(
+                            Tile {
+                                a: ap,
+                                b: bp,
+                                c: &mut c[start..end],
+                                depth: p.depth,
+                                rows,
+                                cols,
+                                stride: n,
+                            },
+                            g,
+                            self.kernel,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+enum PreparedStorage {
+    F32(PackedRight<f32>),
+    F64(PackedRight<f64>),
+}
+
+/// Immutable, reusable right-hand-side panels for standard native matmul.
+/// The original matrix is not retained. Panel cost is charged before any
+/// allocation; each call packs only its own left-hand panels.
+#[derive(Clone)]
+pub struct PreparedMatmul {
+    storage: PreparedStorageHandle,
+    shape: [usize; 2],
+}
+#[derive(Clone)]
+struct PreparedStorageHandle(std::sync::Arc<PreparedStorage>);
+impl std::fmt::Debug for PreparedMatmul {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedMatmul")
+            .field("shape", &self.shape)
+            .field("dtype", &self.dtype())
+            .field("packed_bytes", &self.packed_bytes())
+            .finish()
+    }
+}
+#[derive(Debug)]
+pub struct PreparedMatmulOutcome {
+    pub tensor: crate::Tensor,
+    pub worker_partitions: usize,
+    pub packed_rhs_bytes: usize,
+    pub left_materialized: bool,
+}
+impl PreparedMatmul {
+    /// Prepare a rank-two floating weight matrix using bounded immutable panels.
+    /// Noncontiguous RHS uses its validated physical strides without expansion.
+    pub fn new(rhs: &crate::Tensor, max_packed_bytes: usize) -> Result<Self> {
+        let shape: [usize; 2] = rhs
+            .shape()
+            .try_into()
+            .map_err(|_| Error::Shape("prepared RHS must be rank 2".into()))?;
+        let storage = match rhs.dtype() {
+            crate::DType::F32 => PreparedStorage::F32(PackedRight::new(
+                MatrixView::new(
+                    rhs.storage_f32()
+                        .ok_or_else(|| Error::DType("prepared RHS dtype".into()))?,
+                    rhs.layout().offset(),
+                    shape[0],
+                    shape[1],
+                    rhs.strides()[0],
+                    rhs.strides()[1],
+                )?,
+                max_packed_bytes,
+            )?),
+            crate::DType::F64 => PreparedStorage::F64(PackedRight::new(
+                MatrixView::new(
+                    rhs.storage_f64()
+                        .ok_or_else(|| Error::DType("prepared RHS dtype".into()))?,
+                    rhs.layout().offset(),
+                    shape[0],
+                    shape[1],
+                    rhs.strides()[0],
+                    rhs.strides()[1],
+                )?,
+                max_packed_bytes,
+            )?),
+        };
+        Ok(Self {
+            storage: PreparedStorageHandle(std::sync::Arc::new(storage)),
+            shape,
+        })
+    }
+    pub fn dtype(&self) -> crate::DType {
+        match self.storage.0.as_ref() {
+            PreparedStorage::F32(_) => crate::DType::F32,
+            PreparedStorage::F64(_) => crate::DType::F64,
+        }
+    }
+    pub fn shape(&self) -> [usize; 2] {
+        self.shape
+    }
+    /// Payload and panel descriptor bytes, excluding allocator objects.
+    pub fn packed_bytes(&self) -> usize {
+        match self.storage.0.as_ref() {
+            PreparedStorage::F32(p) => p.bytes,
+            PreparedStorage::F64(p) => p.bytes,
+        }
+    }
+    pub fn shares_panels(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.storage.0, &other.storage.0)
+    }
+    /// Execute a vector or batched left operand with matching floating dtype.
+    /// A noncontiguous left view is materialized once; immutable packed RHS
+    /// panels are shared by all output-row workers.
+    pub fn execute(
+        &self,
+        lhs: &crate::Tensor,
+        policy: super::math::MatmulExecution,
+    ) -> Result<PreparedMatmulOutcome> {
+        if lhs.shape().last() != Some(&self.shape[0]) {
+            return Err(Error::Shape(
+                "prepared RHS contracting dimension mismatch".into(),
+            ));
+        }
+        if lhs.dtype() != self.dtype() {
+            return Err(Error::DType(
+                "prepared RHS dtype mismatch; cast explicitly".into(),
+            ));
+        }
+        match self.storage.0.as_ref() {
+            PreparedStorage::F32(p) => {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    execute_prepared(lhs, p, self.shape, policy, x86::tile_f32)
+                }
+                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                {
+                    execute_prepared(lhs, p, self.shape, policy, |t, g, _| portable_tile(t, g))
+                }
+            }
+            PreparedStorage::F64(p) => {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    execute_prepared(lhs, p, self.shape, policy, x86::tile_f64)
+                }
+                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                {
+                    execute_prepared(lhs, p, self.shape, policy, |t, g, _| portable_tile(t, g))
+                }
+            }
+        }
+    }
+}
+
+fn execute_prepared<T: Float + Send + Sync>(
+    lhs: &crate::Tensor,
+    p: &PackedRight<T>,
+    shape: [usize; 2],
+    policy: super::math::MatmulExecution,
+    kernel: TileKernel<T>,
+) -> Result<PreparedMatmulOutcome> {
+    let [k, n] = shape;
+    let mut outshape = lhs.shape().to_vec();
+    *outshape
+        .last_mut()
+        .ok_or_else(|| Error::Shape("prepared left rank".into()))? = n;
+    let out_len = super::checked_numel(&outshape)?;
+    let rows = out_len.checked_div(n).unwrap_or(0);
+    let (workers, _lease) =
+        super::math::reserve_workers(policy, super::math::worker_limit(policy, rows, k, n)?);
+    let mut output = initialized(out_len, T::ZERO)?;
+    if output.is_empty() || k == 0 {
+        return Ok(PreparedMatmulOutcome {
+            tensor: T::tensor(output, &outshape)?,
+            worker_partitions: 0,
+            packed_rhs_bytes: p.bytes,
+            left_materialized: false,
+        });
+    }
+    let av = T::matmul_read(lhs)?;
+    let materialized = matches!(&av, std::borrow::Cow::Owned(_));
+    let worker_partitions =
+        super::math::execute_row_partitions(&mut output, n, workers, |first, part| {
+            let count = part.len() / n;
+            let start = first * k;
+            let a = MatrixView::dense(&av[start..start + count * k], count, k)?;
+            p.execute(a, part, n, kernel)
+        })?;
+    Ok(PreparedMatmulOutcome {
+        tensor: T::tensor(output, &outshape)?,
+        worker_partitions,
+        packed_rhs_bytes: p.bytes,
+        left_materialized: materialized,
+    })
+}

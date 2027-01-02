@@ -64,6 +64,33 @@ fn rows(shape: &[usize], axes: &[usize], keepdim: bool) -> Result<FloatRows> {
     })
 }
 impl VulkanBackend {
+    /// Checked immutable alias of resident F32 storage. No allocation,
+    /// numerical conversion, transfer, or dispatch is performed.
+    pub fn typed_f32_buffer(&self, input: &GpuTypedTensor) -> Result<GpuBuffer> {
+        self.typed_check(input)?;
+        f32_only(input)?;
+        Ok(input.storage.clone())
+    }
+
+    /// Checked shape metadata for existing same-context F32 storage.
+    /// Retains the original device lease without copying its payload.
+    pub fn typed_f32_from_buffer(
+        &self,
+        input: &GpuBuffer,
+        shape: &[usize],
+    ) -> Result<GpuTypedTensor> {
+        self.check(input)?;
+        let (elements, _) = strides(shape)?;
+        if input.len() != elements {
+            return Err(Error::InvalidShape("typed F32 alias shape mismatch".into()));
+        }
+        Ok(GpuTypedTensor {
+            storage: input.clone(),
+            shape: shape.to_vec(),
+            dtype: TypedDType::F32,
+        })
+    }
+
     pub fn validate_typed_f32_binary(
         &self,
         a: &[usize],

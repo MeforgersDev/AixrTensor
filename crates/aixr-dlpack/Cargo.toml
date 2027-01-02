@@ -14,5 +14,10 @@ aixr-core = { path = "../aixr-core" }
 aixr-integer = { path = "../aixr-integer" }
 aixr-precision = { path = "../aixr-precision" }
 
+aixr-cuda = { path = "../aixr-cuda", optional = true }
+
+[features]
+cuda = ["dep:aixr-cuda"]
+
 [dev-dependencies]
 memmap2 = "=0.9.8"

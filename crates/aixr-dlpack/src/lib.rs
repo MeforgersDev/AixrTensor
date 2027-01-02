@@ -5,6 +5,12 @@
 //! DLPack has no allocation-length field: the caller must supply a truthful
 //! readable backing extent and valid descriptor/data lifetimes.
 pub mod abi;
+mod cuda_descriptor;
+pub use cuda_descriptor::{plan_cuda_f32_descriptor, CudaF32DescriptorPlan};
+#[cfg(feature = "cuda")]
+mod cuda;
+#[cfg(feature = "cuda")]
+pub use cuda::{import_versioned_cuda_copy, with_cuda_f32_descriptor, CudaReadOnlyDescriptor};
 mod backed;
 mod batch;
 pub use batch::*;

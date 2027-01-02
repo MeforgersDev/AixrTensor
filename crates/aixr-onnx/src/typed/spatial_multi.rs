@@ -3067,3 +3067,315 @@ impl Compiler<'_> {
         Ok(())
     }
 }
+
+impl Compiler<'_> {
+    /// ONNX ArgMax/ArgMin-13 via a native masked extremum and exact I64
+    /// coordinate reduction. NaN is unordered and excluded if any ordered
+    /// value exists; an all-NaN lane selects first/last by the tie policy.
+    /// No value is cast to float, including extreme I64 payloads.
+    pub(super) fn lower_arg_extremum(&mut self, mut n: Node, a: tg::ValueInfo) -> Result<()> {
+        Self::arity(&n, 1, 1)?;
+        if n.outputs.len() != 1 || n.outputs[0].is_empty() || a.dtype == DType::Bool {
+            return Err(invalid(
+                "ArgMax/ArgMin requires numeric input and a named output",
+            ));
+        }
+        let axis = Self::axis(Self::take_int(&mut n, "axis", Some(0))?, a.shape.len())?;
+        let keepdim = Self::flag(&mut n, "keepdims", true)?;
+        let last = Self::flag(&mut n, "select_last_index", false)?;
+        Self::no_attrs(&n)?;
+        let width = a.shape[axis];
+        if width == 0 {
+            return Err(invalid("ArgMax/ArgMin reduced axis is empty"));
+        }
+        let size = i64::try_from(width).map_err(|_| invalid("ArgMax/ArgMin width overflow"))?;
+        self.checked_vector(width, DType::I64)?;
+        let mut index_shape = vec![1; a.shape.len()];
+        index_shape[axis] = width;
+        let indices = self.i64_constant(index_shape, (0..size).collect())?;
+        let largest = n.op == "ArgMax";
+        let input = n.inputs.remove(0);
+        let candidates = if a.dtype.is_float() {
+            let ordered = self.cmp(input.clone(), input.clone(), Compare::Eq)?;
+            let sentinel = self.scalar(
+                a.dtype,
+                if largest {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                },
+            )?;
+            let masked = self.select(ordered.clone(), input.clone(), sentinel)?;
+            let best = self.tmp(
+                vec![masked],
+                Op::FloatReduceAxes {
+                    op: if largest {
+                        FloatReduce::Max
+                    } else {
+                        FloatReduce::Min
+                    },
+                    axes: vec![axis],
+                    keepdim: true,
+                },
+            )?;
+            let ties = self.cmp(input, best, Compare::Eq)?;
+            let ties = self.logic(ties, ordered.clone(), Logical::And)?;
+            let any = self.tmp(
+                vec![ordered.clone()],
+                Op::BoolReduceAxes {
+                    op: tg::BoolReduce::Any,
+                    axes: vec![axis],
+                    keepdim: true,
+                },
+            )?;
+            let unordered = self.not(ordered)?;
+            self.select(any, ties, unordered)?
+        } else {
+            let best = self.reduce_integer(
+                input.clone(),
+                axis,
+                if largest {
+                    IntegerReduce::Max
+                } else {
+                    IntegerReduce::Min
+                },
+            )?;
+            self.cmp(input, best, Compare::Eq)?
+        };
+        let excluded = self.i64_constant(vec![], vec![if last { -1 } else { size }])?;
+        let choices = self.select(candidates, indices, excluded)?;
+        self.emit(
+            n.outputs.remove(0),
+            vec![choices],
+            Op::IntegerReduceAxes {
+                op: if last {
+                    IntegerReduce::Max
+                } else {
+                    IntegerReduce::Min
+                },
+                axes: vec![axis],
+                keepdim,
+                overflow: Overflow::Checked,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Composite reductions use versioned axis metadata. Integer norms use
+    /// checked signed accumulation, not an approximate float conversion.
+    /// LogSumExp uses a stable max-shift and explicit infinite-lane identities.
+    pub(super) fn lower_composite_reduction(
+        &mut self,
+        mut n: Node,
+        a: tg::ValueInfo,
+    ) -> Result<()> {
+        let kind = n.op.clone();
+        let float = a.dtype.is_float();
+        let integer = matches!(a.dtype, DType::I32 | DType::I64);
+        if n.outputs.len() != 1
+            || n.outputs[0].is_empty()
+            || !(float
+                || integer && matches!(kind.as_str(), "ReduceL1" | "ReduceL2" | "ReduceSumSquare"))
+        {
+            return Err(invalid("composite reduction requires a supported F32/F64 or signed integer norm dtype and named output"));
+        }
+        // Mean/Product provide the existing versioned axis parser; neither
+        // operation is emitted, because all composite reducers use sum.
+        n.op = if float { "ReduceMean" } else { "ReduceProd" }.into();
+        let reduce = self.reduce(&mut n, &a.shape, a.dtype)?;
+        Self::no_attrs(&n)?;
+        let input = n.inputs.remove(0);
+        let output = n.outputs.remove(0);
+        let no_axes = matches!(reduce, Op::Reshape { .. });
+        if kind == "ReduceLogSumExp" {
+            if no_axes {
+                self.emit(output, vec![input], reduce)?;
+                return Ok(());
+            }
+            let Op::FloatReduceAxes { axes, keepdim, .. } = reduce else {
+                return Err(invalid("unexpected LogSumExp lowering"));
+            };
+            return self.lower_stable_logsumexp(input, output, a, axes, keepdim);
+        }
+        let transformed = if kind == "ReduceLogSum" {
+            input
+        } else if kind == "ReduceL1" || kind == "ReduceL2" && no_axes {
+            let op = if float {
+                Op::FloatUnary {
+                    op: tg::FloatUnary::Abs,
+                }
+            } else {
+                Op::IntegerUnary {
+                    op: tg::IntegerUnary::Abs,
+                    overflow: Overflow::Checked,
+                }
+            };
+            self.tmp(vec![input], op)?
+        } else if float {
+            self.floating(input.clone(), input, Binary::Mul)?
+        } else {
+            self.integer(input.clone(), input, IntegerBinary::Mul)?
+        };
+        if no_axes {
+            if kind == "ReduceLogSum" {
+                self.emit(
+                    output,
+                    vec![transformed],
+                    Op::FloatUnary {
+                        op: tg::FloatUnary::Log,
+                    },
+                )?;
+            } else {
+                self.emit(output, vec![transformed], reduce)?;
+            }
+            return Ok(());
+        }
+        let (axes, keepdim) = match reduce {
+            Op::FloatReduceAxes { axes, keepdim, .. }
+            | Op::IntegerReduceAxes { axes, keepdim, .. } => (axes, keepdim),
+            _ => return Err(invalid("unexpected composite reduction lowering")),
+        };
+        let sum = if float {
+            Op::FloatReduceAxes {
+                op: FloatReduce::Sum,
+                axes,
+                keepdim,
+            }
+        } else {
+            Op::IntegerReduceAxes {
+                op: IntegerReduce::Sum,
+                axes,
+                keepdim,
+                overflow: Overflow::Checked,
+            }
+        };
+        match kind.as_str() {
+            "ReduceLogSum" => {
+                let result = self.tmp(vec![transformed], sum)?;
+                self.emit(
+                    output,
+                    vec![result],
+                    Op::FloatUnary {
+                        op: tg::FloatUnary::Log,
+                    },
+                )?;
+            }
+            "ReduceL2" if float => {
+                let result = self.tmp(vec![transformed], sum)?;
+                self.emit(
+                    output,
+                    vec![result],
+                    Op::FloatUnary {
+                        op: tg::FloatUnary::Sqrt,
+                    },
+                )?;
+            }
+            "ReduceL2" => {
+                let result = self.tmp(vec![transformed], sum)?;
+                self.lower_integer_sqrt(result, output, a.dtype)?;
+            }
+            _ => {
+                self.emit(output, vec![transformed], sum)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact floor square root of a checked nonnegative signed sum.
+    /// Trial bits fit the signed input domain; quotient comparison avoids
+    /// squaring an overflowing trial. No integer payload becomes floating.
+    fn lower_integer_sqrt(&mut self, value: String, output: String, dt: DType) -> Result<()> {
+        let scalar = |s: &mut Self, v: i64| -> Result<String> {
+            match dt {
+                DType::I32 => s.literal(
+                    vec![],
+                    Data::I32(vec![
+                        i32::try_from(v).map_err(|_| invalid("I32 sqrt scalar overflow"))?
+                    ]),
+                ),
+                DType::I64 => s.i64_constant(vec![], vec![v]),
+                _ => Err(invalid("integer sqrt dtype")),
+            }
+        };
+        let mut best = scalar(self, 0)?;
+        let bits = if dt == DType::I32 { 16 } else { 32 };
+        for bit in (0..bits).rev() {
+            let step = scalar(self, 1_i64 << bit)?;
+            let trial = self.integer(best.clone(), step, IntegerBinary::Add)?;
+            let quotient = self.integer(value.clone(), trial.clone(), IntegerBinary::Div)?;
+            let fits = self.cmp(quotient, trial.clone(), Compare::Ge)?;
+            best = self.select(fits, trial, best)?;
+        }
+        let shape = self.info(&value)?.shape.clone();
+        self.emit(output, vec![best], Op::Reshape { shape })?;
+        Ok(())
+    }
+
+    fn lower_stable_logsumexp(
+        &mut self,
+        input: String,
+        output: String,
+        a: tg::ValueInfo,
+        axes: Vec<usize>,
+        keepdim: bool,
+    ) -> Result<()> {
+        let outshape: Vec<_> = a
+            .shape
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| {
+                if axes.contains(&i) {
+                    keepdim.then_some(1)
+                } else {
+                    Some(d)
+                }
+            })
+            .collect();
+        if axes.iter().any(|&i| a.shape[i] == 0) {
+            let minus_inf = self.scalar(a.dtype, f64::NEG_INFINITY)?;
+            self.emit(output, vec![minus_inf], Op::Broadcast { shape: outshape })?;
+            return Ok(());
+        }
+        let maximum = self.tmp(
+            vec![input.clone()],
+            Op::FloatReduceAxes {
+                op: FloatReduce::Max,
+                axes: axes.clone(),
+                keepdim: true,
+            },
+        )?;
+        let shifted = self.floating(input, maximum.clone(), Binary::Sub)?;
+        let exps = self.tmp(
+            vec![shifted],
+            Op::FloatUnary {
+                op: tg::FloatUnary::Exp,
+            },
+        )?;
+        let sum = self.tmp(
+            vec![exps],
+            Op::FloatReduceAxes {
+                op: FloatReduce::Sum,
+                axes: axes.clone(),
+                keepdim: true,
+            },
+        )?;
+        let log = self.tmp(
+            vec![sum],
+            Op::FloatUnary {
+                op: tg::FloatUnary::Log,
+            },
+        )?;
+        let finite_result = self.floating(log, maximum.clone(), Binary::Add)?;
+        let abs = self.tmp(
+            vec![maximum.clone()],
+            Op::FloatUnary {
+                op: tg::FloatUnary::Abs,
+            },
+        )?;
+        let infinity = self.scalar(a.dtype, f64::INFINITY)?;
+        let infinite = self.cmp(abs, infinity, Compare::Eq)?;
+        let selected = self.select(infinite, maximum, finite_result)?;
+        self.emit(output, vec![selected], Op::Reshape { shape: outshape })?;
+        Ok(())
+    }
+}

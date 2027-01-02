@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Independent baseline CUDA kernels. PTX JIT compiler is the installed driver.
+.version 6.0
+.target sm_50
+.address_size 64
+
+.visible .entry aixr_binary_f32(
+    .param .u64 a,
+    .param .u64 b,
+    .param .u64 out,
+    .param .u64 count,
+    .param .u32 op
+) {
+    .reg .pred %p<4>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd1,[a];
+    ld.param.u64 %rd2,[b];
+    ld.param.u64 %rd3,[out];
+    ld.param.u64 %rd4,[count];
+    ld.param.u32 %r4,[op];
+    mov.u32 %r1,%ctaid.x;
+    mov.u32 %r2,%ntid.x;
+    mov.u32 %r3,%tid.x;
+    mul.wide.u32 %rd5,%r1,%r2;
+    cvt.u64.u32 %rd6,%r3;
+    add.u64 %rd5,%rd5,%rd6;
+    setp.ge.u64 %p1,%rd5,%rd4;
+    @%p1 bra DONE_BINARY;
+    shl.b64 %rd6,%rd5,2;
+    add.u64 %rd7,%rd1,%rd6;
+    add.u64 %rd8,%rd2,%rd6;
+    add.u64 %rd9,%rd3,%rd6;
+    ld.global.f32 %f1,[%rd7];
+    ld.global.f32 %f2,[%rd8];
+    setp.eq.u32 %p2,%r4,1;
+    @%p2 bra MUL_BINARY;
+    setp.eq.u32 %p3,%r4,2;
+    @%p3 bra SUB_BINARY;
+    add.rn.f32 %f3,%f1,%f2;
+    bra STORE_BINARY;
+MUL_BINARY:
+    mul.rn.f32 %f3,%f1,%f2;
+    bra STORE_BINARY;
+SUB_BINARY:
+    sub.rn.f32 %f3,%f1,%f2;
+STORE_BINARY:
+    st.global.f32 [%rd9],%f3;
+DONE_BINARY:
+    ret;
+}
+
+.visible .entry aixr_matmul_f32(
+    .param .u64 a,
+    .param .u64 b,
+    .param .u64 out,
+    .param .u64 m,
+    .param .u64 k,
+    .param .u64 n
+) {
+    .reg .pred %p<3>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<21>;
+    .reg .f32 %f<5>;
+    ld.param.u64 %rd1,[a];
+    ld.param.u64 %rd2,[b];
+    ld.param.u64 %rd3,[out];
+    ld.param.u64 %rd4,[m];
+    ld.param.u64 %rd5,[k];
+    ld.param.u64 %rd6,[n];
+    mov.u32 %r1,%ctaid.x;
+    mov.u32 %r2,%ntid.x;
+    mov.u32 %r3,%tid.x;
+    mul.wide.u32 %rd7,%r1,%r2;
+    cvt.u64.u32 %rd8,%r3;
+    add.u64 %rd7,%rd7,%rd8;
+    mul.lo.u64 %rd8,%rd4,%rd6;
+    setp.ge.u64 %p1,%rd7,%rd8;
+    @%p1 bra DONE_MATMUL;
+    div.u64 %rd9,%rd7,%rd6;
+    rem.u64 %rd10,%rd7,%rd6;
+    mul.lo.u64 %rd11,%rd9,%rd5;
+    mov.u64 %rd12,0;
+    mov.f32 %f1,0f00000000;
+LOOP_MATMUL:
+    setp.ge.u64 %p2,%rd12,%rd5;
+    @%p2 bra STORE_MATMUL;
+    add.u64 %rd13,%rd11,%rd12;
+    shl.b64 %rd14,%rd13,2;
+    add.u64 %rd15,%rd1,%rd14;
+    mul.lo.u64 %rd16,%rd12,%rd6;
+    add.u64 %rd16,%rd16,%rd10;
+    shl.b64 %rd17,%rd16,2;
+    add.u64 %rd18,%rd2,%rd17;
+    ld.global.f32 %f2,[%rd15];
+    ld.global.f32 %f3,[%rd18];
+    // Separate multiply and add: strict ascending K accumulation.
+    mul.rn.f32 %f4,%f2,%f3;
+    add.rn.f32 %f1,%f1,%f4;
+    add.u64 %rd12,%rd12,1;
+    bra LOOP_MATMUL;
+STORE_MATMUL:
+    shl.b64 %rd19,%rd7,2;
+    add.u64 %rd20,%rd3,%rd19;
+    st.global.f32 [%rd20],%f1;
+DONE_MATMUL:
+    ret;
+}
+
+// One thread per output value. Sequential K scan, online max & mass;
+// recomputes each score for each V column to avoid score/scratch storage.
+.visible .entry aixr_attention_f32(
+    .param .u64 q,
+    .param .u64 k,
+    .param .u64 v,
+    .param .u64 out,
+    .param .u64 count,
+    .param .u64 q_heads,
+    .param .u64 kv_heads,
+    .param .u64 q_len,
+    .param .u64 k_len,
+    .param .u64 d,
+    .param .u64 dv,
+    .param .u32 causal,
+    .param .u64 query_start,
+    .param .u64 key_start,
+    .param .f32 scale
+) {
+    .reg .pred %p<12>;
+    .reg .b32 %r<7>;
+    .reg .b64 %rd<42>;
+    .reg .f32 %f<22>;
+    ld.param.u64 %rd1,[q];
+    ld.param.u64 %rd2,[k];
+    ld.param.u64 %rd3,[v];
+    ld.param.u64 %rd4,[out];
+    ld.param.u64 %rd5,[count];
+    ld.param.u64 %rd6,[q_heads];
+    ld.param.u64 %rd7,[kv_heads];
+    ld.param.u64 %rd8,[q_len];
+    ld.param.u64 %rd9,[k_len];
+    ld.param.u64 %rd10,[d];
+    ld.param.u64 %rd11,[dv];
+    ld.param.u32 %r4,[causal];
+    ld.param.u64 %rd12,[query_start];
+    ld.param.u64 %rd13,[key_start];
+    ld.param.f32 %f20,[scale];
+    mov.u32 %r1,%ctaid.x;
+    mov.u32 %r2,%ntid.x;
+    mov.u32 %r3,%tid.x;
+    mul.wide.u32 %rd14,%r1,%r2;
+    cvt.u64.u32 %rd15,%r3;
+    add.u64 %rd14,%rd14,%rd15;
+    setp.ge.u64 %p1,%rd14,%rd5;
+    @%p1 bra ATT_DONE;
+    rem.u64 %rd15,%rd14,%rd11;       // value dimension
+    div.u64 %rd16,%rd14,%rd11;       // flattened Q row
+    rem.u64 %rd17,%rd16,%rd8;        // query position
+    div.u64 %rd18,%rd16,%rd8;        // flat Q head
+    rem.u64 %rd19,%rd18,%rd6;
+    div.u64 %rd20,%rd18,%rd6;        // batch
+    div.u64 %rd21,%rd6,%rd7;         // group size
+    div.u64 %rd22,%rd19,%rd21;
+    mul.lo.u64 %rd23,%rd20,%rd7;
+    add.u64 %rd23,%rd23,%rd22;      // flattened KV head
+    mul.lo.u64 %rd24,%rd16,%rd10;    // q base element
+    add.u64 %rd25,%rd12,%rd17;      // absolute query position
+    mul.lo.u64 %rd26,%rd23,%rd9;    // KV head's first token
+    mov.u64 %rd27,0;                // key sequence loop
+    mov.f32 %f1,0f00000000;          // normalized output average
+    mov.f32 %f2,0fFF800000;          // max
+    mov.f32 %f3,0f00000000;          // mass
+    mov.u32 %r5,0;                  // seen allowed key
+ATT_KEY:
+    setp.ge.u64 %p1,%rd27,%rd9;
+    @%p1 bra ATT_FINISH;
+    setp.eq.u32 %p2,%r4,0;
+    @%p2 bra ATT_ALLOWED;
+    add.u64 %rd28,%rd13,%rd27;
+    setp.gt.u64 %p3,%rd28,%rd25;
+    @%p3 bra ATT_NEXT;
+ATT_ALLOWED:
+    mov.u32 %r5,1;
+    add.u64 %rd29,%rd26,%rd27;
+    mul.lo.u64 %rd30,%rd29,%rd10;   // k base element
+    mul.lo.u64 %rd31,%rd29,%rd11;
+    add.u64 %rd31,%rd31,%rd15;
+    shl.b64 %rd31,%rd31,2;
+    add.u64 %rd31,%rd3,%rd31;      // V address, loaded only with weight
+    mov.u64 %rd32,0;
+    mov.f32 %f5,0f00000000;         // dot
+ATT_DOT:
+    setp.ge.u64 %p3,%rd32,%rd10;
+    @%p3 bra ATT_SCORE;
+    add.u64 %rd33,%rd24,%rd32;
+    shl.b64 %rd33,%rd33,2;
+    add.u64 %rd34,%rd1,%rd33;
+    add.u64 %rd35,%rd30,%rd32;
+    shl.b64 %rd35,%rd35,2;
+    add.u64 %rd36,%rd2,%rd35;
+    ld.global.f32 %f6,[%rd34];
+    ld.global.f32 %f7,[%rd36];
+    mul.rn.f32 %f8,%f6,%f7;
+    add.rn.f32 %f5,%f5,%f8;
+    add.u64 %rd32,%rd32,1;
+    bra ATT_DOT;
+ATT_SCORE:
+    mul.rn.f32 %f4,%f5,%f20;
+    setp.nan.f32 %p4,%f4,%f4;
+    @%p4 bra ATT_NAN;
+    setp.eq.f32 %p5,%f4,0fFF800000;
+    @%p5 bra ATT_NEXT;
+    setp.eq.f32 %p5,%f4,0f7F800000;
+    @%p5 bra ATT_POS_INF;
+    setp.eq.f32 %p6,%f2,0f7F800000;
+    @%p6 bra ATT_NEXT;
+    setp.eq.f32 %p7,%f3,0f00000000;
+    @%p7 bra ATT_REPLACE;
+    max.f32 %f9,%f2,%f4;
+    sub.rn.f32 %f10,%f2,%f9;
+    sub.rn.f32 %f11,%f4,%f9;
+    // log2(e) as a binary32 constant; approximate exponentiation.
+    mul.rn.f32 %f10,%f10,0f3FB8AA3B;
+    mul.rn.f32 %f11,%f11,0f3FB8AA3B;
+    ex2.approx.f32 %f12,%f10;
+    ex2.approx.f32 %f13,%f11;
+    mul.rn.f32 %f12,%f12,%f3;
+    add.rn.f32 %f3,%f12,%f13;      // new total mass
+    mov.f32 %f2,%f9;
+    setp.eq.f32 %p7,%f13,0f00000000;
+    @%p7 bra ATT_NEXT;
+    setp.eq.f32 %p8,%f12,0f00000000;
+    @%p8 bra ATT_VALUE_ONLY;
+    div.rn.f32 %f14,%f12,%f3;
+    div.rn.f32 %f15,%f13,%f3;
+    bra ATT_BLEND;
+ATT_POS_INF:
+    setp.ne.f32 %p6,%f2,0f7F800000;
+    @%p6 bra ATT_REPLACE;
+    add.rn.f32 %f3,%f3,0f3F800000;
+    div.rn.f32 %f15,0f3F800000,%f3;
+    sub.rn.f32 %f14,0f3F800000,%f15;
+    bra ATT_BLEND;
+ATT_REPLACE:
+    mov.f32 %f2,%f4;
+    mov.f32 %f3,0f3F800000;
+ATT_VALUE_ONLY:
+    ld.global.f32 %f1,[%rd31];
+    bra ATT_NEXT;
+ATT_BLEND:
+    ld.global.f32 %f16,[%rd31];
+    mul.rn.f32 %f17,%f14,%f1;
+    mul.rn.f32 %f18,%f15,%f16;
+    add.rn.f32 %f1,%f17,%f18;
+ATT_NEXT:
+    add.u64 %rd27,%rd27,1;
+    bra ATT_KEY;
+ATT_FINISH:
+    setp.eq.u32 %p9,%r5,0;
+    @%p9 bra ATT_STORE;            // no allowed keys: exact zero
+    setp.eq.f32 %p10,%f3,0f00000000;
+    @%p10 bra ATT_NAN;            // allowed but all scores -Inf
+    bra ATT_STORE;
+ATT_NAN:
+    mov.f32 %f1,0f7FC00000;
+ATT_STORE:
+    shl.b64 %rd37,%rd14,2;
+    add.u64 %rd38,%rd4,%rd37;
+    st.global.f32 [%rd38],%f1;
+ATT_DONE:
+    ret;
+}
+
+// Device-native finite validation: a single uint32 flag (initially zero).
+// Only invalid lanes atomically set the flag; no float payload is copied.
+.visible .entry aixr_check_finite_f32(
+    .param .u64 src,
+    .param .u64 count,
+    .param .u64 flag
+) {
+    .reg .pred %p<3>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd1,[src];
+    ld.param.u64 %rd2,[count];
+    ld.param.u64 %rd3,[flag];
+    mov.u32 %r1,%ctaid.x;
+    mov.u32 %r2,%ntid.x;
+    mov.u32 %r3,%tid.x;
+    mul.wide.u32 %rd4,%r1,%r2;
+    cvt.u64.u32 %rd5,%r3;
+    add.u64 %rd4,%rd4,%rd5;
+    setp.ge.u64 %p1,%rd4,%rd2;
+    @%p1 bra CF_DONE;
+    shl.b64 %rd5,%rd4,2;
+    add.u64 %rd6,%rd1,%rd5;
+    ld.global.f32 %f1,[%rd6];
+    testp.finite.f32 %p2,%f1;
+    @%p2 bra CF_DONE;
+    atom.global.or.b32 %r4,[%rd3],1;
+CF_DONE:
+    ret;
+}
+
+// Each thread summarizes one query row: stable max, normalized mass,
+// expectation of upstream dO dot V. One fixed three-float record per row.
+.visible .entry aixr_attention_summary_f32(
+    .param .u64 q,
+    .param .u64 k,
+    .param .u64 v,
+    .param .u64 go,
+    .param .u64 summary,
+    .param .u64 rows,
+    .param .u64 q_heads,
+    .param .u64 kv_heads,
+    .param .u64 q_len,
+    .param .u64 k_len,
+    .param .u64 d,
+    .param .u64 dv,
+    .param .u32 causal,
+    .param .u64 query_start,
+    .param .u64 key_start,
+    .param .f32 scale
+) {
+    .reg .pred %p<11>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<44>;
+    .reg .f32 %f<24>;
+    ld.param.u64 %rd1,[q];
+    ld.param.u64 %rd2,[k];
+    ld.param.u64 %rd3,[v];
+    ld.param.u64 %rd4,[go];
+    ld.param.u64 %rd5,[summary];
+    ld.param.u64 %rd6,[rows];
+    ld.param.u64 %rd7,[q_heads];
+    ld.param.u64 %rd8,[kv_heads];
+    ld.param.u64 %rd9,[q_len];
+    ld.param.u64 %rd10,[k_len];
+    ld.param.u64 %rd11,[d];
+    ld.param.u64 %rd12,[dv];
+    ld.param.u32 %r4,[causal];
+    ld.param.u64 %rd13,[query_start];
+    ld.param.u64 %rd14,[key_start];
+    ld.param.f32 %f20,[scale];
+    mov.u32 %r1,%ctaid.x;
+    mov.u32 %r2,%ntid.x;
+    mov.u32 %r3,%tid.x;
+    mul.wide.u32 %rd15,%r1,%r2;
+    cvt.u64.u32 %rd16,%r3;
+    add.u64 %rd15,%rd15,%rd16;      // row
+    setp.ge.u64 %p1,%rd15,%rd6;
+    @%p1 bra AS_DONE;
+    rem.u64 %rd16,%rd15,%rd9;       // i
+    div.u64 %rd17,%rd15,%rd9;       // flat Q head
+    rem.u64 %rd18,%rd17,%rd7;
+    div.u64 %rd19,%rd17,%rd7;
+    div.u64 %rd20,%rd7,%rd8;
+    div.u64 %rd21,%rd18,%rd20;
+    mul.lo.u64 %rd22,%rd19,%rd8;
+    add.u64 %rd22,%rd22,%rd21;      // flat KV head
+    mul.lo.u64 %rd23,%rd15,%rd11;   // Q base
+    mul.lo.u64 %rd24,%rd15,%rd12;   // dO base
+    mul.lo.u64 %rd25,%rd22,%rd10;   // KV token base
+    add.u64 %rd26,%rd13,%rd16;      // absolute query pos
+    mov.u64 %rd27,0;
+    mov.f32 %f1,0f00000000;         // max; reset on first
+    mov.f32 %f2,0f00000000;         // mass
+    mov.f32 %f3,0f00000000;         // expected upstream g
+AS_KEY:
+    setp.ge.u64 %p1,%rd27,%rd10;
+    @%p1 bra AS_STORE;
+    setp.eq.u32 %p2,%r4,0;
+    @%p2 bra AS_ALLOWED;
+    add.u64 %rd28,%rd14,%rd27;
+    setp.gt.u64 %p3,%rd28,%rd26;
+    @%p3 bra AS_NEXT;
+AS_ALLOWED:
+    add.u64 %rd29,%rd25,%rd27;
+    mul.lo.u64 %rd30,%rd29,%rd11;
+    mul.lo.u64 %rd31,%rd29,%rd12;
+    mov.u64 %rd32,0;
+    mov.f32 %f4,0f00000000;
+AS_DOT:
+    setp.ge.u64 %p3,%rd32,%rd11;
+    @%p3 bra AS_SCORED;
+    add.u64 %rd33,%rd23,%rd32;
+    shl.b64 %rd33,%rd33,2;
+    add.u64 %rd34,%rd1,%rd33;
+    add.u64 %rd35,%rd30,%rd32;
+    shl.b64 %rd35,%rd35,2;
+    add.u64 %rd36,%rd2,%rd35;
+    ld.global.f32 %f5,[%rd34];
+    ld.global.f32 %f6,[%rd36];
+    mul.rn.f32 %f7,%f5,%f6;
+    add.rn.f32 %f4,%f4,%f7;
+    add.u64 %rd32,%rd32,1;
+    bra AS_DOT;
+AS_SCORED:
+    mul.rn.f32 %f4,%f4,%f20;
+    testp.finite.f32 %p4,%f4;
+    @!%p4 bra AS_BAD;
+    mov.u64 %rd32,0;
+    mov.f32 %f8,0f00000000;          // g = dO dot V
+AS_G_DOT:
+    setp.ge.u64 %p3,%rd32,%rd12;
+    @%p3 bra AS_BLEND;
+    add.u64 %rd33,%rd24,%rd32;
+    shl.b64 %rd33,%rd33,2;
+    add.u64 %rd34,%rd4,%rd33;
+    add.u64 %rd35,%rd31,%rd32;
+    shl.b64 %rd35,%rd35,2;
+    add.u64 %rd36,%rd3,%rd35;
+    ld.global.f32 %f5,[%rd34];
+    ld.global.f32 %f6,[%rd36];
+    mul.rn.f32 %f7,%f5,%f6;
+    add.rn.f32 %f8,%f8,%f7;
+    add.u64 %rd32,%rd32,1;
+    bra AS_G_DOT;
+AS_BLEND:
+    testp.finite.f32 %p4,%f8;
+    @!%p4 bra AS_BAD;
+    setp.eq.f32 %p5,%f2,0f00000000;
+    @%p5 bra AS_FIRST;
+    max.f32 %f9,%f1,%f4;
+    sub.rn.f32 %f10,%f1,%f9;
+    sub.rn.f32 %f11,%f4,%f9;
+    mul.rn.f32 %f10,%f10,0f3FB8AA3B;
+    mul.rn.f32 %f11,%f11,0f3FB8AA3B;
+    ex2.approx.f32 %f12,%f10;
+    ex2.approx.f32 %f13,%f11;
+    mul.rn.f32 %f12,%f12,%f2;
+    add.rn.f32 %f2,%f12,%f13;
+    mov.f32 %f1,%f9;
+    setp.eq.f32 %p6,%f13,0f00000000;
+    @%p6 bra AS_NEXT;
+    setp.eq.f32 %p7,%f12,0f00000000;
+    @%p7 bra AS_G_ONLY;
+    div.rn.f32 %f14,%f12,%f2;
+    div.rn.f32 %f15,%f13,%f2;
+    mul.rn.f32 %f16,%f14,%f3;
+    mul.rn.f32 %f17,%f15,%f8;
+    add.rn.f32 %f3,%f16,%f17;
+    testp.finite.f32 %p8,%f3;
+    @!%p8 bra AS_BAD;
+    bra AS_NEXT;
+AS_FIRST:
+    mov.f32 %f1,%f4;
+    mov.f32 %f2,0f3F800000;
+AS_G_ONLY:
+    mov.f32 %f3,%f8;
+AS_NEXT:
+    add.u64 %rd27,%rd27,1;
+    bra AS_KEY;
+AS_BAD:
+    mov.f32 %f3,0f7FC00000;          // validation kernel rejects record
+AS_STORE:
+    mul.lo.u64 %rd37,%rd15,12;
+    add.u64 %rd38,%rd5,%rd37;
+    st.global.f32 [%rd38],%f1;
+    st.global.f32 [%rd38+4],%f2;
+    st.global.f32 [%rd38+8],%f3;
+AS_DONE:
+    ret;
+}
+
+// One writer per gradient scalar. Each lane deterministically sums over
+// keys (dQ), or all associated grouped query heads/rows (dK/dV). Computes
+// probabilities on demand from summary, never retains a score matrix.
+.visible .entry aixr_attention_gradient_f32(
+    .param .u64 q,
+    .param .u64 k,
+    .param .u64 v,
+    .param .u64 go,
+    .param .u64 summary,
+    .param .u64 grad,
+    .param .u64 count,
+    .param .u64 q_heads,
+    .param .u64 kv_heads,
+    .param .u64 q_len,
+    .param .u64 k_len,
+    .param .u64 d,
+    .param .u64 dv,
+    .param .u32 causal,
+    .param .u64 query_start,
+    .param .u64 key_start,
+    .param .f32 scale,
+    .param .u32 mode
+) {
+    .reg .pred %p<14>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<55>;
+    .reg .f32 %f<23>;
+    ld.param.u64 %rd1,[q];
+    ld.param.u64 %rd2,[k];
+    ld.param.u64 %rd3,[v];
+    ld.param.u64 %rd4,[go];
+    ld.param.u64 %rd5,[summary];
+    ld.param.u64 %rd6,[grad];
+    ld.param.u64 %rd7,[count];
+    ld.param.u64 %rd8,[q_heads];
+    ld.param.u64 %rd9,[kv_heads];
+    ld.param.u64 %rd10,[q_len];
+    ld.param.u64 %rd11,[k_len];
+    ld.param.u64 %rd12,[d];
+    ld.param.u64 %rd13,[dv];
+    ld.param.u32 %r4,[causal];
+    ld.param.u64 %rd14,[query_start];
+    ld.param.u64 %rd15,[key_start];
+    ld.param.f32 %f20,[scale];
+    ld.param.u32 %r5,[mode];
+    mov.u32 %r1,%ctaid.x;
+    mov.u32 %r2,%ntid.x;
+    mov.u32 %r3,%tid.x;
+    mul.wide.u32 %rd16,%r1,%r2;
+    cvt.u64.u32 %rd17,%r3;
+    add.u64 %rd16,%rd16,%rd17;
+    setp.ge.u64 %p1,%rd16,%rd7;
+    @%p1 bra AG_DONE;
+    mov.f32 %f1,0f00000000;         // grad accumulator
+    setp.eq.u32 %p2,%r5,2;
+    @%p2 bra AG_LAYOUT_V;
+    setp.eq.f32 %p3,%f20,0f00000000;
+    @%p3 bra AG_STORE;             // dQ/dK exactly zero for scale=0
+    mov.u64 %rd17,%rd12;            // component width D
+    bra AG_LAYOUT;
+AG_LAYOUT_V:
+    mov.u64 %rd17,%rd13;
+AG_LAYOUT:
+    rem.u64 %rd18,%rd16,%rd17;      // component
+    div.u64 %rd19,%rd16,%rd17;      // Q or KV row index
+    div.u64 %rd20,%rd8,%rd9;        // query group size
+    setp.eq.u32 %p4,%r5,0;
+    @%p4 bra AG_Q_LAYOUT;
+    // dK/dV: fixed KV row. Iterate associated Q heads and rows.
+    rem.u64 %rd21,%rd19,%rd11;      // key position j
+    div.u64 %rd22,%rd19,%rd11;      // fixed flat KV head
+    rem.u64 %rd23,%rd22,%rd9;       // local kv head
+    div.u64 %rd24,%rd22,%rd9;       // batch
+    mul.lo.u64 %rd25,%rd24,%rd8;
+    mul.lo.u64 %rd26,%rd23,%rd20;
+    add.u64 %rd25,%rd25,%rd26;      // first associated flat Q head
+    mul.lo.u64 %rd27,%rd20,%rd10;   // loop bound group*Q
+    bra AG_START;
+AG_Q_LAYOUT:
+    rem.u64 %rd28,%rd19,%rd10;      // fixed query position i
+    div.u64 %rd29,%rd19,%rd10;      // fixed flat Q head
+    rem.u64 %rd23,%rd29,%rd8;
+    div.u64 %rd24,%rd29,%rd8;
+    div.u64 %rd26,%rd23,%rd20;
+    mul.lo.u64 %rd22,%rd24,%rd9;
+    add.u64 %rd22,%rd22,%rd26;      // fixed flat KV head
+    mov.u64 %rd27,%rd11;            // loop bound K
+AG_START:
+    mov.u64 %rd30,0;
+AG_PAIR:
+    setp.ge.u64 %p1,%rd30,%rd27;
+    @%p1 bra AG_STORE;
+    @%p4 bra AG_Q_PAIR;
+    div.u64 %rd31,%rd30,%rd10;
+    rem.u64 %rd28,%rd30,%rd10;
+    add.u64 %rd29,%rd25,%rd31;      // flat Q head for pair
+    bra AG_PAIR_READY;
+AG_Q_PAIR:
+    mov.u64 %rd21,%rd30;
+AG_PAIR_READY:
+    setp.eq.u32 %p5,%r4,0;
+    @%p5 bra AG_ALLOWED;
+    add.u64 %rd31,%rd14,%rd28;
+    add.u64 %rd32,%rd15,%rd21;
+    setp.gt.u64 %p6,%rd32,%rd31;
+    @%p6 bra AG_NEXT;
+AG_ALLOWED:
+    mul.lo.u64 %rd33,%rd29,%rd10;
+    add.u64 %rd33,%rd33,%rd28;      // pair flat Q row
+    mul.lo.u64 %rd34,%rd33,12;
+    add.u64 %rd34,%rd5,%rd34;
+    ld.global.f32 %f2,[%rd34];      // summary max
+    ld.global.f32 %f3,[%rd34+4];    // mass
+    ld.global.f32 %f4,[%rd34+8];    // expected g
+    setp.eq.f32 %p6,%f3,0f00000000;
+    @%p6 bra AG_NEXT;
+    mul.lo.u64 %rd35,%rd22,%rd11;
+    add.u64 %rd35,%rd35,%rd21;      // pair flat KV row
+    mul.lo.u64 %rd36,%rd33,%rd12;   // Q base
+    mul.lo.u64 %rd37,%rd35,%rd12;   // K base
+    mul.lo.u64 %rd38,%rd33,%rd13;   // dO base
+    mul.lo.u64 %rd39,%rd35,%rd13;   // V base
+    mov.u64 %rd40,0;
+    mov.f32 %f5,0f00000000;
+AG_DOT:
+    setp.ge.u64 %p6,%rd40,%rd12;
+    @%p6 bra AG_WEIGHT;
+    add.u64 %rd41,%rd36,%rd40;
+    shl.b64 %rd41,%rd41,2;
+    add.u64 %rd42,%rd1,%rd41;
+    add.u64 %rd43,%rd37,%rd40;
+    shl.b64 %rd43,%rd43,2;
+    add.u64 %rd44,%rd2,%rd43;
+    ld.global.f32 %f6,[%rd42];
+    ld.global.f32 %f7,[%rd44];
+    mul.rn.f32 %f8,%f6,%f7;
+    add.rn.f32 %f5,%f5,%f8;
+    add.u64 %rd40,%rd40,1;
+    bra AG_DOT;
+AG_WEIGHT:
+    mul.rn.f32 %f5,%f5,%f20;
+    sub.rn.f32 %f5,%f5,%f2;
+    mul.rn.f32 %f5,%f5,0f3FB8AA3B;
+    ex2.approx.f32 %f9,%f5;
+    div.rn.f32 %f9,%f9,%f3;         // p
+    setp.eq.f32 %p6,%f9,0f00000000;
+    @%p6 bra AG_NEXT;
+    @%p2 bra AG_V_CONTRIBUTION;
+    mov.u64 %rd40,0;
+    mov.f32 %f10,0f00000000;         // g
+AG_G_DOT:
+    setp.ge.u64 %p7,%rd40,%rd13;
+    @%p7 bra AG_QK_COEFF;
+    add.u64 %rd41,%rd38,%rd40;
+    shl.b64 %rd41,%rd41,2;
+    add.u64 %rd42,%rd4,%rd41;
+    add.u64 %rd43,%rd39,%rd40;
+    shl.b64 %rd43,%rd43,2;
+    add.u64 %rd44,%rd3,%rd43;
+    ld.global.f32 %f6,[%rd42];
+    ld.global.f32 %f7,[%rd44];
+    mul.rn.f32 %f8,%f6,%f7;
+    add.rn.f32 %f10,%f10,%f8;
+    add.u64 %rd40,%rd40,1;
+    bra AG_G_DOT;
+AG_QK_COEFF:
+    sub.rn.f32 %f11,%f10,%f4;
+    mul.rn.f32 %f11,%f11,%f9;
+    mul.rn.f32 %f11,%f11,%f20;
+    @%p4 bra AG_Q_CONTRIBUTION;
+    add.u64 %rd45,%rd36,%rd18;
+    shl.b64 %rd45,%rd45,2;
+    add.u64 %rd46,%rd1,%rd45;
+    ld.global.f32 %f12,[%rd46];
+    bra AG_ACCUMULATE;
+AG_Q_CONTRIBUTION:
+    add.u64 %rd45,%rd37,%rd18;
+    shl.b64 %rd45,%rd45,2;
+    add.u64 %rd46,%rd2,%rd45;
+    ld.global.f32 %f12,[%rd46];
+    bra AG_ACCUMULATE;
+AG_V_CONTRIBUTION:
+    mov.f32 %f11,%f9;
+    add.u64 %rd45,%rd38,%rd18;
+    shl.b64 %rd45,%rd45,2;
+    add.u64 %rd46,%rd4,%rd45;
+    ld.global.f32 %f12,[%rd46];
+AG_ACCUMULATE:
+    mul.rn.f32 %f13,%f11,%f12;
+    add.rn.f32 %f1,%f1,%f13;
+AG_NEXT:
+    add.u64 %rd30,%rd30,1;
+    bra AG_PAIR;
+AG_STORE:
+    shl.b64 %rd47,%rd16,2;
+    add.u64 %rd48,%rd6,%rd47;
+    st.global.f32 [%rd48],%f1;
+AG_DONE:
+    ret;
+}

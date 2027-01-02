@@ -5,7 +5,10 @@
 //! There are no implicit transfers or external numerical runtimes.
 
 mod attention;
+mod attention_backward;
+mod attention_ragged;
 mod convolution;
+mod eager;
 mod encoding;
 mod indexing;
 mod math;
@@ -16,17 +19,32 @@ mod reduction;
 mod scan;
 
 pub use attention::{scaled_dot_product_attention, AttentionMask, AttentionOptions};
+pub use attention_backward::{
+    streaming_attention_backward, streaming_attention_forward, streaming_attention_jvp,
+    streaming_attention_vjp_jvp, StreamingAttentionDropout, StreamingAttentionGradients,
+    StreamingAttentionLimits, StreamingAttentionOptions, StreamingAttentionTangents,
+};
+pub use attention_ragged::{
+    ragged_scaled_dot_product_attention, ragged_scaled_dot_product_attention_backward,
+    RaggedAttentionGradients, RaggedAttentionLimits, RaggedAttentionOptions, RaggedAttentionResult,
+    RaggedBlockMask, RaggedPositions, RaggedScorePolicy,
+};
 pub use convolution::{avg_pool2d, conv2d, max_pool2d, Conv2dOptions, Pool2dOptions};
+pub use eager::{
+    argmax, argmin, index_update, random_uniform, slice_update, sort, stddev, topk, variance,
+    where_select, IndexResult, SortResult,
+};
 pub use encoding::{
     f32_range, f32_range_len, f64_range, f64_range_len, integer_range, integer_range_len, one_hot,
     one_hot_shape, one_hot_values,
 };
 pub use indexing::{concat, gather, index_select, scatter_add, stack};
 pub use math::{
-    abs, add, clamp, cos, div, equal, exp, greater, log, matmul, maximum, minimum, mul, neg, powi,
-    relu, sigmoid, silu, sin, softplus, sqrt, sub, tanh, unary_chain, UnaryChainStep,
-    MAX_UNARY_CHAIN_STEPS,
+    abs, add, clamp, cos, div, equal, exp, greater, log, matmul, matmul_with_execution, maximum,
+    minimum, mul, neg, powi, relu, sigmoid, silu, sin, softplus, sqrt, sub, tanh, unary_chain,
+    MatmulExecution, MatmulOutcome, UnaryChainStep, MAX_UNARY_CHAIN_STEPS,
 };
+pub use matmul_panels::{PreparedMatmul, PreparedMatmulOutcome};
 pub use norm::{layer_norm, rms_norm};
 pub use reduction::{log_softmax, logsumexp, max, mean, min, softmax, sum};
 pub use scan::{cumulative_sum, scan_add_in_place, triangular, triangular_mask_in_place};

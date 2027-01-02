@@ -1,0 +1,46 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "compact_elementwise_common.glsl"
+// Each invocation owns one full packed word including zero odd tail.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer A {uint words[];} a;
+layout(set=0,binding=1,std430) readonly buffer B {uint words[];} b;
+layout(set=0,binding=2,std430) writeonly buffer C {uint words[];} c;
+layout(set=0,binding=3,std430) readonly buffer Params {uint values[];} p;
+uint op_lane(uint j,uint atag,uint btag,uint outtag,uint op,bool unary){
+    float x=uintBitsToFloat(compact_decode_bits(compact_lane(a.words[j/2u],j),atag));
+    float val=0.0;
+    if(unary){
+        switch(op){
+            case 0u: val=-x; break;
+            case 1u: val=abs(x); break;
+            case 2u: val=max(x,0.0); break;
+            case 3u: val=exp(x); break;
+            case 4u: val=x>0.0?log(x):uintBitsToFloat(0x7fc00000u); break;
+            case 5u: val=x>=0.0?sqrt(x):uintBitsToFloat(0x7fc00000u); break;
+            case 6u: val=tanh(x); break;
+            case 7u: val=x>=0.0?1.0/(1.0+exp(-x)):exp(x)/(1.0+exp(x)); break;
+            case 8u: val=x*(x>=0.0?1.0/(1.0+exp(-x)):exp(x)/(1.0+exp(x))); break;
+        }
+    }else{
+        float y=uintBitsToFloat(compact_decode_bits(compact_lane(b.words[j/2u],j),btag));
+        switch(op){
+            case 0u: val=x+y; break;
+            case 1u: val=x-y; break;
+            case 2u: val=x*y; break;
+            case 3u: val=y!=0.0?x/y:uintBitsToFloat(0x7fc00000u); break;
+            case 4u: val=max(x,y); break;
+            case 5u: val=min(x,y); break;
+        }
+    }
+    return compact_encode(val,outtag);
+}
+void main(){
+    uint i=gl_GlobalInvocationID.x,n=p.values[0];
+    if(i>=n/2u+n%2u)return;
+    uint j=2u*i,atag=p.values[1],btag=p.values[2],outtag=p.values[3],op=p.values[4];
+    bool unary=p.values[5]!=0u;
+    uint lo=op_lane(j,atag,btag,outtag,op,unary);
+    uint hi=j+1u<n?op_lane(j+1u,atag,btag,outtag,op,unary):0u;
+    c.words[i]=lo|(hi<<16u);
+}

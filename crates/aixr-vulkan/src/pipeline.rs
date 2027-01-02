@@ -13,6 +13,17 @@ pub(crate) enum Kernel {
     NormRows,
     BatchedMatmul,
     Attention,
+    CompactAttention,
+    RaggedAttention,
+    RaggedBackwardStats,
+    RaggedBackwardGrad,
+    CompactElementwise,
+    CompactValidate,
+    CompactReduceRows,
+    CompactNormRows,
+
+    AttentionBackwardStats,
+    AttentionBackwardGrad,
     AttentionPartition,
     AttentionPartitionMerge,
     AttentionPartitionTiled,
@@ -70,6 +81,17 @@ impl Kernel {
             Self::NormRows => "NormRows",
             Self::BatchedMatmul => "BatchedMatmul",
             Self::Attention => "Attention",
+            Self::CompactAttention => "CompactAttention",
+            Self::RaggedAttention => "RaggedAttention",
+            Self::RaggedBackwardStats => "RaggedBackwardStats",
+            Self::RaggedBackwardGrad => "RaggedBackwardGrad",
+            Self::CompactElementwise => "CompactElementwise",
+            Self::CompactValidate => "CompactValidate",
+            Self::CompactReduceRows => "CompactReduceRows",
+            Self::CompactNormRows => "CompactNormRows",
+
+            Self::AttentionBackwardStats => "AttentionBackwardStats",
+            Self::AttentionBackwardGrad => "AttentionBackwardGrad",
             Self::AttentionPartition => "AttentionPartition",
             Self::AttentionPartitionMerge => "AttentionPartitionMerge",
             Self::AttentionPartitionTiled => "AttentionPartitionTiled",
@@ -128,6 +150,16 @@ impl Kernel {
             Self::NormRows,
             Self::BatchedMatmul,
             Self::Attention,
+            Self::CompactAttention,
+            Self::RaggedAttention,
+            Self::RaggedBackwardStats,
+            Self::RaggedBackwardGrad,
+            Self::CompactElementwise,
+            Self::CompactValidate,
+            Self::CompactReduceRows,
+            Self::CompactNormRows,
+            Self::AttentionBackwardStats,
+            Self::AttentionBackwardGrad,
             Self::AttentionPartition,
             Self::AttentionPartitionMerge,
             Self::AttentionPartitionTiled,
@@ -191,6 +223,29 @@ impl Kernel {
             Self::NormRows => include_bytes!("../shaders/spv/norm_rows.comp.spv"),
             Self::BatchedMatmul => include_bytes!("../shaders/spv/batched_matmul.comp.spv"),
             Self::Attention => include_bytes!("../shaders/spv/attention.comp.spv"),
+            Self::CompactAttention => include_bytes!("../shaders/spv/compact_attention.comp.spv"),
+            Self::RaggedAttention => include_bytes!("../shaders/spv/ragged_attention.comp.spv"),
+            Self::RaggedBackwardStats => {
+                include_bytes!("../shaders/spv/ragged_backward_stats.comp.spv")
+            }
+            Self::RaggedBackwardGrad => {
+                include_bytes!("../shaders/spv/ragged_backward_grad.comp.spv")
+            }
+            Self::CompactElementwise => {
+                include_bytes!("../shaders/spv/compact_elementwise.comp.spv")
+            }
+            Self::CompactValidate => include_bytes!("../shaders/spv/compact_validate.comp.spv"),
+            Self::CompactReduceRows => {
+                include_bytes!("../shaders/spv/compact_reduce_rows.comp.spv")
+            }
+            Self::CompactNormRows => include_bytes!("../shaders/spv/compact_norm_rows.comp.spv"),
+
+            Self::AttentionBackwardStats => {
+                include_bytes!("../shaders/spv/attention_backward_stats.comp.spv")
+            }
+            Self::AttentionBackwardGrad => {
+                include_bytes!("../shaders/spv/attention_backward_grad.comp.spv")
+            }
             Self::AttentionPartition => {
                 include_bytes!("../shaders/spv/attention_partition.comp.spv")
             }
@@ -257,7 +312,11 @@ impl Kernel {
     }
     pub(crate) fn binding_count(self) -> u32 {
         match self {
+            Self::AttentionBackwardStats | Self::RaggedBackwardStats => 7,
+            Self::AttentionBackwardGrad | Self::RaggedBackwardGrad => 8,
             Self::Attention
+            | Self::CompactAttention
+            | Self::RaggedAttention
             | Self::AttentionPartition
             | Self::AttentionPartitionTiled
             | Self::TypedScatter
@@ -587,6 +646,16 @@ mod tests {
             Kernel::NormRows,
             Kernel::BatchedMatmul,
             Kernel::Attention,
+            Kernel::CompactAttention,
+            Kernel::RaggedAttention,
+            Kernel::RaggedBackwardStats,
+            Kernel::RaggedBackwardGrad,
+            Kernel::CompactElementwise,
+            Kernel::CompactValidate,
+            Kernel::CompactReduceRows,
+            Kernel::CompactNormRows,
+            Kernel::AttentionBackwardStats,
+            Kernel::AttentionBackwardGrad,
             Kernel::QuantizedMatmul,
             Kernel::CheckFinite,
             Kernel::CompactMatmul,

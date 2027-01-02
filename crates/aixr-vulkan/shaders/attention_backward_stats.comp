@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// One independently owned query row per invocation. Stores only
+// [maximum, softmax mass, E_p[dP]], not scores or probabilities.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Queries { uint values[]; } query;
+layout(set=0,binding=1,std430) readonly buffer Keys { uint values[]; } key;
+layout(set=0,binding=2,std430) readonly buffer Values { uint values[]; } value;
+layout(set=0,binding=3,std430) readonly buffer Grad { float values[]; } grad_out;
+layout(set=0,binding=4,std430) readonly buffer Mask { uint values[]; } mask;
+layout(set=0,binding=5,std430) writeonly buffer Stats { float values[]; } stats;
+layout(set=0,binding=6,std430) readonly buffer Params { uint values[]; } params;
+#include "attention_backward_common.glsl"
+void main(){
+    uint qlen=params.values[1], klen=params.values[2], depth=params.values[3], width=params.values[4];
+    uint row=gl_GlobalInvocationID.x;
+    if(row>=params.values[0]*qlen) return;
+    uint b=row/qlen, qi=row%qlen, kv=b/params.values[7];
+    float scale=uintBitsToFloat(params.values[5]);
+    precise float maximum=0.0, mass=0.0, mean_dp=0.0;
+    for(uint ki=0u;ki<klen;++ki){
+        if(!allowed_key(b,qi,ki)) continue;
+        float s=score(row*depth,(kv*klen+ki)*depth,depth,scale);
+        float g=dp(row*width,(kv*klen+ki)*width,width);
+        if(!finite_val(s)||!finite_val(g)){
+            mass=fault();break;
+        }
+        if(mass==0.0){maximum=s;mass=1.0;mean_dp=g;}
+        else{
+            float m=max(maximum,s);
+            precise float a=mass*exp(maximum-m), c=exp(s-m);
+            precise float total=a+c;
+            mean_dp=(a/total)*mean_dp+(c/total)*g;
+            mass=total;maximum=m;
+        }
+    }
+    stats.values[row*3u]=maximum;
+    stats.values[row*3u+1u]=mass;
+    stats.values[row*3u+2u]=mean_dp;
+}

@@ -62,9 +62,92 @@ pub(crate) enum ReductionOp {
     Min,
 }
 
+/// Saved immutable mask and scalar configuration. The row probabilities
+/// themselves are never saved on the tape.
+#[derive(Debug, Clone)]
+struct SavedMask {
+    values: Arc<Vec<bool>>,
+    shape: Arc<Vec<usize>>,
+}
+#[derive(Debug, Clone)]
+struct SavedAttention {
+    options: ops::StreamingAttentionOptions<'static>,
+    mask: Option<SavedMask>,
+}
+impl SavedAttention {
+    fn capture(options: ops::StreamingAttentionOptions<'_>) -> Result<Self> {
+        let mask = options
+            .mask
+            .map(|m| {
+                if m.values.len() > options.limits.max_payload_bytes {
+                    return Err(Error::InvalidArgument(
+                        "attention saved mask exceeds payload limit".into(),
+                    ));
+                }
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(m.values.len())
+                    .map_err(|_| Error::Allocation("attention saved mask".into()))?;
+                values.extend_from_slice(m.values);
+                Ok(SavedMask {
+                    values: Arc::new(values),
+                    shape: Arc::new(m.shape.to_vec()),
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            options: ops::StreamingAttentionOptions {
+                causal: options.causal,
+                causal_offset: options.causal_offset,
+                mask: None,
+                scale: options.scale,
+                grouped_query_heads: options.grouped_query_heads,
+                dropout: options.dropout,
+                limits: options.limits,
+            },
+            mask,
+        })
+    }
+    fn borrow(&self) -> ops::StreamingAttentionOptions<'_> {
+        let mask = self.mask.as_ref().map(|m| ops::AttentionMask {
+            values: &m.values,
+            shape: &m.shape,
+        });
+        ops::StreamingAttentionOptions {
+            mask,
+            ..self.options
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Op {
     Leaf,
+    StreamingAttention {
+        query: usize,
+        key: usize,
+        value: usize,
+        saved: SavedAttention,
+    },
+    StreamingAttentionVjp {
+        inputs: [usize; 3],
+        seed: usize,
+        component: usize,
+        saved: SavedAttention,
+    },
+    StreamingAttentionJvp {
+        inputs: [usize; 3],
+        directions: [usize; 3],
+        saved: SavedAttention,
+    },
+    StreamingAttentionVjpJvp {
+        inputs: [usize; 3],
+        seed: usize,
+        directions: [usize; 3],
+        seed_direction: Option<usize>,
+        component: usize,
+        saved: SavedAttention,
+    },
     CustomPointwise {
         rules: Vec<(usize, usize)>,
     },
@@ -826,6 +909,126 @@ impl Tape {
         self.push(value, node.requires_grad, Op::Identity { input })
     }
 
+    fn attention_values(&self, ids: [usize; 3]) -> [&Tensor; 3] {
+        ids.map(|i| &self.nodes[i].value)
+    }
+    fn attention_dtype(&self, ids: [usize; 3]) -> DType {
+        let [q, k, v] = self.attention_values(ids);
+        if [q, k, v].iter().any(|t| t.dtype() == DType::F64) {
+            DType::F64
+        } else {
+            DType::F32
+        }
+    }
+    fn attention_component_directions(
+        &self,
+        inputs: [usize; 3],
+        component: usize,
+        grad: &Tensor,
+    ) -> Result<[Tensor; 3]> {
+        let dtype = self.attention_dtype(inputs);
+        let dir = |i: usize| {
+            if i == component {
+                grad.cast(dtype)
+            } else {
+                Tensor::zeros(self.nodes[inputs[i]].value.shape(), dtype)
+            }
+        };
+        Ok([dir(0)?, dir(1)?, dir(2)?])
+    }
+    fn attention_jvp_values(
+        &self,
+        inputs: [usize; 3],
+        directions: [&Tensor; 3],
+        saved: &SavedAttention,
+    ) -> Result<Tensor> {
+        let [q, k, v] = self.attention_values(inputs);
+        ops::streaming_attention_jvp(
+            q,
+            k,
+            v,
+            ops::StreamingAttentionTangents {
+                query: directions[0],
+                key: directions[1],
+                value: directions[2],
+            },
+            saved.borrow(),
+        )
+    }
+    fn attention_vjp_values(
+        &self,
+        inputs: [usize; 3],
+        seed: &Tensor,
+        saved: &SavedAttention,
+    ) -> Result<[Tensor; 3]> {
+        let [q, k, v] = self.attention_values(inputs);
+        let g = ops::streaming_attention_backward(q, k, v, seed, saved.borrow())?;
+        Ok([g.query, g.key, g.value])
+    }
+    fn attention_vjp_jvp_values(
+        &self,
+        inputs: [usize; 3],
+        seed: &Tensor,
+        directions: [&Tensor; 3],
+        seed_direction: Option<&Tensor>,
+        saved: &SavedAttention,
+    ) -> Result<[Tensor; 3]> {
+        let [q, k, v] = self.attention_values(inputs);
+        let g = ops::streaming_attention_vjp_jvp(
+            q,
+            k,
+            v,
+            seed,
+            ops::StreamingAttentionTangents {
+                query: directions[0],
+                key: directions[1],
+                value: directions[2],
+            },
+            seed_direction,
+            saved.borrow(),
+        )?;
+        Ok([g.query, g.key, g.value])
+    }
+    /// Record a native streaming attention operation with a recomputed
+    /// first-order reverse VJP. No Q×K score/probability tensor is retained.
+    /// Finite-profile arithmetic, explicit mask/dropout and GQA semantics
+    /// follow the underlying core API. Recorded first-order derivatives
+    /// retain their operands and support analytic second-order pathways.
+    pub fn streaming_attention(
+        &mut self,
+        q: &Var,
+        k: &Var,
+        v: &Var,
+        options: ops::StreamingAttentionOptions<'_>,
+    ) -> Result<Var> {
+        let query = self.checked_index(q)?;
+        let key = self.checked_index(k)?;
+        let value = self.checked_index(v)?;
+        let result = ops::streaming_attention_forward(
+            &self.nodes[query].value,
+            &self.nodes[key].value,
+            &self.nodes[value].value,
+            options,
+        )?;
+        let required = [query, key, value]
+            .iter()
+            .any(|&i| self.nodes[i].requires_grad);
+        if !required {
+            return self.push(result, false, Op::Leaf);
+        }
+        let saved = SavedAttention::capture(options)?;
+        self.push(
+            result,
+            true,
+            Op::StreamingAttention {
+                query,
+                key,
+                value,
+                saved,
+            },
+        )
+    }
+
     /// Compute gradients from a rank-zero scalar loss with an implicit seed
     /// equal to one. Non-scalars require an explicit backward seed.
     pub fn backward(&self, output: &Var) -> Result<Gradients> {
@@ -889,6 +1092,76 @@ impl Tape {
             };
             match &node.op {
                 Op::Leaf => {}
+                Op::StreamingAttention {
+                    query,
+                    key,
+                    value,
+                    saved,
+                } => {
+                    let grads = ops::streaming_attention_backward(
+                        &self.nodes[*query].value,
+                        &self.nodes[*key].value,
+                        &self.nodes[*value].value,
+                        &grad,
+                        saved.borrow(),
+                    )?;
+                    emit(*query, grads.query)?;
+                    emit(*key, grads.key)?;
+                    emit(*value, grads.value)?;
+                }
+                Op::StreamingAttentionVjp {
+                    inputs,
+                    seed,
+                    component,
+                    saved,
+                } => {
+                    let dirs = self.attention_component_directions(*inputs, *component, &grad)?;
+                    let directions = dirs.each_ref();
+                    let g = self.attention_vjp_jvp_values(
+                        *inputs,
+                        &self.nodes[*seed].value,
+                        directions,
+                        None,
+                        saved,
+                    )?;
+                    for (&parent, x) in inputs.iter().zip(g) {
+                        emit(parent, x)?;
+                    }
+                    if self.nodes[*seed].requires_grad {
+                        emit(
+                            *seed,
+                            self.attention_jvp_values(*inputs, directions, saved)?,
+                        )?;
+                    }
+                }
+                Op::StreamingAttentionJvp {
+                    inputs,
+                    directions,
+                    saved,
+                } => {
+                    let g = self.attention_vjp_jvp_values(
+                        *inputs,
+                        &grad,
+                        self.attention_values(*directions),
+                        None,
+                        saved,
+                    )?;
+                    for (&parent, x) in inputs.iter().zip(g) {
+                        emit(parent, x)?;
+                    }
+                    let g = self.attention_vjp_values(*inputs, &grad, saved)?;
+                    for (&parent, x) in directions.iter().zip(g) {
+                        emit(parent, x)?;
+                    }
+                }
+                Op::StreamingAttentionVjpJvp {
+                    component, saved, ..
+                } => {
+                    return Err(Error::InvalidArgument(format!(
+                        "third-order streaming attention is unsupported (component {component}, grouped={})",
+                        saved.borrow().grouped_query_heads
+                    )));
+                }
                 Op::CustomPointwise { rules } => {
                     for &(input, partial) in rules {
                         if self.nodes[input].requires_grad {

@@ -559,6 +559,30 @@ impl VulkanBackend {
         Ok(result)
     }
 
+    /// Explicit readback of canonical packed FP16/BF16 words. No arithmetic
+    /// reinterpretation, widening or requantization is performed.
+    pub fn download_compact_tensor(
+        &self,
+        input: &crate::GpuCompactTensor,
+    ) -> Result<aixr_precision::CompactTensor> {
+        let words = GpuBuffer {
+            allocation: input.allocation.clone(),
+            elements: input.elements.div_ceil(2),
+        };
+        let words = self.download_words(&words, false)?;
+        let mut bits = reserve(input.elements)?;
+        for word in words {
+            bits.push(word as u16);
+            if bits.len() < input.elements {
+                bits.push((word >> 16) as u16);
+            } else if word >> 16 != 0 {
+                return Err(Error::Internal("compact tail padding is nonzero".into()));
+            }
+        }
+        aixr_precision::CompactTensor::from_bits(input.format, &input.shape, bits)
+            .map_err(|e| Error::Internal(format!("compact readback metadata: {e}")))
+    }
+
     pub fn download_typed(&self, input: &GpuTypedTensor) -> Result<TypedValues> {
         self.typed_check(input)?;
         let words = self.download_words(&input.storage, false)?;

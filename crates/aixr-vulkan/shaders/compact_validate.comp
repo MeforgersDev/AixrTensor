@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "compact_elementwise_common.glsl"
+// One native validation workgroup reads canonical words; only a scalar
+// F32 error flag is copied to host, not the payload or widened tensor.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer A {uint words[];} a;
+layout(set=0,binding=1,std430) readonly buffer Unused {uint words[];} b;
+layout(set=0,binding=2,std430) writeonly buffer Output {float values[];} c;
+layout(set=0,binding=3,std430) readonly buffer Params {uint values[];} p;
+shared uint bad[64];
+void main(){
+    uint n=p.values[0],tag=p.values[1],lane=gl_LocalInvocationID.x,flags=0u;
+    uint words=n/2u+n%2u;
+    for(uint i=lane;i<words;i+=64u){
+        uint x=a.words[i],lo=x&65535u,hi=x>>16u;
+        if(!compact_valid(lo,tag))flags=1u;
+        if(2u*i+1u<n){if(!compact_valid(hi,tag))flags=1u;}else if(hi!=0u){flags=1u;}
+    }
+    bad[lane]=flags;
+    barrier();
+    for(uint step=32u;step>0u;step>>=1u){
+        if(lane<step)bad[lane]|=bad[lane+step];
+        barrier();
+    }
+    if(lane==0u)c.values[0]=float(bad[0]);
+}

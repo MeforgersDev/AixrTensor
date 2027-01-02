@@ -346,88 +346,274 @@ fn matrix_strides(t: &Tensor, left: bool) -> (usize, usize) {
         (t.strides()[t.rank() - 2], t.strides()[t.rank() - 1])
     }
 }
-fn matmul_typed<T: Float>(a: &Tensor, b: &Tensor, l: &MatmulLayout) -> Result<Tensor> {
+/// Execution policy for the standard native tensor matmul operation.
+/// Auto never creates a worker for small contractions. Explicit Threads
+/// is a bounded request; it may use fewer partitions when there are fewer rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MatmulExecution {
+    #[default]
+    Auto,
+    Threads(usize),
+}
+/// Real row partitions executed by a successful invocation; zero for a
+/// zero-work contraction. This does not estimate physical core utilization.
+#[derive(Debug)]
+pub struct MatmulOutcome {
+    pub tensor: Tensor,
+    pub worker_partitions: usize,
+    pub folded_shared_rhs: bool,
+}
+
+pub(super) fn worker_limit(
+    policy: MatmulExecution,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Result<usize> {
+    if let MatmulExecution::Threads(count) = policy {
+        if !(1..=32).contains(&count) {
+            return Err(Error::InvalidArgument(
+                "matmul worker count must be in 1..=32".into(),
+            ));
+        }
+        return Ok(count.min(rows));
+    }
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // These conservative initial thresholds bound launch and duplicated
+    // weight-panel costs. They are not a hardware performance promise.
+    let work = rows.saturating_mul(k).saturating_mul(n);
+    Ok(available
+        .min(4)
+        .min((rows / 64).max(1))
+        .min((work / 16_777_216).max(1))
+        .min(rows))
+}
+
+// The automatic eager route shares a bounded process-wide extra-worker
+// budget across concurrently executing graphs. Explicit thread requests
+// remain caller-owned policy and never masquerade as automatic scheduling.
+static AUTO_EXTRA_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) struct AutoWorkerLease(usize);
+impl Drop for AutoWorkerLease {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            AUTO_EXTRA_WORKERS.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+pub(super) fn reserve_workers(
+    policy: MatmulExecution,
+    requested: usize,
+) -> (usize, AutoWorkerLease) {
+    use std::sync::atomic::Ordering;
+    if policy != MatmulExecution::Auto || requested <= 1 {
+        return (requested, AutoWorkerLease(0));
+    }
+    let budget = std::thread::available_parallelism().map_or(0, |n| n.get().saturating_sub(1));
+    let mut held = AUTO_EXTRA_WORKERS.load(Ordering::Acquire);
+    loop {
+        let grant = (requested - 1).min(budget.saturating_sub(held));
+        if grant == 0 {
+            return (1, AutoWorkerLease(0));
+        }
+        match AUTO_EXTRA_WORKERS.compare_exchange_weak(
+            held,
+            held + grant,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return (grant + 1, AutoWorkerLease(grant)),
+            Err(actual) => held = actual,
+        }
+    }
+}
+
+pub(super) fn execute_row_partitions<T, F>(
+    output: &mut [T],
+    n: usize,
+    workers: usize,
+    execute: F,
+) -> Result<usize>
+where
+    T: Float + Send,
+    F: Fn(usize, &mut [T]) -> Result<()> + Sync,
+{
+    if output.is_empty() {
+        return Ok(0);
+    }
+    let rows = output.len() / n;
+    let rows_per = rows.div_ceil(workers.max(1));
+    let chunk = checked_product(rows_per, n)?;
+    let partitions = rows.div_ceil(rows_per);
+    if partitions == 1 {
+        execute(0, output)?;
+        return Ok(1);
+    }
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(partitions - 1);
+        let mut first_error = None;
+        let (caller_part, tail) = output.split_at_mut(chunk);
+        for (index, part) in tail.chunks_mut(chunk).enumerate() {
+            let f = &execute;
+            let first = (index + 1) * rows_per;
+            match std::thread::Builder::new().spawn_scoped(scope, move || f(first, part)) {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    first_error = Some(Error::InvalidArgument(format!("matmul worker spawn: {e}")));
+                    break;
+                }
+            }
+        }
+        if first_error.is_none() {
+            first_error = execute(0, caller_part).err();
+        }
+        for h in handles {
+            let error = match h.join() {
+                Ok(result) => result.err(),
+                Err(_) => Some(Error::InvalidArgument("matmul worker panicked".into())),
+            };
+            if first_error.is_none() {
+                first_error = error;
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    })?;
+    Ok(partitions)
+}
+
+fn matmul_typed<T: Float + Send + Sync>(
+    a: &Tensor,
+    b: &Tensor,
+    l: &MatmulLayout,
+    policy: MatmulExecution,
+) -> Result<MatmulOutcome> {
     let out_len = checked_numel(&l.output)?;
+    let total_rows = out_len.checked_div(l.n).unwrap_or(0);
+    let (workers, _lease) = reserve_workers(policy, worker_limit(policy, total_rows, l.k, l.n)?);
     let mut output = initialized(out_len, T::ZERO)?;
     if out_len == 0 || l.k == 0 {
-        return T::tensor(output, &l.output);
+        return Ok(MatmulOutcome {
+            tensor: T::tensor(output, &l.output)?,
+            worker_partitions: 0,
+            folded_shared_rhs: false,
+        });
     }
-    // Native same-dtype strided/broadcast operands use physical views.
-    // A matrix transpose or broadcast is not materialized as a dense tensor.
+    // Native same-dtype strided/broadcast operands remain physical views;
+    // a worker takes only a checked disjoint output-row interval.
     if !a.is_contiguous() || !b.is_contiguous() {
         if let (Some(av), Some(bv)) = (T::matmul_storage(a), T::matmul_storage(b)) {
             let (ars, acs) = matrix_strides(a, true);
             let (brs, bcs) = matrix_strides(b, false);
-            let out_matrix = checked_product(l.m, l.n)?;
-            for batch in 0..checked_numel(&l.batch)? {
-                let av = super::matmul_panels::MatrixView::new(
-                    av,
-                    physical_batch_base(a, &l.batch, batch)?,
-                    l.m,
-                    l.k,
-                    ars,
-                    acs,
-                )?;
-                let bv = super::matmul_panels::MatrixView::new(
-                    bv,
-                    physical_batch_base(b, &l.batch, batch)?,
-                    l.k,
-                    l.n,
-                    brs,
-                    bcs,
-                )?;
-                let start = checked_product(batch, out_matrix)?;
-                T::matmul_views(av, bv, &mut output[start..start + out_matrix])?;
-            }
-            return T::tensor(output, &l.output);
+            let parts = execute_row_partitions(&mut output, l.n, workers, |first, part| {
+                let mut done = 0;
+                let rows = part.len() / l.n;
+                while done < rows {
+                    let global = first + done;
+                    let batch = global / l.m;
+                    let row = global % l.m;
+                    let take = (l.m - row).min(rows - done);
+                    let va = super::matmul_panels::MatrixView::new(
+                        av,
+                        checked_add(
+                            physical_batch_base(a, &l.batch, batch)?,
+                            checked_product(row, ars)?,
+                        )?,
+                        take,
+                        l.k,
+                        ars,
+                        acs,
+                    )?;
+                    let vb = super::matmul_panels::MatrixView::new(
+                        bv,
+                        physical_batch_base(b, &l.batch, batch)?,
+                        l.k,
+                        l.n,
+                        brs,
+                        bcs,
+                    )?;
+                    T::matmul_views(va, vb, &mut part[done * l.n..(done + take) * l.n])?;
+                    done += take;
+                }
+                Ok(())
+            })?;
+            return Ok(MatmulOutcome {
+                tensor: T::tensor(output, &l.output)?,
+                worker_partitions: parts,
+                folded_shared_rhs: false,
+            });
         }
     }
-    // Borrow native contiguous storage; materialize only a mixed dtype
-    // promotion or strided operand that cannot expose this physical dtype.
+    // Dense same-dtype inputs are borrowed; mixed or incompatible layouts are
+    // materialized at most once before spawning workers.
     let av = T::matmul_read(a)?;
     let bv = T::matmul_read(b)?;
     let a_batch_strides = broadcast_strides(&l.a_batch, &l.batch)?;
     let b_batch_strides = broadcast_strides(&l.b_batch, &l.batch)?;
     let a_matrix = checked_product(l.m, l.k)?;
     let b_matrix = checked_product(l.k, l.n)?;
-    let out_matrix = checked_product(l.m, l.n)?;
-    let batch_count = checked_numel(&l.batch)?;
-    // A shared RHS can consume contiguous LHS batches as one taller
-    // matrix without expanding weights, or changing the output order.
-    if l.a_batch == l.batch && b_batch_strides.iter().all(|&s| s == 0) {
-        T::matmul_dense(
-            &av,
-            &bv[..b_matrix],
-            &mut output,
-            checked_product(batch_count, l.m)?,
-            l.k,
-            l.n,
-        )?;
-    } else {
-        for batch in 0..batch_count {
-            let a_base =
-                checked_product(strided_offset(batch, &l.batch, &a_batch_strides), a_matrix)?;
+    let folded = l.a_batch == l.batch && b_batch_strides.iter().all(|&s| s == 0);
+    let parts = execute_row_partitions(&mut output, l.n, workers, |first, part| {
+        let rows = part.len() / l.n;
+        if folded {
+            let start = checked_product(first, l.k)?;
+            let len = checked_product(rows, l.k)?;
+            return T::matmul_dense(
+                &av[start..start + len],
+                &bv[..b_matrix],
+                part,
+                rows,
+                l.k,
+                l.n,
+            );
+        }
+        let mut done = 0;
+        while done < rows {
+            let global = first + done;
+            let batch = global / l.m;
+            let row = global % l.m;
+            let take = (rows - done).min(l.m - row);
+            let a_base = checked_add(
+                checked_product(strided_offset(batch, &l.batch, &a_batch_strides), a_matrix)?,
+                checked_product(row, l.k)?,
+            )?;
             let b_base =
                 checked_product(strided_offset(batch, &l.batch, &b_batch_strides), b_matrix)?;
-            let out_base = checked_product(batch, out_matrix)?;
+            let a_count = checked_product(take, l.k)?;
             T::matmul_dense(
-                &av[a_base..a_base + a_matrix],
+                &av[a_base..a_base + a_count],
                 &bv[b_base..b_base + b_matrix],
-                &mut output[out_base..out_base + out_matrix],
-                l.m,
+                &mut part[done * l.n..(done + take) * l.n],
+                take,
                 l.k,
                 l.n,
             )?;
+            done += take;
         }
-    }
-    T::tensor(output, &l.output)
+        Ok(())
+    })?;
+    Ok(MatmulOutcome {
+        tensor: T::tensor(output, &l.output)?,
+        worker_partitions: parts,
+        folded_shared_rhs: folded,
+    })
 }
 /// Matrix multiplication with trailing matrix dimensions, broadcast batch
 /// dimensions, vector/matrix operands and scalar vector dot-product output.
 pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    Ok(matmul_with_execution(a, b, MatmulExecution::Auto)?.tensor)
+}
+
+/// Use the standard tensor matmul with an explicit CPU worker policy.
+/// All partitions preserve ascending K accumulation order; the output is
+/// published only if every worker succeeds.
+pub fn matmul_with_execution(
+    a: &Tensor,
+    b: &Tensor,
+    policy: MatmulExecution,
+) -> Result<MatmulOutcome> {
     let layout = matmul_layout(a.shape(), b.shape())?;
     match promoted(a, b) {
-        DType::F32 => matmul_typed::<f32>(a, b, &layout),
-        DType::F64 => matmul_typed::<f64>(a, b, &layout),
+        DType::F32 => matmul_typed::<f32>(a, b, &layout, policy),
+        DType::F64 => matmul_typed::<f64>(a, b, &layout, policy),
     }
 }

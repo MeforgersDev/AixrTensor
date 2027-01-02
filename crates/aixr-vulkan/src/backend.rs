@@ -7,6 +7,12 @@ use crate::{
     Error, Result,
 };
 use ash::vk;
+mod ragged_attention;
+pub use ragged_attention::{
+    RaggedAlibiDistance, RaggedAttentionBackwardResult, RaggedAttentionLayout,
+    RaggedAttentionLimits, RaggedAttentionOptions, RaggedAttentionResult, RaggedAttentionShape,
+    RaggedBlockCsr,
+};
 mod address_native;
 mod local_ssa;
 mod structured_tile;
@@ -152,6 +158,24 @@ pub struct PartitionedAttentionResult {
     pub output: GpuBuffer,
     pub partitions: u32,
     pub scratch_bytes: u64,
+}
+
+/// Explicit limits for the correctness-oriented scalar-owner backward route.
+/// The work estimate is a conservative dense-pair scalar operation budget,
+/// independent of masks; the scratch cap covers three F32 values per query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionBackwardLimits {
+    pub max_work_terms: u64,
+    pub max_scratch_bytes: u64,
+}
+
+#[derive(Debug)]
+pub struct AttentionBackwardResult {
+    pub dq: GpuBuffer,
+    pub dk: GpuBuffer,
+    pub dv: GpuBuffer,
+    pub scratch_bytes: u64,
+    pub work_terms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1680,6 +1704,253 @@ impl VulkanBackend {
         })
     }
 
+    /// Same-context immutable compact reshape. Rank one or two and exact
+    /// logical count are required; no payload or padding is modified.
+    pub fn compact_reshape(
+        &self,
+        input: &crate::GpuCompactTensor,
+        shape: &[usize],
+    ) -> Result<crate::GpuCompactTensor> {
+        self.check_health()?;
+        if !Arc::ptr_eq(&input.allocation.ctx, &self.ctx) {
+            return Err(Error::ForeignBuffer);
+        }
+        if !matches!(shape.len(), 1 | 2)
+            || shape
+                .iter()
+                .try_fold(1usize, |a, &b| a.checked_mul(b).ok_or(Error::Overflow))?
+                != input.len()
+        {
+            return Err(Error::InvalidShape(
+                "compact reshape requires rank one or two and equal element count".into(),
+            ));
+        }
+        Ok(crate::GpuCompactTensor {
+            allocation: input.allocation.clone(),
+            shape: shape.to_vec(),
+            elements: input.len(),
+            format: input.format(),
+        })
+    }
+
+    /// Explicit same-context native copy of canonical packed payload words.
+    /// Returns independent storage; no unpacking or host transfer.
+    pub fn copy_compact_tensor(
+        &self,
+        input: &crate::GpuCompactTensor,
+    ) -> Result<crate::GpuCompactTensor> {
+        let packed = GpuBuffer {
+            allocation: input.allocation.clone(),
+            elements: input.len().div_ceil(2),
+        };
+        let (copy, _) =
+            self.copy_device_buffer(&packed, 0..packed.len(), crate::TransferBudget::UNLIMITED)?;
+        Ok(crate::GpuCompactTensor {
+            allocation: copy.allocation,
+            shape: input.shape().to_vec(),
+            elements: input.len(),
+            format: input.format(),
+        })
+    }
+
+    /// Equal-shape native compact binary arithmetic. Each word owner
+    /// widens two lane pairs to F32, computes the operation, and writes
+    /// directly packed explicit output precision using integer RNE.
+    /// Nonfinite, compact overflow and BF16 subnormal results reject.
+    /// No broadcast or implicit host/device widening occurs.
+    pub fn compact_binary_buffers(
+        &self,
+        op: BinaryOp,
+        lhs: &crate::GpuCompactTensor,
+        rhs: &crate::GpuCompactTensor,
+        format: aixr_precision::FloatFormat,
+    ) -> Result<crate::GpuCompactTensor> {
+        if matches!(op, BinaryOp::Equal | BinaryOp::Greater) {
+            return Err(Error::Unsupported(
+                "compact comparison requires Bool result".into(),
+            ));
+        }
+        self.compact_elementwise(lhs, rhs, format, op as u32, false)
+    }
+
+    /// Native packed unary activation/elementwise math with explicit
+    /// output rounding. Invalid logarithm/square-root domains reject.
+    pub fn compact_unary_buffer(
+        &self,
+        op: UnaryOp,
+        input: &crate::GpuCompactTensor,
+        format: aixr_precision::FloatFormat,
+    ) -> Result<crate::GpuCompactTensor> {
+        self.compact_elementwise(input, input, format, op as u32, true)
+    }
+
+    fn compact_elementwise(
+        &self,
+        lhs: &crate::GpuCompactTensor,
+        rhs: &crate::GpuCompactTensor,
+        format: aixr_precision::FloatFormat,
+        op: u32,
+        unary: bool,
+    ) -> Result<crate::GpuCompactTensor> {
+        self.check_health()?;
+        if !Arc::ptr_eq(&lhs.allocation.ctx, &self.ctx)
+            || !Arc::ptr_eq(&rhs.allocation.ctx, &self.ctx)
+        {
+            return Err(Error::ForeignBuffer);
+        }
+        if lhs.shape() != rhs.shape() || lhs.len() != rhs.len() {
+            return Err(Error::InvalidShape(
+                "compact binary requires equal shape".into(),
+            ));
+        }
+        let n = u32::try_from(lhs.len()).map_err(|_| Error::Overflow)?;
+        let words = n.div_ceil(2);
+        let groups = [groups_for(words, 64), 1, 1];
+        if words != 0 {
+            Kernel::CompactElementwise.check_descriptor_limits(&self.ctx)?;
+            Kernel::CompactValidate.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let output = self.empty_or_output(words as usize)?;
+        let atag = compact_format_tag(lhs.format());
+        let btag = compact_format_tag(rhs.format());
+        let outtag = compact_format_tag(format);
+        self.dispatch_allocations(
+            Kernel::CompactElementwise,
+            &[&lhs.allocation, &rhs.allocation],
+            &output,
+            &[n, atag, btag, outtag, op, u32::from(unary), 0, 0],
+            groups,
+        )?;
+        // A second native pass scans packed bits. No expanded allocation
+        // or tensor readback is required for output validation.
+        if n != 0 {
+            let flag = self.empty_or_output(1)?;
+            self.dispatch(
+                Kernel::CompactValidate,
+                &output,
+                &output,
+                &flag,
+                [n, outtag, 0, 0],
+                [1, 1, 1],
+            )?;
+            let checked = self.download(&flag)?;
+            add_counter(&self.stats.validation_download_bytes, 4);
+            match checked.as_slice() {
+                [0.0] => (),
+                [1.0] => {
+                    return Err(Error::Unsupported(
+                        "compact result outside finite supported encoding domain".into(),
+                    ))
+                }
+                _ => return Err(Error::Internal("invalid compact validation flag".into())),
+            }
+        }
+        Ok(crate::GpuCompactTensor {
+            allocation: output.allocation,
+            shape: lhs.shape().to_vec(),
+            elements: lhs.len(),
+            format,
+        })
+    }
+
+    /// Contiguous native compact row reduction with F32 output/accumulation.
+    /// The requested geometry may flatten rank-one or rank-two storage.
+    /// Sum/mean/min/max/logsumexp share the ordinary resident reduction
+    /// empty-row and exceptional-output policy; no dense widened input.
+    pub fn compact_reduce_rows_buffer(
+        &self,
+        op: RowReduction,
+        input: &crate::GpuCompactTensor,
+        rows: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.check_health()?;
+        if !Arc::ptr_eq(&input.allocation.ctx, &self.ctx) {
+            return Err(Error::ForeignBuffer);
+        }
+        let shape = RowShape::new(input.len(), rows, cols)?;
+        let groups = [shape.rows, 1, 1];
+        if rows != 0 {
+            Kernel::CompactReduceRows.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(rows)?;
+        self.dispatch_allocations(
+            Kernel::CompactReduceRows,
+            &[&input.allocation, &input.allocation],
+            &out,
+            &[
+                shape.rows,
+                shape.cols,
+                op as u32,
+                compact_format_tag(input.format()),
+            ],
+            groups,
+        )?;
+        Ok(out)
+    }
+
+    /// Native compact row sums with F32 accumulation. Whole tensor sum is
+    /// obtained with rows=1 and cols=input.len(), including empty input.
+    pub fn compact_sum_rows_buffer(
+        &self,
+        input: &crate::GpuCompactTensor,
+        rows: usize,
+        cols: usize,
+    ) -> Result<GpuBuffer> {
+        self.compact_reduce_rows_buffer(RowReduction::Sum, input, rows, cols)
+    }
+
+    /// Direct packed-input unweighted layer/RMS normalization with F32
+    /// output. The resident shader decodes only individual accessed lanes;
+    /// no widened input buffer is materialized.
+    pub fn compact_norm_rows_buffer(
+        &self,
+        input: &crate::GpuCompactTensor,
+        rows: usize,
+        cols: usize,
+        epsilon: f32,
+        rms: bool,
+    ) -> Result<GpuBuffer> {
+        self.check_health()?;
+        if !Arc::ptr_eq(&input.allocation.ctx, &self.ctx) {
+            return Err(Error::ForeignBuffer);
+        }
+        if epsilon <= 0.0 || !epsilon.is_normal() {
+            return Err(Error::InvalidShape(
+                "compact norm epsilon must be positive normal F32".into(),
+            ));
+        }
+        let shape = RowShape::new(input.len(), rows, cols)?;
+        if rows != 0 && cols == 0 {
+            return Err(Error::InvalidShape("cannot normalize an empty row".into()));
+        }
+        let groups = [shape.rows, 1, 1];
+        if shape.count != 0 {
+            Kernel::CompactNormRows.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let out = self.empty_or_output(shape.count)?;
+        self.dispatch_allocations(
+            Kernel::CompactNormRows,
+            &[&input.allocation, &input.allocation],
+            &out,
+            &[
+                shape.rows,
+                shape.cols,
+                u32::from(rms),
+                epsilon.to_bits(),
+                compact_format_tag(input.format()),
+                0,
+                0,
+                0,
+            ],
+            groups,
+        )?;
+        Ok(out)
+    }
+
     /// Native pack of an F32 resident buffer. Reject rounded overflow and
     /// unsupported BF16 subnormals using a native unpack/finite flag.
     pub fn compact_from_f32(
@@ -2072,6 +2343,326 @@ impl VulkanBackend {
             groups,
         )?;
         Ok(output)
+    }
+
+    /// Native mixed F32/F16/BF16 streaming grouped-query attention, returning
+    /// a resident F32 buffer. Compact operands carry rank-two metadata:
+    /// [Q groups * Q rows, depth], [KV groups * K rows, depth],
+    /// [KV groups * K rows, value width]. Adjacent query groups share one KV
+    /// group. The shader directly reads packed u32 words and widens only
+    /// individual lanes; no full dequantization or score allocation.
+    /// Uses the ordinary attention mask and scale semantics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_attention_buffers(
+        &self,
+        query: crate::GpuCompactOperand<'_>,
+        key: crate::GpuCompactOperand<'_>,
+        value: crate::GpuCompactOperand<'_>,
+        shape: AttentionShape,
+        kv_batches: usize,
+        options: AttentionOptions<'_>,
+    ) -> Result<GpuBuffer> {
+        self.check_health()?;
+        for operand in [query, key, value] {
+            if !Arc::ptr_eq(&operand.allocation().ctx, &self.ctx) {
+                return Err(Error::ForeignBuffer);
+            }
+        }
+        if query.tag() == 0 && key.tag() == 0 && value.tag() == 0 {
+            return Err(Error::Unsupported(
+                "compact attention requires a compact operand".into(),
+            ));
+        }
+        let q_batches = u32::try_from(shape.batches).map_err(|_| Error::Overflow)?;
+        let kv_batches = u32::try_from(kv_batches).map_err(|_| Error::Overflow)?;
+        let q_len = u32::try_from(shape.query_rows).map_err(|_| Error::Overflow)?;
+        let k_len = u32::try_from(shape.key_rows).map_err(|_| Error::Overflow)?;
+        let depth = u32::try_from(shape.head_width).map_err(|_| Error::Overflow)?;
+        let width = u32::try_from(shape.value_width).map_err(|_| Error::Overflow)?;
+        if depth == 0 || q_batches == 0 || kv_batches == 0 || !q_batches.is_multiple_of(kv_batches)
+        {
+            return Err(Error::InvalidShape(
+                "compact GQA requires positive head width and integral positive Q/KV group ratio"
+                    .into(),
+            ));
+        }
+        let qr = checked_count(q_batches, q_len)?;
+        let kr = checked_count(kv_batches, k_len)?;
+        query.check_shape(
+            &[qr, shape.head_width],
+            checked_count3(q_batches, q_len, depth)?,
+        )?;
+        key.check_shape(
+            &[kr, shape.head_width],
+            checked_count3(kv_batches, k_len, depth)?,
+        )?;
+        value.check_shape(
+            &[kr, shape.value_width],
+            checked_count3(kv_batches, k_len, width)?,
+        )?;
+        let count = checked_count3(q_batches, q_len, width)?;
+        let scale = options
+            .scale
+            .unwrap_or_else(|| (1.0 / f64::from(depth).sqrt()) as f32);
+        if !scale.is_finite() || scale < 0.0 || (scale != 0.0 && !scale.is_normal()) {
+            return Err(Error::InvalidShape(
+                "attention scale must be zero or positive normal F32".into(),
+            ));
+        }
+        let mut flags = u32::from(options.causal)
+            | (query.tag() << 8)
+            | (key.tag() << 10)
+            | (value.tag() << 12);
+        let mask_alloc = if let Some(mask) = options.mask {
+            if !Arc::ptr_eq(&mask.buffer.allocation.ctx, &self.ctx) {
+                return Err(Error::ForeignBuffer);
+            }
+            let expected = match mask.layout {
+                AttentionMaskLayout::Shared => checked_count(q_len, k_len)?,
+                AttentionMaskLayout::PerBatch => checked_count3(q_batches, q_len, k_len)?,
+            };
+            if mask.buffer.len() != expected {
+                return Err(Error::InvalidShape(
+                    "compact attention mask length mismatch".into(),
+                ));
+            }
+            flags |= 2 | if mask.layout == AttentionMaskLayout::PerBatch {
+                4
+            } else {
+                0
+            };
+            &*mask.buffer.allocation
+        } else {
+            query.allocation()
+        };
+        let groups = [q_len, q_batches, groups_for(width, 64)];
+        if count != 0 {
+            Kernel::CompactAttention.check_descriptor_limits(&self.ctx)?;
+            check_dispatch(groups, self.info().max_compute_work_group_count)?;
+        }
+        let output = self.empty_or_output(count)?;
+        self.dispatch_allocations(
+            Kernel::CompactAttention,
+            &[
+                query.allocation(),
+                key.allocation(),
+                value.allocation(),
+                mask_alloc,
+            ],
+            &output,
+            &[
+                q_batches,
+                q_len,
+                k_len,
+                depth,
+                width,
+                scale.to_bits(),
+                flags,
+                q_batches / kv_batches,
+            ],
+            groups,
+        )?;
+        Ok(output)
+    }
+
+    /// Native finite-input grouped-query attention derivative. Inputs may be
+    /// F32 or packed F16/BF16; grad_out and each returned gradient are F32.
+    /// One row-statistics pass computes max, mass and E_p[dP], then three
+    /// scalar-owner passes recompute probabilities without a Q×K matrix.
+    /// Shared KV gradients reduce adjacent query groups in fixed order.
+    /// Explicit resident validation scans read only scalar error flags;
+    /// no tensor is read back or numerically evaluated on the host.
+    /// This bounded reference path is not a performance-optimized backward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_backward_buffers(
+        &self,
+        query: crate::GpuCompactOperand<'_>,
+        key: crate::GpuCompactOperand<'_>,
+        value: crate::GpuCompactOperand<'_>,
+        grad_out: &GpuBuffer,
+        shape: AttentionShape,
+        kv_batches: usize,
+        options: AttentionOptions<'_>,
+        limits: AttentionBackwardLimits,
+    ) -> Result<AttentionBackwardResult> {
+        self.check_health()?;
+        self.check(grad_out)?;
+        for operand in [query, key, value] {
+            if !Arc::ptr_eq(&operand.allocation().ctx, &self.ctx) {
+                return Err(Error::ForeignBuffer);
+            }
+        }
+        let qb = u32::try_from(shape.batches).map_err(|_| Error::Overflow)?;
+        let kb = u32::try_from(kv_batches).map_err(|_| Error::Overflow)?;
+        let qn = u32::try_from(shape.query_rows).map_err(|_| Error::Overflow)?;
+        let kn = u32::try_from(shape.key_rows).map_err(|_| Error::Overflow)?;
+        let d = u32::try_from(shape.head_width).map_err(|_| Error::Overflow)?;
+        let w = u32::try_from(shape.value_width).map_err(|_| Error::Overflow)?;
+        if qb == 0 || kb == 0 || !qb.is_multiple_of(kb) || d == 0 || w == 0 {
+            return Err(Error::InvalidShape(
+                "backward requires positive depths and integral positive Q/KV group ratio".into(),
+            ));
+        }
+        let qr = checked_count(qb, qn)?;
+        let kr = checked_count(kb, kn)?;
+        let qc = checked_count3(qb, qn, d)?;
+        let kc = checked_count3(kb, kn, d)?;
+        let vc = checked_count3(kb, kn, w)?;
+        let gc = checked_count3(qb, qn, w)?;
+        query.check_shape(&[qr, shape.head_width], qc)?;
+        key.check_shape(&[kr, shape.head_width], kc)?;
+        value.check_shape(&[kr, shape.value_width], vc)?;
+        if grad_out.len() != gc {
+            return Err(Error::InvalidShape(
+                "attention grad_out length mismatch".into(),
+            ));
+        }
+        let scale = options
+            .scale
+            .unwrap_or_else(|| (1.0 / f64::from(d).sqrt()) as f32);
+        if !scale.is_finite() || scale < 0.0 || (scale != 0.0 && !scale.is_normal()) {
+            return Err(Error::InvalidShape(
+                "attention scale must be zero or positive normal F32".into(),
+            ));
+        }
+        let mut flags = u32::from(options.causal)
+            | (query.tag() << 8)
+            | (key.tag() << 10)
+            | (value.tag() << 12);
+        let mask_alloc = if let Some(mask) = options.mask {
+            if !Arc::ptr_eq(&mask.buffer.allocation.ctx, &self.ctx) {
+                return Err(Error::ForeignBuffer);
+            }
+            let expected = match mask.layout {
+                AttentionMaskLayout::Shared => checked_count(qn, kn)?,
+                AttentionMaskLayout::PerBatch => checked_count3(qb, qn, kn)?,
+            };
+            if mask.buffer.len() != expected {
+                return Err(Error::InvalidShape("backward mask length mismatch".into()));
+            }
+            flags |= 2 | if mask.layout == AttentionMaskLayout::PerBatch {
+                4
+            } else {
+                0
+            };
+            &*mask.buffer.allocation
+        } else {
+            query.allocation()
+        };
+        let scratch = checked_count3(qb, qn, 3)?;
+        let scratch_bytes =
+            memory::f32_buffer_bytes(scratch, self.info().max_storage_buffer_range)?;
+        let scratch_bytes = if scratch == 0 { 0 } else { scratch_bytes };
+        if scratch_bytes > limits.max_scratch_bytes {
+            return Err(Error::Limit {
+                name: "attention backward scratch bytes",
+                requested: scratch_bytes,
+                maximum: limits.max_scratch_bytes,
+            });
+        }
+        // Each score/dP dot is recomputed independently by scalar owners.
+        // Charge upper bound even if the mask removes all pairs.
+        let dd = u64::from(d);
+        let ww = u64::from(w);
+        let cost = (dd + ww + 16)
+            .checked_mul(1 + 2 * dd + ww)
+            .ok_or(Error::Overflow)?;
+        let pairs = u64::from(qb)
+            .checked_mul(u64::from(qn))
+            .and_then(|n| n.checked_mul(u64::from(kn)))
+            .ok_or(Error::Overflow)?;
+        let work_terms = pairs
+            .checked_mul(cost)
+            .and_then(|n| n.checked_add((qc as u64 + kc as u64 + vc as u64 + gc as u64) * 4))
+            .ok_or(Error::Overflow)?;
+        if work_terms > limits.max_work_terms {
+            return Err(Error::Limit {
+                name: "attention backward work terms",
+                requested: work_terms,
+                maximum: limits.max_work_terms,
+            });
+        }
+        for (count, kernel) in [
+            (qr, Kernel::AttentionBackwardStats),
+            (qc, Kernel::AttentionBackwardGrad),
+            (kc, Kernel::AttentionBackwardGrad),
+            (vc, Kernel::AttentionBackwardGrad),
+        ] {
+            if count != 0 {
+                kernel.check_descriptor_limits(&self.ctx)?;
+                check_dispatch(
+                    [
+                        groups_for(u32::try_from(count).map_err(|_| Error::Overflow)?, 64),
+                        1,
+                        1,
+                    ],
+                    self.info().max_compute_work_group_count,
+                )?;
+            }
+        }
+        for count in [qc, kc, vc] {
+            memory::f32_buffer_bytes(count, self.info().max_storage_buffer_range)?;
+        }
+        // Compact upload/packing validates its finite domain. Raw dense
+        // operands must pass a native validation scan before derivative work.
+        for operand in [query, key, value] {
+            if let crate::GpuCompactOperand::F32(input) = operand {
+                self.require_finite(input, "attention backward input")?;
+            }
+        }
+        self.require_finite(grad_out, "attention backward upstream gradient")?;
+        let stats = self.empty_or_output(scratch)?;
+        let params = [qb, qn, kn, d, w, scale.to_bits(), flags, qb / kb];
+        let inputs = [
+            query.allocation(),
+            key.allocation(),
+            value.allocation(),
+            &*grad_out.allocation,
+            mask_alloc,
+        ];
+        if qr != 0 {
+            self.dispatch_allocations(
+                Kernel::AttentionBackwardStats,
+                &inputs,
+                &stats,
+                &params,
+                [groups_for(qr as u32, 64), 1, 1],
+            )?;
+            self.require_finite(&stats, "attention backward row statistics")?;
+        }
+        let dq = self.empty_or_output(qc)?;
+        let dk = self.empty_or_output(kc)?;
+        let dv = self.empty_or_output(vc)?;
+        let inputs = [
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            inputs[3],
+            inputs[4],
+            &*stats.allocation,
+        ];
+        for (mode, output) in [(0, &dq), (1, &dk), (2, &dv)] {
+            if output.is_empty() {
+                continue;
+            }
+            let mut p = params.to_vec();
+            p.push(mode);
+            self.dispatch_allocations(
+                Kernel::AttentionBackwardGrad,
+                &inputs,
+                output,
+                &p,
+                [groups_for(output.len() as u32, 64), 1, 1],
+            )?;
+            self.require_finite(output, "attention backward gradient result")?;
+        }
+        Ok(AttentionBackwardResult {
+            dq,
+            dk,
+            dv,
+            scratch_bytes,
+            work_terms,
+        })
     }
 
     /// Partition key rows into disjoint native summaries and merge on-device.
@@ -2726,6 +3317,12 @@ fn clamp_bounds(lo: f64, hi: f64) -> Result<(u32, u32)> {
         return Err(Error::InvalidShape("invalid clamp bounds".into()));
     }
     Ok(((lo as f32).to_bits(), (hi as f32).to_bits()))
+}
+fn compact_format_tag(format: aixr_precision::FloatFormat) -> u32 {
+    match format {
+        aixr_precision::FloatFormat::F16 => 1,
+        aixr_precision::FloatFormat::Bf16 => 2,
+    }
 }
 fn checked_count(a: u32, b: u32) -> Result<usize> {
     let count = a.checked_mul(b).ok_or(Error::Overflow)?;
