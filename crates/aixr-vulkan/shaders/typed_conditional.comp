@@ -51,10 +51,84 @@ bool ieee_compare(uint op,uvec2 a,uvec2 b,uint dt){
     }
     return false;
 }
+// Signed comparison of two-word I64, without shaderInt64 arithmetic.
+bool signed_lt_words(uvec2 a,uvec2 b){
+    return int(a.y)<int(b.y)||(a.y==b.y&&a.x<b.x);
+}
+uvec2 scan_add(uvec2 a,uvec2 b,uint dt,uint policy,inout uint failure){
+    if(dt==5u){
+        precise float sum=uintBitsToFloat(a.x)+uintBitsToFloat(b.x);
+        return uvec2(floatBitsToUint(sum),0u);
+    }
+    if(dt==3u||dt==4u){
+        uint lo=a.x+b.x;
+        uvec2 r=uvec2(lo,a.y+b.y+uint(lo<a.x));
+        bool over=dt==3u?(((a.y^r.y)&(b.y^r.y)&SIGN)!=0u):unsigned_lt(r,a);
+        if(over){
+            if(policy==0u)failure|=OVERFLOW;
+            if(policy==1u){
+                if(dt==4u)return uvec2(0xffffffffu);
+                return (a.y&SIGN)!=0u?uvec2(0u,SIGN):uvec2(0xffffffffu,0x7fffffffu);
+            }
+        }
+        return r;
+    }
+    return uvec2(small_math(0u,a.x,b.x,dt,policy,failure),0u);
+}
+// Each invocation owns one complete logical axis lane. Work is linear in
+// tensor size, with sequential arithmetic in that lane. Dynamic axis is
+// consumed on-device; one status word is the only control readback.
+void scan_lane(uint i,uint dt,uint rank){
+    uint leading=p.words[5],axis_type=p.words[6],opts=p.words[7];
+    int axis=int(y.words[0]),suffix=int(rank-leading);
+    bool valid=true;
+    if(axis_type!=0u)valid=y.words[1]==(axis<0?0xffffffffu:0u);
+    if(!valid||axis< -suffix||axis>=suffix){
+        if(i==0u)atomicOr(status.flags,4u);
+        return;
+    }
+    if(axis<0)axis+=suffix;
+    uint a=uint(axis)+leading,extent=p.words[8u+2u*a],inner=p.words[9u+2u*a];
+    if(i>=p.words[0]/extent)return;
+    uint base=(i/inner)*extent*inner+i%inner;
+    uvec2 total=uvec2(0u);
+    uint failure=0u;
+    bool exclusive=(opts&1u)!=0u,reverse=(opts&2u)!=0u;
+    for(uint step=0u;step<extent;step++){
+        uint index=base+(reverse?extent-1u-step:step)*inner;
+        uvec2 value=read_x(index,dt);
+        if(exclusive){
+            store_value(index,total,dt);
+            if(step+1u<extent)total=scan_add(total,value,dt,p.words[2],failure);
+        }else{
+            total=scan_add(total,value,dt,p.words[2],failure);
+            store_value(index,total,dt);
+        }
+    }
+    if(failure!=0u)atomicOr(status.flags,failure);
+}
 void main(){
     uint i=gl_GlobalInvocationID.x;
     if(i>=p.words[0])return;
     uint op=p.words[1],dt=p.words[3],rank=p.words[4];
+    if(op==2u){
+        uint rows=p.words[5],cols=p.words[6];
+        uint row=(i/cols)%rows,col=i%cols;
+        uvec2 diff=uvec2(col-row,col<row?0xffffffffu:0u);
+        uvec2 k=uvec2(y.words[0],y.words[1]);
+        bool keep=p.words[7]!=0u?!signed_lt_words(diff,k):!signed_lt_words(k,diff);
+        store_value(i,keep?read_x(i,dt):uvec2(0u),dt);return;
+    }
+    if(op==3u){scan_lane(i,dt,rank);return;}
+    // Empty tensors still require validating the resident scalar axis.
+    // This one-word scratch output is not part of the returned tensor.
+    if(op==4u){
+        int axis=int(y.words[0]),suffix=int(rank-p.words[5]);
+        bool valid=true;
+        if(p.words[6]!=0u)valid=y.words[1]==(axis<0?0xffffffffu:0u);
+        if(!valid||axis< -suffix||axis>=suffix)atomicOr(status.flags,4u);
+        z.words[0]=0u;return;
+    }
     uint ai=0u,bi=0u,ci=0u,pos=i;
     if(op==1u){
         // Packed row-major concatenate, two checked operands.

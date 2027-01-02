@@ -262,6 +262,8 @@ pub fn validate_vulkan(
                 | Op::IntegerUnary { .. }
                 | Op::Compare { .. }
                 | Op::Select
+                | Op::Triangular { .. }
+                | Op::CumulativeSum { .. }
                 | Op::Concat { .. }
                 | Op::Stack { .. }
                 | Op::Logical { .. }
@@ -302,6 +304,8 @@ pub fn validate_vulkan(
                     | Op::IndexSelect { .. }
                     | Op::GatherNd { .. }
                     | Op::Compare { .. }
+                    | Op::Triangular { .. }
+                    | Op::CumulativeSum { .. }
                     | Op::Concat { .. }
                     | Op::Stack { .. }
             )
@@ -391,6 +395,30 @@ pub fn validate_vulkan(
                     &input.shape,
                     &rhs.shape,
                     dtype(input.dtype)?,
+                ))?)
+            }
+            Op::Triangular { .. } => {
+                let diagonal = &g.values[&node.inputs[1]];
+                Some(vk(gpu.validate_typed_triangular(
+                    &input.shape,
+                    &diagonal.shape,
+                    dtype(diagonal.dtype)?,
+                    dtype(input.dtype)?,
+                ))?)
+            }
+            Op::CumulativeSum { leading_axes, .. } => {
+                if input.elements == 0 {
+                    bridge_extra = bridge_extra
+                        .checked_add(4)
+                        .ok_or_else(|| bad("empty scan validation budget overflow"))?;
+                }
+                let axis = &g.values[&node.inputs[1]];
+                Some(vk(gpu.validate_typed_cumulative_sum(
+                    &input.shape,
+                    &axis.shape,
+                    dtype(axis.dtype)?,
+                    dtype(input.dtype)?,
+                    *leading_axes,
                 ))?)
             }
             Op::Select => {
@@ -797,6 +825,13 @@ pub(crate) fn dispatch(
             overflow(ov),
             a,
         ),
+        Op::Triangular { upper } => gpu.typed_triangular(a, args[1], upper),
+        Op::CumulativeSum {
+            leading_axes,
+            exclusive,
+            reverse,
+            overflow: ov,
+        } => gpu.typed_cumulative_sum(a, args[1], leading_axes, exclusive, reverse, overflow(ov)),
         Op::Select => gpu.typed_select(a, args[1], args[2]),
         Op::Concat { axis } | Op::Stack { axis } => {
             let stack = matches!(op, Op::Stack { .. });

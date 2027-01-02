@@ -1147,7 +1147,7 @@ impl VulkanBackend {
                     [2 | 3] => return Err(Error::TypedZeroDivisor),
                     [4..=7] => {
                         return Err(Error::InvalidShape(
-                            "typed Vulkan gather/scatter index outside axis".into(),
+                            "typed Vulkan index or scan axis outside bounds".into(),
                         ))
                     }
                     _ => return Err(Error::Internal("invalid typed arithmetic status".into())),

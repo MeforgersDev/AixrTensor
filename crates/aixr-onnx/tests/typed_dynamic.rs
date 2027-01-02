@@ -7156,3 +7156,80 @@ fn native_cumsum_dynamic_axis_and_trilu_offsets() {
         vec![1, 2, 3, 0, 5, 6, 7, 8, 9, 0, 11, 12]
     );
 }
+
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn native_vulkan_cumsum_trilu_dynamic_onnx_graph() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let d = enumerate_devices().unwrap().remove(0);
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        assert_eq!(gpu.info().kind, AdapterKind::SoftwareCpu);
+    }
+    let shape = [D::N(2), D::N(3)];
+    let raw = w22_model(
+        vec![
+            value(11, "X", 7, &shape),
+            value(11, "axis", 7, &[]),
+            value(11, "k", 7, &[]),
+            node(
+                "CumSum",
+                &["X", "axis"],
+                "Y",
+                vec![attr("reverse", 1), attr("exclusive", 1)],
+            ),
+            node("Trilu", &["Y", "k"], "Z", vec![attr("upper", 0)]),
+            value(12, "Z", 7, &shape),
+        ],
+        14,
+    );
+    let model = import_typed(&raw, &tg::Limits::default()).unwrap();
+    let mut session = TypedOnnxSession::new(
+        import_typed(&raw, &tg::Limits::default()).unwrap(),
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let a = vec![9_007_199_254_740_993, 2, 3, -4, 5, 6];
+    let mut cases = 0;
+    for axis in [-2, -1, 0, 1] {
+        for k in [i64::MIN, -1, 0, 1, i64::MAX] {
+            let feed = BTreeMap::from([
+                (
+                    "X".into(),
+                    tg::Literal {
+                        shape: vec![2, 3],
+                        data: tg::Data::I64(a.clone()),
+                    },
+                ),
+                (
+                    "axis".into(),
+                    tg::Literal {
+                        shape: vec![],
+                        data: tg::Data::I64(vec![axis]),
+                    },
+                ),
+                (
+                    "k".into(),
+                    tg::Literal {
+                        shape: vec![],
+                        data: tg::Data::I64(vec![k]),
+                    },
+                ),
+            ]);
+            let cpu = session.run(&feed).unwrap();
+            let out = model
+                .run_vulkan_graph(&feed, &BTreeMap::new(), &gpu, 1 << 20)
+                .unwrap();
+            assert!(!out.fallback_used);
+            assert_eq!(out.stats.dispatches, 2);
+            assert_eq!(
+                serde_json::to_value(&cpu.outputs).unwrap(),
+                serde_json::to_value(&out.outputs).unwrap()
+            );
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 20);
+}

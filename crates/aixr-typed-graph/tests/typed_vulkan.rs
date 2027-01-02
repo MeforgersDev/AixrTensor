@@ -290,3 +290,29 @@ fn actual_typed_vulkan_cli_json_and_explicit_software_selection() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "requires real Vulkan ICD"]
+fn dynamic_scan_then_triangle_strict_vulkan_matches_native_cpu() {
+    let gpu = backend();
+    let g = graph(json!({
+      "version":1,"inputs":[{"id":"x","shape":[2,2,3],"dtype":"i64"},
+        {"id":"axis","shape":[],"dtype":"i32"},{"id":"k","shape":[],"dtype":"i64"}],
+      "nodes":[{"id":"scan","inputs":["x","axis"],"op":{"kind":"cumulative_sum","leading_axes":1,"exclusive":true,"reverse":true,"overflow":"checked"}},
+        {"id":"out","inputs":["scan","k"],"op":{"kind":"triangular","upper":true}}],
+      "outputs":["out"]
+    }));
+    for axis in [-2, -1, 0, 1] {
+        let external = inputs(json!({
+           "x":{"shape":[2,2,3],"data":{"dtype":"i64","values":[1,2,3,4,5,6,7,8,9,10,11,12]}},
+           "axis":{"shape":[],"data":{"dtype":"i32","values":[axis]}},
+           "k":{"shape":[],"data":{"dtype":"i64","values":[-1]}}
+        }));
+        let cpu = execute(&g, &external, &Limits::default()).unwrap();
+        let dev = execute_vulkan(&g, &external, &Limits::default(), &gpu, 65536).unwrap();
+        assert_eq!(
+            serde_json::to_value(cpu.outputs).unwrap(),
+            serde_json::to_value(dev.outputs).unwrap()
+        );
+    }
+}

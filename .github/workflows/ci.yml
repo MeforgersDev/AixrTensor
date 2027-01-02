@@ -20,7 +20,19 @@ jobs:
       - name: Toolchain
         run: rustup show
       - name: Formatting
-        run: cargo fmt --all -- --check
+        shell: pwsh
+        # cargo fmt --all passes every target path in a single invocation,
+        # which can exceed the Windows process command-line length limit.
+        # Check every member separately without reducing coverage.
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($pkg in $metadata.packages) {
+            if ($metadata.workspace_members -contains $pkg.id) {
+              cargo fmt --manifest-path $pkg.manifest_path -- --check
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
       - name: CPU conformance
         run: cargo test --locked
       - name: Lint
@@ -133,6 +145,8 @@ jobs:
         run: cargo test --locked -p aixr-vulkan --test vulkan_elementwise --test vulkan_spatial --test vulkan_affine --test vulkan_staging_pool -- --ignored --test-threads=1 --nocapture
       - name: Native Vulkan staging pool lifetime
         run: cargo test --locked -p aixr-vulkan --lib staging_pool_lifetime_tests -- --ignored --test-threads=1 --nocapture
+      - name: Actual native ONNX dynamic scan and mask
+        run: cargo test --locked -p aixr-onnx --features vulkan-coverage --test typed_dynamic native_vulkan_cumsum_trilu_dynamic_onnx_graph -- --ignored --nocapture
       - name: Native Vulkan device allocation reuse and lifetime
         run: |
           cargo test --locked -p aixr-vulkan --test vulkan_device_pool -- --ignored --test-threads=1 --nocapture
@@ -142,7 +156,7 @@ jobs:
           cargo test --locked -p aixr-vulkan --test vulkan_suballocation -- --ignored --test-threads=1 --nocapture
           cargo test --locked -p aixr-vulkan --lib suballocation::tests::actual_native_binding_alignment_and_lease_pressure -- --ignored --test-threads=1 --nocapture
       - name: Native typed integer and Boolean Vulkan words
-        run: cargo test --locked -p aixr-vulkan --test vulkan_typed_words --test vulkan_typed_suballocation --test vulkan_typed_reductions --test vulkan_async --test vulkan_mapped_staging --test vulkan_pressure --test vulkan_signed_fence --test vulkan_typed_storage --test vulkan_parallel_integer --test vulkan_sparse_native --test vulkan_adaptive_suballocation --test vulkan_resources_relocation --test vulkan_native_external --test vulkan_ggml_packed -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked -p aixr-vulkan --test vulkan_typed_words --test typed_conditional --test vulkan_typed_suballocation --test vulkan_typed_reductions --test vulkan_async --test vulkan_mapped_staging --test vulkan_pressure --test vulkan_signed_fence --test vulkan_typed_storage --test vulkan_parallel_integer --test vulkan_sparse_native --test vulkan_adaptive_suballocation --test vulkan_resources_relocation --test vulkan_native_external --test vulkan_ggml_packed -- --ignored --test-threads=1 --nocapture
       - name: Strict typed Vulkan graph native execution
         env:
           AIXR_VULKAN_TEST_DEVICE: "0"

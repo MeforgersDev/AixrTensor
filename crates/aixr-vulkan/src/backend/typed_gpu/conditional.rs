@@ -159,3 +159,189 @@ impl VulkanBackend {
         self.dispatch_typed_extra(a, b, Some(a), a.dtype, p, false)
     }
 }
+
+impl VulkanBackend {
+    pub fn validate_typed_triangular(
+        &self,
+        shape: &[usize],
+        diagonal_shape: &[usize],
+        diagonal_dtype: TypedDType,
+        dtype: TypedDType,
+    ) -> Result<Vec<usize>> {
+        if shape.len() < 2 || !diagonal_shape.is_empty() || diagonal_dtype != TypedDType::I64 {
+            return Err(Error::InvalidShape(
+                "triangular mask requires rank >= 2 and scalar I64 diagonal".into(),
+            ));
+        }
+        self.validate_typed_shape_dtype(diagonal_shape, diagonal_dtype)?;
+        self.validate_conditional_output(shape, dtype)?;
+        memory::f32_buffer_bytes(8, self.info().max_storage_buffer_range)?;
+        Ok(shape.to_vec())
+    }
+
+    /// Real device-side mask using exact bits and a resident signed diagonal.
+    pub fn typed_triangular(
+        &self,
+        input: &GpuTypedTensor,
+        diagonal: &GpuTypedTensor,
+        upper: bool,
+    ) -> Result<GpuTypedTensor> {
+        self.typed_check(input)?;
+        self.typed_check(diagonal)?;
+        let shape = self.validate_typed_triangular(
+            input.shape(),
+            diagonal.shape(),
+            diagonal.dtype,
+            input.dtype,
+        )?;
+        let elements = self.validate_typed_shape_dtype(&shape, input.dtype)?;
+        let rank = shape.len();
+        let p = WordPlan {
+            kernel: Kernel::TypedConditional,
+            params: vec![
+                elements as u32,
+                2,
+                0,
+                input.dtype as u32,
+                rank as u32,
+                shape[rank - 2] as u32,
+                shape[rank - 1] as u32,
+                u32::from(upper),
+            ],
+            shape,
+            elements,
+            groups: [groups_for(elements as u32, 64), 1, 1],
+        };
+        self.dispatch_typed_extra(input, diagonal, Some(input), input.dtype, p, false)
+    }
+
+    /// Dynamic-axis scan admission. Empty tensors use a one-word device
+    /// validation dispatch. Cap individual lanes to bound invocation time.
+    pub fn validate_typed_cumulative_sum(
+        &self,
+        shape: &[usize],
+        axis_shape: &[usize],
+        axis_dtype: TypedDType,
+        dtype: TypedDType,
+        leading_axes: usize,
+    ) -> Result<Vec<usize>> {
+        if leading_axes >= shape.len()
+            || !(axis_shape.is_empty() || axis_shape == [1])
+            || !matches!(axis_dtype, TypedDType::I32 | TypedDType::I64)
+            || dtype == TypedDType::Bool
+        {
+            return Err(Error::Unsupported(
+                "unsupported typed Vulkan scan profile".into(),
+            ));
+        }
+        self.validate_typed_shape_dtype(axis_shape, axis_dtype)?;
+        let n = if dtype == TypedDType::F64 {
+            if !self.info().shader_float64 {
+                return Err(Error::Unsupported(
+                    "native F64 scan requires shaderFloat64".into(),
+                ));
+            }
+            Kernel::TypedF64.check_descriptor_limits(&self.ctx)?;
+            self.validate_typed_shape_dtype(shape, dtype)?
+        } else {
+            self.validate_conditional_output(shape, dtype)?
+        };
+        if n == 0 {
+            self.validate_conditional_output(&[], TypedDType::I32)?;
+        }
+        if let Some(&extent) = shape[leading_axes..]
+            .iter()
+            .max()
+            .filter(|&&s| n != 0 && s > 65536)
+        {
+            return Err(Error::Limit {
+                name: "typed Vulkan scan lane",
+                requested: extent as u64,
+                maximum: 65536,
+            });
+        }
+        memory::f32_buffer_bytes(8 + 2 * shape.len(), self.info().max_storage_buffer_range)?;
+        Ok(shape.to_vec())
+    }
+
+    /// Sequential scan per independent axis lane, with device-local dynamic
+    /// axis/overflow validation. No tensor transfer occurs during execution.
+    pub fn typed_cumulative_sum(
+        &self,
+        input: &GpuTypedTensor,
+        axis: &GpuTypedTensor,
+        leading_axes: usize,
+        exclusive: bool,
+        reverse: bool,
+        overflow: TypedOverflow,
+    ) -> Result<GpuTypedTensor> {
+        self.typed_check(input)?;
+        self.typed_check(axis)?;
+        let shape = self.validate_typed_cumulative_sum(
+            input.shape(),
+            axis.shape(),
+            axis.dtype,
+            input.dtype,
+            leading_axes,
+        )?;
+        let (elements, stride) = strides(&shape)?;
+        if elements == 0 {
+            let check = WordPlan {
+                kernel: Kernel::TypedConditional,
+                shape: vec![],
+                elements: 1,
+                params: vec![
+                    1,
+                    4,
+                    0,
+                    TypedDType::I32 as u32,
+                    shape.len() as u32,
+                    leading_axes as u32,
+                    axis.dtype as u32,
+                ],
+                groups: [1, 1, 1],
+            };
+            self.dispatch_typed_extra(axis, axis, Some(axis), TypedDType::I32, check, true)?;
+            return self.typed_reshape(input, &shape);
+        }
+        let f64_scan = input.dtype == TypedDType::F64;
+        let mut params = vec![
+            elements as u32,
+            if f64_scan { 31 } else { 3 },
+            overflow as u32,
+            input.dtype as u32,
+            shape.len() as u32,
+            leading_axes as u32,
+            axis.dtype as u32,
+            u32::from(exclusive) | u32::from(reverse) << 1,
+        ];
+        for (&d, &s) in shape.iter().zip(&stride) {
+            params.extend([d as u32, s]);
+        }
+        let max_lanes = elements
+            / shape[leading_axes..]
+                .iter()
+                .copied()
+                .min()
+                .ok_or(Error::Overflow)?;
+        let p = WordPlan {
+            kernel: if f64_scan {
+                Kernel::TypedF64
+            } else {
+                Kernel::TypedConditional
+            },
+            shape,
+            elements,
+            params,
+            groups: [groups_for(max_lanes as u32, 64), 1, 1],
+        };
+        self.dispatch_typed_extra(
+            input,
+            axis,
+            if f64_scan { None } else { Some(input) },
+            input.dtype,
+            p,
+            true,
+        )
+    }
+}

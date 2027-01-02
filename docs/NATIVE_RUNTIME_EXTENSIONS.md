@@ -529,9 +529,15 @@ directions. Exclusive checked scans do not evaluate an unused final sum.
 The typed graph and ONNX importer admit dynamic scalar `CumSum` axes
 (I32/I64, including negative axes) and `Trilu` I64 diagonal offsets
 (opset 14+, default upper/main diagonal). The data shape remains unchanged;
-dynamic scalar values do not require a new compiled plan. Device capability
-admission rejects these two operators on strict Vulkan until native device
-kernels are available. Explicit CPU placement can execute them using the
-same native operations. Graph vmap supports shared scalar axes and
+dynamic scalar values do not require a new compiled plan. Strict Vulkan
+executes both operators through native device shaders. Triangular
+masking preserves packed integer and IEEE payload bits. Cumulative sums use
+a sequential recurrence per independent axis lane, with the scalar axis
+consumed on-device and a four-byte validation status readback. Integer
+overflow policies are explicit; floating arithmetic uses native F32/F64,
+with F64 requiring shaderFloat64. Empty scans still validate the axis on-device
+using one scratch word. Nonempty scan lanes are bounded to 65,536 elements;
+unsupported profiles reject before upload. Graph vmap supports shared scalar
+axes and
 diagonal offsets, preserving all leading mapped dimensions and rejecting
 per-lane scalar parameters. No implicit device fallback is introduced.
