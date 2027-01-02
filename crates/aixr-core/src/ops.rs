@@ -152,7 +152,10 @@ macro_rules! native_float {
                 k: usize,
                 n: usize,
             ) -> Result<()> {
-                if matmul_panels::use_packed(m, k, n) {
+                // The final single-thread comparison found packing overhead
+                // dominates short dense panels; keep the register kernel
+                // for fewer than 24 rows. Strided views retain their own route.
+                if m >= 24 && matmul_panels::use_packed(m, k, n) {
                     return matmul_panels::$kernel(
                         matmul_panels::MatrixView::dense(a, m, k)?,
                         matmul_panels::MatrixView::dense(b, k, n)?,
