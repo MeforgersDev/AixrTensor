@@ -253,6 +253,10 @@ pub enum Op {
     Triangular {
         upper: bool,
     },
+    OneHot {
+        depth: usize,
+        axis: usize,
+    },
     FloatReduce {
         op: FloatReduce,
         axis: Option<usize>,

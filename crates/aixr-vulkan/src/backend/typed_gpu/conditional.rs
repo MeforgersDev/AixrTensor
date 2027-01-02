@@ -345,3 +345,71 @@ impl VulkanBackend {
         )
     }
 }
+
+impl VulkanBackend {
+    /// Shape-only one-hot admission. Payload and indices remain resident.
+    pub fn validate_typed_one_hot(
+        &self,
+        indices_shape: &[usize],
+        indices_dtype: TypedDType,
+        values_shape: &[usize],
+        values_dtype: TypedDType,
+        depth: usize,
+        axis: usize,
+    ) -> Result<Vec<usize>> {
+        if !matches!(
+            indices_dtype,
+            TypedDType::I32 | TypedDType::I64 | TypedDType::U8
+        ) || values_shape != [2]
+        {
+            return Err(Error::Unsupported(
+                "one-hot requires integer indices and [off,on] values".into(),
+            ));
+        }
+        self.validate_typed_shape_dtype(indices_shape, indices_dtype)?;
+        self.validate_typed_shape_dtype(values_shape, values_dtype)?;
+        let shape = aixr_core::ops::one_hot_shape(indices_shape, depth, axis)
+            .map_err(|e| Error::InvalidShape(e.to_string()))?;
+        self.validate_conditional_output(&shape, values_dtype)?;
+        memory::f32_buffer_bytes(7, self.info().max_storage_buffer_range)?;
+        Ok(shape)
+    }
+
+    /// Device categorical encoding, all-out-of-range indices become off
+    /// values. The payload is selected bitwise, never cast or multiplied.
+    pub fn typed_one_hot(
+        &self,
+        indices: &GpuTypedTensor,
+        values: &GpuTypedTensor,
+        depth: usize,
+        axis: usize,
+    ) -> Result<GpuTypedTensor> {
+        self.typed_check(indices)?;
+        self.typed_check(values)?;
+        let shape = self.validate_typed_one_hot(
+            indices.shape(),
+            indices.dtype,
+            values.shape(),
+            values.dtype,
+            depth,
+            axis,
+        )?;
+        let (elements, stride) = strides(&shape)?;
+        let plan = WordPlan {
+            kernel: Kernel::TypedConditional,
+            params: vec![
+                elements as u32,
+                5,
+                indices.dtype as u32,
+                values.dtype as u32,
+                shape.len() as u32,
+                depth as u32,
+                stride[axis],
+            ],
+            shape,
+            elements,
+            groups: [groups_for(elements as u32, 64), 1, 1],
+        };
+        self.dispatch_typed_extra(indices, values, Some(indices), values.dtype, plan, false)
+    }
+}

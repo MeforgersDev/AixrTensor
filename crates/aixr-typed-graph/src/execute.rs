@@ -426,6 +426,7 @@ fn dispatch(op: &Op, args: &[&Value]) -> Result<Value> {
             overflow,
         } => scans::cumulative_sum(a, args[1], leading_axes, exclusive, reverse, overflow)?,
         Triangular { upper } => scans::triangular(a, args[1], upper)?,
+        OneHot { depth, axis } => scans::one_hot(a, args[1], depth, axis)?,
         FloatBinary { op } => {
             let (a, b) = (floats(a)?, floats(args[1])?);
             Value::Float(match op {

@@ -46,7 +46,8 @@ fn effect(op: &tg::Op) -> Effect {
         | Concat { .. }
         | Stack { .. }
         | Select
-        | Triangular { .. } => Effect::Materialize,
+        | Triangular { .. }
+        | OneHot { .. } => Effect::Materialize,
         Gather { .. }
         | GatherAxis { .. }
         | GatherNd { .. }

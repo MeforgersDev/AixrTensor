@@ -541,3 +541,24 @@ unsupported profiles reject before upload. Graph vmap supports shared scalar
 axes and
 diagonal offsets, preserving all leading mapped dimensions and rejecting
 per-lane scalar parameters. No implicit device fallback is introduced.
+
+## Native categorical encoding
+
+One-hot encoding is available as the bounded `aixr_core::ops::one_hot` /
+`one_hot_values` API, as a typed integer/Boolean payload operation, and as
+`Op::OneHot` in typed graphs. The inserted class axis may be at any output
+position; a scalar index, empty index tensor, negative index within the
+class range, and an arbitrary out-of-range index have defined semantics.
+Values are copied from the two-element [off, on] payload without conversion.
+The positive depth and allocation size are checked before allocating.
+Mapped graphs support a shared payload with the class axis shifted past
+the leading mapped dimension.
+
+ONNX OneHot accepts I32/I64/U8 index tensors and scalar or one-element I32/I64
+depth (including an external runtime depth). The depth participates in the
+shape-plan key; a stale shape-only specialization cannot be exported from a
+value-dependent model. Supported payloads are F32/F64, I32/I64, U8 and Bool.
+Other ONNX numeric index/depth types and string/complex payloads are not
+admitted by this profile. Strict Vulkan runs one native dispatch with
+resident indices and payload, bounded address geometry, and exact payload
+bit selection; there is no CPU mask or host tensor readback.

@@ -263,6 +263,7 @@ pub fn validate_vulkan(
                 | Op::Compare { .. }
                 | Op::Select
                 | Op::Triangular { .. }
+                | Op::OneHot { .. }
                 | Op::CumulativeSum { .. }
                 | Op::Concat { .. }
                 | Op::Stack { .. }
@@ -395,6 +396,17 @@ pub fn validate_vulkan(
                     &input.shape,
                     &rhs.shape,
                     dtype(input.dtype)?,
+                ))?)
+            }
+            Op::OneHot { depth, axis } => {
+                let payload = &g.values[&node.inputs[1]];
+                Some(vk(gpu.validate_typed_one_hot(
+                    &input.shape,
+                    dtype(input.dtype)?,
+                    &payload.shape,
+                    dtype(payload.dtype)?,
+                    *depth,
+                    *axis,
                 ))?)
             }
             Op::Triangular { .. } => {
@@ -826,6 +838,7 @@ pub(crate) fn dispatch(
             a,
         ),
         Op::Triangular { upper } => gpu.typed_triangular(a, args[1], upper),
+        Op::OneHot { depth, axis } => gpu.typed_one_hot(a, args[1], depth, axis),
         Op::CumulativeSum {
             leading_axes,
             exclusive,

@@ -122,6 +122,17 @@ void main(){
     if(op==3u){scan_lane(i,dt,rank);return;}
     // Empty tensors still require validating the resident scalar axis.
     // This one-word scratch output is not part of the returned tensor.
+    if(op==5u){
+        uint depth=p.words[5],inner=p.words[6],ixdt=p.words[2];
+        uint cls=(i/inner)%depth,at=(i/(depth*inner))*inner+i%inner;
+        uvec2 ix=read_x(at,ixdt);
+        if(ixdt==0u)ix.y=(ix.x&SIGN)!=0u?0xffffffffu:0u;
+        // Each valid class has exactly two signed index representations;
+        // all out-of-range values select the off payload without arithmetic
+        // on that payload, including full-range I64 and IEEE bit patterns.
+        bool on=all(equal(ix,uvec2(cls,0u)))||all(equal(ix,uvec2(cls-depth,0xffffffffu)));
+        store_value(i,read_y(on?1u:0u,dt),dt);return;
+    }
     if(op==4u){
         int axis=int(y.words[0]),suffix=int(rank-p.words[5]);
         bool valid=true;

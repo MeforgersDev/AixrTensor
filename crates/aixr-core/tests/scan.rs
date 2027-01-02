@@ -56,3 +56,52 @@ fn triangle_retains_raw_float_lanes() {
         vec![0.; 6]
     );
 }
+
+#[test]
+fn bounded_one_hot_payload_and_geometry() {
+    let indices = [-3, -1, 0, 2, 3, i64::MIN];
+    let payload = Tensor::from_f32(vec![f32::from_bits(0x7fc12345), -0.0], &[2]).unwrap();
+    for axis in 0..=2 {
+        let result = ops::one_hot(&indices, &[2, 3], 3, axis, &payload, 18).unwrap();
+        let mut shape = vec![2, 3];
+        shape.insert(axis, 3);
+        assert_eq!(result.shape(), shape);
+        let want: Vec<u32> = (0..18)
+            .map(|flat| {
+                let c = [
+                    flat / (shape[1] * shape[2]),
+                    (flat / shape[2]) % shape[1],
+                    flat % shape[2],
+                ];
+                let ix: Vec<_> = c
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| (i != axis).then_some(v))
+                    .collect();
+                let label = indices[ix[0] * 3 + ix[1]];
+                if label == c[axis] as i64 || label == c[axis] as i64 - 3 {
+                    0x80000000
+                } else {
+                    0x7fc12345
+                }
+            })
+            .collect();
+        assert_eq!(
+            result
+                .to_vec_f32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            want
+        );
+    }
+    assert!(ops::one_hot(&indices, &[2, 3], 3, 2, &payload, 17).is_err());
+    assert!(ops::one_hot(&[], &[0], 100, 0, &payload, 99).is_err());
+    let (empty, s) = ops::one_hot_values(&[], &[2, 0], 3, 1, 0, 1, 3).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(s, vec![2, 3, 0]);
+    let (scalar, s) = ops::one_hot_values(&[-1], &[], 3, 0, false, true, 3).unwrap();
+    assert_eq!(scalar, vec![false, false, true]);
+    assert_eq!(s, vec![3]);
+}

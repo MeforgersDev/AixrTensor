@@ -78,7 +78,7 @@ Use `--allow-software-vulkan` only when intentionally testing a software adapter
 
 | Area | Implemented native functionality |
 | :--- | :--- |
-| **Tensor foundations** | Checked shapes, strides, logical views, broadcast, explicit dtypes, indexing, arithmetic, reductions, cumulative scans, triangular masks and layout transformations |
+| **Tensor foundations** | Checked shapes, strides, logical views, broadcast, explicit dtypes, indexing, arithmetic, reductions, cumulative scans, triangular masks, categorical one-hot encoding and layout transformations |
 | **CPU compute** | Blocked products, selected SIMD kernels, sparse CSR/BSR, convolution, pooling, attention, FFT, LU, Cholesky, QR, SVD, symmetric and batched eigendecomposition, spectral square roots and pseudoinverse |
 | **Accelerator compute** | Vulkan resident buffers, tiled matrix products, selected typed kernels, reductions, attention, TopK, bounded allocations, explicit staging and synchronization |
 | **Compiler and graphs** | Typed SSA graphs, shape specialization, constant folding, common-subexpression elimination, liveness planning, bounded pointwise fusion and control regions |

@@ -69,3 +69,22 @@ pub(super) fn triangular(input: &Value, k: &Value, upper: bool) -> Result<Value>
         Value::Bool(t) => Value::Bool(t.triangular(k, upper, false)?),
     })
 }
+
+pub(super) fn one_hot(indices: &Value, values: &Value, depth: usize, axis: usize) -> Result<Value> {
+    let idx: Vec<i64> = match indices {
+        Value::I32(t) => t.to_vec()?.into_iter().map(i64::from).collect(),
+        Value::I64(t) => t.to_vec()?,
+        Value::U8(t) => t.to_vec()?.into_iter().map(i64::from).collect(),
+        _ => return Err(mismatch()),
+    };
+    // The static graph admission already bounded both depth and output.
+    let s = indices.shape();
+    let limit = usize::MAX;
+    Ok(match values {
+        Value::Float(t) => Value::Float(aixr_core::ops::one_hot(&idx, s, depth, axis, t, limit)?),
+        Value::I32(t) => Value::I32(t.one_hot(&idx, s, depth, axis, limit)?),
+        Value::I64(t) => Value::I64(t.one_hot(&idx, s, depth, axis, limit)?),
+        Value::U8(t) => Value::U8(t.one_hot(&idx, s, depth, axis, limit)?),
+        Value::Bool(t) => Value::Bool(t.one_hot(&idx, s, depth, axis, limit)?),
+    })
+}

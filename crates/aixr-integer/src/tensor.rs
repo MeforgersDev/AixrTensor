@@ -19,6 +19,24 @@ pub struct TypedTensor<T: Element> {
     pub(crate) layout: Layout,
 }
 impl<T: Element> TypedTensor<T> {
+    /// Encode explicit integer indices with this [off,on] payload.
+    pub fn one_hot(
+        &self,
+        indices: &[i64],
+        shape: &[usize],
+        depth: usize,
+        axis: usize,
+        max_elements: usize,
+    ) -> Result<Self> {
+        if self.shape() != [2] {
+            return Err(shape_err("one-hot values require [off,on]"));
+        }
+        let v = self.to_vec()?;
+        let (out, s) =
+            aixr_core::ops::one_hot_values(indices, shape, depth, axis, v[0], v[1], max_elements)?;
+        Self::from_vec(out, &s)
+    }
+
     /// Retain the requested triangle in each trailing matrix and assign the
     /// explicit fill value to excluded positions. No dtype conversion occurs.
     pub fn triangular(&self, diagonal: i64, upper: bool, fill: T) -> Result<Self> {

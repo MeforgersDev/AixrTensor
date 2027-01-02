@@ -371,6 +371,21 @@ pub fn lower_with_invariants(
                         vec![args[0].clone(), n.inputs[1].clone()],
                     )?
                 }
+                OneHot { depth, axis } => {
+                    if !shared.contains(&n.inputs[1]) {
+                        return Err(bad(format!(
+                            "vmap node {} requires shared one-hot values",
+                            n.id
+                        )));
+                    }
+                    builder.emit(
+                        OneHot {
+                            depth: *depth,
+                            axis: axis + 1,
+                        },
+                        vec![args[0].clone(), n.inputs[1].clone()],
+                    )?
+                }
                 Triangular { .. } => {
                     if !shared.contains(&n.inputs[1]) {
                         return Err(bad(format!(

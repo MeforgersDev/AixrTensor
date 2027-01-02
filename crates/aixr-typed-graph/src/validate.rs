@@ -110,7 +110,8 @@ fn arity(op: &Op) -> usize {
         | GatherAxis { .. }
         | GatherNd { .. }
         | CumulativeSum { .. }
-        | Triangular { .. } => 2,
+        | Triangular { .. }
+        | OneHot { .. } => 2,
         Select
         | QuantizeLinearU8 { .. }
         | DequantizeLinearU8 { .. }
@@ -194,6 +195,19 @@ fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
                 return Err(bad("cumulative sum data or scalar axis contract"));
             }
             (a.shape.clone(), dt)
+        }
+        OneHot { depth, axis } => {
+            let payload = args[1];
+            if !matches!(dt, DType::I32 | DType::I64 | DType::U8)
+                || payload.shape != [2]
+                || *depth > l.max_elements
+            {
+                return Err(bad("one-hot index dtype, values shape or depth limit"));
+            }
+            (
+                aixr_core::ops::one_hot_shape(&a.shape, *depth, *axis)?,
+                payload.dtype,
+            )
         }
         Triangular { .. } => {
             let k = args[1];

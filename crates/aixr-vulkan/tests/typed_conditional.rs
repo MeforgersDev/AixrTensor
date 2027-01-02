@@ -300,3 +300,84 @@ fn dynamic_triangular_and_prefix_scan_resident_arithmetic() {
         .is_err());
     println!("{checked} exact independent resident mask/scan values");
 }
+
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn resident_one_hot_all_axes_and_raw_payload() {
+    let g = backend();
+    let idx = [i64::MIN, -4, -3, -1, 0, 2, 3, i64::MAX, -2, 1, 0, 2];
+    let input = g.upload_typed(H::I64(&idx), &[3, 4]).unwrap();
+    let payload = g
+        .upload_typed(H::F32Bits(&[0x7fc12345, 0x80000000]), &[2])
+        .unwrap();
+    let mut checks = 0;
+    for axis in 0..=2 {
+        for depth in [1, 3, 7] {
+            let before = g.stats();
+            let out = g.typed_one_hot(&input, &payload, depth, axis).unwrap();
+            let after = g.stats();
+            assert_eq!(after.dispatches - before.dispatches, 1);
+            assert_eq!(after.download_bytes, before.download_bytes);
+            assert_eq!(after.tensor_upload_bytes, before.tensor_upload_bytes);
+            let mut shape = vec![3, 4];
+            shape.insert(axis, depth);
+            assert_eq!(out.shape(), shape);
+            let expect: Vec<_> = (0..12 * depth)
+                .map(|i| {
+                    let c = [
+                        i / (shape[1] * shape[2]),
+                        i / shape[2] % shape[1],
+                        i % shape[2],
+                    ];
+                    let ix: Vec<_> = c
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(j, v)| (j != axis).then_some(v))
+                        .collect();
+                    let label = idx[ix[0] * 4 + ix[1]];
+                    if label == c[axis] as i64 || label == c[axis] as i64 - depth as i64 {
+                        0x80000000
+                    } else {
+                        0x7fc12345
+                    }
+                })
+                .collect();
+            assert_eq!(g.download_typed(&out).unwrap(), V::F32Bits(expect));
+            checks += 12 * depth;
+        }
+    }
+    let i32x = g
+        .upload_typed(H::I32(&[-3, -1, 2, i32::MIN]), &[4])
+        .unwrap();
+    let payload = g.upload_typed(H::Bool(&[false, true]), &[2]).unwrap();
+    let out = g.typed_one_hot(&i32x, &payload, 3, 1).unwrap();
+    assert_eq!(
+        g.download_typed(&out).unwrap(),
+        V::Bool(vec![
+            true, false, false, false, false, true, false, false, true, false, false, false
+        ])
+    );
+    let u8x = g.upload_typed(H::U8(&[0, 2, 255]), &[3]).unwrap();
+    let values = g.upload_typed(H::I64(&[i64::MIN, i64::MAX]), &[2]).unwrap();
+    let out = g.typed_one_hot(&u8x, &values, 3, 1).unwrap();
+    assert_eq!(
+        g.download_typed(&out).unwrap(),
+        V::I64(vec![
+            i64::MAX,
+            i64::MIN,
+            i64::MIN,
+            i64::MIN,
+            i64::MIN,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN,
+            i64::MIN
+        ])
+    );
+    let empty = g.upload_typed(H::I32(&[]), &[0, 2]).unwrap();
+    let out = g.typed_one_hot(&empty, &values, 3, 0).unwrap();
+    assert_eq!(out.shape(), &[3, 0, 2]);
+    assert_eq!(g.download_typed(&out).unwrap(), V::I64(vec![]));
+    assert!(g.typed_one_hot(&input, &values, 0, 0).is_err());
+    println!("{checks} native one-hot bit-exact independent output values");
+}

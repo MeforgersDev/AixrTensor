@@ -1160,3 +1160,41 @@ fn shared_dynamic_scan_axis_and_triangular_mask_preserve_batch_dimension() {
     }
     assert!(tg::execute_binary(&plan.graph, &make(-3), &tg::Limits::default()).is_err());
 }
+
+#[test]
+fn mapped_one_hot_preserves_leading_batch_and_shared_payload() {
+    let g = tg::Graph {
+        version: 1,
+        inputs: vec![
+            input("x", &[2], tg::DType::I64),
+            input("values", &[2], tg::DType::I64),
+        ],
+        nodes: vec![node(
+            "y",
+            &["x", "values"],
+            tg::Op::OneHot { depth: 3, axis: 0 },
+        )],
+        outputs: vec!["y".into()],
+    };
+    let spec = VmapSpec {
+        batch: 2,
+        input_axes: BTreeMap::from([("x".into(), Some(0)), ("values".into(), None)]),
+        output_axes: BTreeMap::from([("y".into(), 0)]),
+    };
+    let plan = lower(&g, &spec, &tg::Limits::default()).unwrap();
+    let f = BTreeMap::from([
+        ("x".into(), i64lit(&[2, 2], &[0, -1, 1, 9])),
+        ("values".into(), i64lit(&[2], &[-5, 7])),
+    ]);
+    let got = tg::execute_binary(&plan.graph, &f, &tg::Limits::default()).unwrap();
+    let out = &got[&plan.outputs["y"]];
+    assert_eq!(out.shape, vec![2, 3, 2]);
+    let expected = [7i64, -5, -5, -5, -5, 7, -5, -5, 7, -5, -5, -5];
+    assert_eq!(
+        out.bytes,
+        expected
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+}

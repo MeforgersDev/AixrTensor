@@ -7233,3 +7233,178 @@ fn native_vulkan_cumsum_trilu_dynamic_onnx_graph() {
     }
     assert_eq!(cases, 20);
 }
+
+fn one_hot_fixture(axis: i64, scalar_depth: bool, depth_type: i64) -> Vec<u8> {
+    let mut out = vec![D::N(2), D::N(3)];
+    out.insert(axis.rem_euclid(3) as usize, D::Any);
+    w22_model(
+        vec![
+            value(11, "indices", 7, &[D::N(2), D::N(3)]),
+            value(
+                11,
+                "depth",
+                depth_type,
+                if scalar_depth { &[] } else { &[D::N(1)] },
+            ),
+            value(11, "values", 7, &[D::N(2)]),
+            node(
+                "OneHot",
+                &["indices", "depth", "values"],
+                "Y",
+                vec![attr("axis", axis)],
+            ),
+            value(12, "Y", 7, &out),
+        ],
+        13,
+    )
+}
+fn one_hot_feed(depth: i64, scalar: bool, depth_type: i64) -> tg::TensorSet {
+    BTreeMap::from([
+        (
+            "indices".into(),
+            tg::Literal {
+                shape: vec![2, 3],
+                data: tg::Data::I64(vec![i64::MIN, -1, 0, 2, 3, i64::MAX]),
+            },
+        ),
+        (
+            "depth".into(),
+            tg::Literal {
+                shape: if scalar { vec![] } else { vec![1] },
+                data: if depth_type == 6 {
+                    tg::Data::I32(vec![depth as i32])
+                } else {
+                    tg::Data::I64(vec![depth])
+                },
+            },
+        ),
+        (
+            "values".into(),
+            tg::Literal {
+                shape: vec![2],
+                data: tg::Data::I64(vec![i64::MIN + 1, i64::MAX]),
+            },
+        ),
+    ])
+}
+#[test]
+fn one_hot_dynamic_scalar_and_vector_depth_specialization() {
+    let l = tg::Limits::default();
+    let labels = [i64::MIN, -1, 0, 2, 3, i64::MAX];
+    for axis in [-3, -2, -1, 0, 1, 2] {
+        for (scalar, dt) in [(true, 6), (false, 7)] {
+            let raw = one_hot_fixture(axis, scalar, dt);
+            let model = import_typed(&raw, &l).unwrap();
+            let mut session =
+                TypedOnnxSession::new(model, Default::default(), Default::default()).unwrap();
+            for depth in [1, 3, 5, 1] {
+                let out = session.run(&one_hot_feed(depth, scalar, dt)).unwrap();
+                let axis = axis.rem_euclid(3) as usize;
+                let mut s = vec![2, 3];
+                s.insert(axis, depth as usize);
+                let expected: Vec<_> = (0..6 * depth as usize)
+                    .map(|i| {
+                        let c = [i / (s[1] * s[2]), i / s[2] % s[1], i % s[2]];
+                        let ix: Vec<_> = c
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(j, v)| (j != axis).then_some(v))
+                            .collect();
+                        let label = labels[ix[0] * 3 + ix[1]];
+                        if label == c[axis] as i64 || label == c[axis] as i64 - depth {
+                            i64::MAX
+                        } else {
+                            i64::MIN + 1
+                        }
+                    })
+                    .collect();
+                assert_eq!(out.outputs["Y"].shape, s);
+                match &out.outputs["Y"].data {
+                    tg::Data::I64(v) => assert_eq!(v, &expected),
+                    _ => panic!(),
+                }
+            }
+            assert_eq!(session.stats().resident_plans, 3);
+            assert!(session.run(&one_hot_feed(0, scalar, dt)).is_err());
+            assert!(session.run(&one_hot_feed(-1, scalar, dt)).is_err());
+        }
+    }
+}
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn native_vulkan_one_hot_dynamic_depth_graph() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let d = enumerate_devices().unwrap().remove(0);
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        assert_eq!(gpu.info().kind, AdapterKind::SoftwareCpu);
+    }
+    for axis in [-3, -2, -1, 0, 1, 2] {
+        let raw = one_hot_fixture(axis, true, 7);
+        let model = import_typed(&raw, &tg::Limits::default()).unwrap();
+        let mut cpu = TypedOnnxSession::new(
+            import_typed(&raw, &tg::Limits::default()).unwrap(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        for depth in [1, 3, 7] {
+            let f = one_hot_feed(depth, true, 7);
+            let result = model
+                .run_vulkan_graph(&f, &BTreeMap::new(), &gpu, 1 << 20)
+                .unwrap();
+            let expect = cpu.run(&f).unwrap();
+            assert!(!result.fallback_used);
+            assert_eq!(result.stats.dispatches, 1);
+            assert_eq!(
+                serde_json::to_value(result.outputs).unwrap(),
+                serde_json::to_value(expect.outputs).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires official ONNX Runtime 1.22 artifact adapter"]
+fn actual_ort_one_hot_same_input_integer_profile() {
+    let driver = std::env::var("AIXR_TYPED_DYNAMIC_ORT").expect("set official ORT adapter");
+    let mut total = 0;
+    for axis in [-3, -2, -1, 0, 1, 2] {
+        for scalar in [false, true] {
+            let raw = one_hot_fixture(axis, scalar, 7);
+            let parsed = import_typed(&raw, &tg::Limits::default()).unwrap();
+            let mut native =
+                TypedOnnxSession::new(parsed, Default::default(), Default::default()).unwrap();
+            for depth in [1, 3, 5] {
+                let f = tg::BinaryTensorSet::from([
+                    (
+                        "indices".to_owned(),
+                        tensor_nums(
+                            tg::DType::I64,
+                            vec![2, 3],
+                            &[i64::MIN, -1, 0, 2, 3, i64::MAX],
+                        ),
+                    ),
+                    (
+                        "depth".to_owned(),
+                        tensor_nums(
+                            tg::DType::I64,
+                            if scalar { vec![] } else { vec![1] },
+                            &[depth],
+                        ),
+                    ),
+                    (
+                        "values".to_owned(),
+                        tensor_nums(tg::DType::I64, vec![2], &[i64::MIN + 1, i64::MAX]),
+                    ),
+                ]);
+                let actual = native.run_binary(&f).unwrap();
+                let reference = reference_case(&driver, &raw, &f);
+                assert_eq!(actual, reference);
+                total += depth * 6;
+            }
+        }
+    }
+    println!("{total} exact I64 scalars against official ORT 1.22");
+}

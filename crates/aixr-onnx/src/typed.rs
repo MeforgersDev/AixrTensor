@@ -167,6 +167,7 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         "ReduceMax",
         "ReduceProd",
         "Gather",
+        "OneHot",
         "CumSum",
         "Trilu",
         "GatherElements",
@@ -290,6 +291,21 @@ pub fn import_typed(bytes: &[u8], limits: &tg::Limits) -> Result<TypedOnnxModel>
     let names: BTreeSet<_> = model.inputs.iter().map(|d| &d.name).collect();
     let mut metadata_inputs = BTreeMap::new();
     for node in &model.nodes {
+        if node.op == "OneHot" {
+            if let Some(name) = node.inputs.get(1) {
+                if let Some(decl) = model.inputs.iter().find(|d| &d.name == name) {
+                    if !matches!(decl.dtype, tg::DType::I32 | tg::DType::I64) {
+                        return Err(invalid("OneHot depth input must be I32 or I64"));
+                    }
+                    if metadata_inputs
+                        .insert(name.clone(), decl.dtype)
+                        .is_some_and(|old| old != decl.dtype)
+                    {
+                        return Err(invalid("incompatible ONNX metadata consumers"));
+                    }
+                }
+            }
+        }
         let positions: &[(usize, tg::DType)] = match node.op.as_str() {
             "ReduceSum" | "Reshape" | "Expand" | "Squeeze" | "Unsqueeze" | "TopK" | "Split" => {
                 &[(1, tg::DType::I64)]
@@ -414,9 +430,21 @@ impl TypedOnnxModel {
                     return Err(invalid("ONNX input axis limit"));
                 }
                 let metadata = if let Some(expected) = self.metadata_inputs.get(&d.name) {
-                    if dt != expected || shape.len() != 1 {
+                    let one_hot_depth = self
+                        .model
+                        .nodes
+                        .iter()
+                        .any(|n| n.op == "OneHot" && n.inputs.get(1) == Some(&d.name));
+                    if dt != expected
+                        || (if one_hot_depth {
+                            !(shape.is_empty() || *shape == [1])
+                        } else {
+                            shape.len() != 1
+                        })
+                    {
                         return Err(invalid("dynamic ONNX metadata dtype/rank mismatch"));
                     }
+                    let metadata_len = if shape.is_empty() { 1 } else { shape[0] };
                     // ROI can describe both endpoints of each axis. All
                     // metadata is admitted before copying exact payload bits.
                     let max = match expected {
@@ -437,8 +465,8 @@ impl TypedOnnxModel {
                         tg::DType::F32 => add(self.limits.max_rank, self.limits.max_rank)?,
                         _ => return Err(invalid("unsupported metadata dtype")),
                     };
-                    count(shape[0], max, "metadata vector length")?;
-                    Some(metadata(&d.name, shape[0], *dt)?)
+                    count(metadata_len, max, "metadata vector length")?;
+                    Some(metadata(&d.name, metadata_len, *dt)?)
                 } else {
                     None
                 };
@@ -1400,6 +1428,28 @@ impl<'a> Compiler<'a> {
             }
             "ReduceSum" | "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" => {
                 self.reduce(&mut n, &a.shape, dt)?
+            }
+            "OneHot" => {
+                Self::arity(&n, 3, 3)?;
+                let depth = self
+                    .constants
+                    .get(&n.inputs[1])
+                    .ok_or_else(|| invalid("OneHot depth requires scalar specialization"))?;
+                if !(depth.shape.is_empty() || depth.shape == [1]) {
+                    return Err(invalid("OneHot depth must be scalar or length one"));
+                }
+                let value = match &depth.data {
+                    tg::Data::I32(v) if v.len() == 1 => i64::from(v[0]),
+                    tg::Data::I64(v) if v.len() == 1 => v[0],
+                    _ => return Err(invalid("OneHot depth must be scalar I32/I64")),
+                };
+                let depth = usize::try_from(value).map_err(|_| invalid("negative OneHot depth"))?;
+                if depth == 0 || depth > self.l.max_elements {
+                    return Err(invalid("OneHot depth outside limit"));
+                }
+                let axis = Self::axis(Self::take_int(&mut n, "axis", Some(-1))?, rank + 1)?;
+                n.inputs.remove(1);
+                Op::OneHot { depth, axis }
             }
             "CumSum" => {
                 Self::arity(&n, 2, 2)?;
