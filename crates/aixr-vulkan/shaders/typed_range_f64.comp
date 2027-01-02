@@ -1,0 +1,29 @@
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+// Exact bit guards and ordered binary64 addition for the distinct
+// scalar-specialized Range numerical profile. Only invocation zero owns
+// the recurrence; no device-wide synchronization is required.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer X {uint words[];} x;
+layout(set=0,binding=1,std430) readonly buffer Y {uint words[];} y;
+layout(set=0,binding=2,std430) writeonly buffer Z {uint words[];} z;
+layout(set=0,binding=3,std430) buffer Status {uint flags;} status;
+layout(set=0,binding=4,std430) readonly buffer Params {uint words[];} p;
+layout(set=0,binding=5,std430) readonly buffer C {uint words[];} c;
+void main(){
+    if(gl_GlobalInvocationID.x!=0u)return;
+    uint len=p.words[5];
+    if(x.words[0]!=p.words[6]||x.words[1]!=p.words[7]||
+       y.words[0]!=p.words[8]||y.words[1]!=p.words[9]||
+       c.words[0]!=p.words[10]||c.words[1]!=p.words[11]){
+        atomicOr(status.flags,4u);return;
+    }
+    if(len==0u){z.words[0]=0u;return;}
+    precise double cursor=packDouble2x32(uvec2(x.words[0],x.words[1]));
+    double delta=packDouble2x32(uvec2(c.words[0],c.words[1]));
+    for(uint j=0u;j<len;j++){
+        uvec2 v=unpackDouble2x32(cursor);
+        z.words[2u*j]=v.x;z.words[2u*j+1u]=v.y;
+        if(j+1u<len)cursor+=delta;
+    }
+}

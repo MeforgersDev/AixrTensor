@@ -413,3 +413,176 @@ impl VulkanBackend {
         self.dispatch_typed_extra(indices, values, Some(indices), values.dtype, plan, false)
     }
 }
+
+impl VulkanBackend {
+    pub fn validate_typed_integer_range(
+        &self,
+        shape: &[usize],
+        dtype: TypedDType,
+        len: usize,
+    ) -> Result<Vec<usize>> {
+        if !shape.is_empty() || !matches!(dtype, TypedDType::I32 | TypedDType::I64) {
+            return Err(Error::InvalidShape(
+                "native range requires scalar I32/I64 inputs".into(),
+            ));
+        }
+        self.validate_typed_shape_dtype(shape, dtype)?;
+        self.validate_conditional_output(&[len], dtype)?;
+        if len == 0 {
+            self.validate_conditional_output(&[], TypedDType::I32)?;
+        }
+        Ok(vec![len])
+    }
+    /// Native exact integer generation and device-side specialized-length
+    /// guard. Empty ranges use a one-word scratch validation dispatch.
+    pub fn typed_integer_range(
+        &self,
+        start: &GpuTypedTensor,
+        limit: &GpuTypedTensor,
+        step: &GpuTypedTensor,
+        len: usize,
+    ) -> Result<GpuTypedTensor> {
+        self.typed_check(start)?;
+        self.typed_check(limit)?;
+        self.typed_check(step)?;
+        let dtype = start.dtype;
+        if limit.dtype != dtype
+            || step.dtype != dtype
+            || !limit.shape().is_empty()
+            || !step.shape().is_empty()
+        {
+            return Err(Error::InvalidShape(
+                "range requires matching scalar inputs".into(),
+            ));
+        }
+        let shape = self.validate_typed_integer_range(start.shape(), dtype, len)?;
+        let elements = len.max(1);
+        let p = WordPlan {
+            kernel: Kernel::TypedConditional,
+            shape: if len == 0 { vec![] } else { shape.clone() },
+            elements,
+            params: vec![elements as u32, 6, 0, dtype as u32, 1, len as u32],
+            groups: [groups_for(elements as u32, 64), 1, 1],
+        };
+        let out = self.dispatch_typed_extra(
+            start,
+            limit,
+            Some(step),
+            if len == 0 { TypedDType::I32 } else { dtype },
+            p,
+            true,
+        )?;
+        if len == 0 {
+            return Ok(GpuTypedTensor {
+                storage: self.empty_or_output(0)?,
+                shape,
+                dtype,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl VulkanBackend {
+    /// Float Range uses the ordered-addition reference profile. The guard
+    /// bits determine the exact admitted length, and are checked against all
+    /// three native scalar bindings before writing any result.
+    pub fn validate_typed_float_range(
+        &self,
+        shape: &[usize],
+        dtype: TypedDType,
+        len: usize,
+        bits: [u64; 3],
+    ) -> Result<Vec<usize>> {
+        if !shape.is_empty() {
+            return Err(Error::InvalidShape(
+                "float range requires scalar inputs".into(),
+            ));
+        }
+        let (kernel, actual) = match dtype {
+            TypedDType::F32 if bits.iter().all(|&v| u32::try_from(v).is_ok()) => {
+                let [a, b, d] = bits.map(|v| f32::from_bits(v as u32));
+                (
+                    Kernel::TypedConditional,
+                    aixr_core::ops::f32_range_len(a, b, d, 65536),
+                )
+            }
+            TypedDType::F64 if self.info().shader_float64 => {
+                let [a, b, d] = bits.map(f64::from_bits);
+                (
+                    Kernel::TypedRangeF64,
+                    aixr_core::ops::f64_range_len(a, b, d, 65536),
+                )
+            }
+            _ => {
+                return Err(Error::Unsupported(
+                    "unsupported native float range profile".into(),
+                ))
+            }
+        };
+        if actual.map_err(|e| Error::InvalidShape(e.to_string()))? != len {
+            return Err(Error::InvalidShape(
+                "float range specialized length mismatch".into(),
+            ));
+        }
+        kernel.check_descriptor_limits(&self.ctx)?;
+        self.validate_typed_shape_dtype(shape, dtype)?;
+        self.validate_typed_shape_dtype(&[len], dtype)?;
+        memory::f32_buffer_bytes(12, self.info().max_storage_buffer_range)?;
+        Ok(vec![len])
+    }
+    pub fn typed_float_range(
+        &self,
+        start: &GpuTypedTensor,
+        limit: &GpuTypedTensor,
+        step: &GpuTypedTensor,
+        len: usize,
+        bits: [u64; 3],
+    ) -> Result<GpuTypedTensor> {
+        self.typed_check(start)?;
+        self.typed_check(limit)?;
+        self.typed_check(step)?;
+        let dtype = start.dtype;
+        if limit.dtype != dtype
+            || step.dtype != dtype
+            || !limit.shape().is_empty()
+            || !step.shape().is_empty()
+        {
+            return Err(Error::InvalidShape(
+                "range requires matching scalar inputs".into(),
+            ));
+        }
+        let shape = self.validate_typed_float_range(start.shape(), dtype, len, bits)?;
+        let mut params = vec![len.max(1) as u32, 7, 0, dtype as u32, 1, len as u32];
+        for value in bits {
+            params.extend([value as u32, (value >> 32) as u32]);
+        }
+        let p = WordPlan {
+            kernel: if dtype == TypedDType::F64 {
+                Kernel::TypedRangeF64
+            } else {
+                Kernel::TypedConditional
+            },
+            shape: if len == 0 { vec![] } else { shape.clone() },
+            elements: len.max(1),
+            params,
+            groups: [1, 1, 1],
+        };
+        let out = self.dispatch_typed_extra(
+            start,
+            limit,
+            Some(step),
+            if len == 0 { TypedDType::I32 } else { dtype },
+            p,
+            true,
+        )?;
+        if len == 0 {
+            return Ok(GpuTypedTensor {
+                storage: self.empty_or_output(0)?,
+                shape,
+                dtype,
+            });
+        }
+        Ok(out)
+    }
+}

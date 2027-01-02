@@ -168,6 +168,7 @@ fn check_structure(m: &Model, l: &tg::Limits) -> Result<()> {
         "ReduceProd",
         "Gather",
         "OneHot",
+        "Range",
         "CumSum",
         "Trilu",
         "GatherElements",
@@ -306,6 +307,26 @@ pub fn import_typed(bytes: &[u8], limits: &tg::Limits) -> Result<TypedOnnxModel>
                 }
             }
         }
+        if node.op == "Range" {
+            for name in &node.inputs {
+                if let Some(decl) = model.inputs.iter().find(|d| &d.name == name) {
+                    if !matches!(
+                        decl.dtype,
+                        tg::DType::I32 | tg::DType::I64 | tg::DType::F32 | tg::DType::F64
+                    ) {
+                        return Err(invalid(
+                            "native Range profile requires I32/I64/F32/F64 scalars",
+                        ));
+                    }
+                    if metadata_inputs
+                        .insert(name.clone(), decl.dtype)
+                        .is_some_and(|old| old != decl.dtype)
+                    {
+                        return Err(invalid("incompatible ONNX metadata consumers"));
+                    }
+                }
+            }
+        }
         let positions: &[(usize, tg::DType)] = match node.op.as_str() {
             "ReduceSum" | "Reshape" | "Expand" | "Squeeze" | "Unsqueeze" | "TopK" | "Split" => {
                 &[(1, tg::DType::I64)]
@@ -356,12 +377,18 @@ enum MetaKey {
     I64(Vec<i64>),
     I32(Vec<i32>),
     F32(Vec<u32>),
+    F64(Vec<u64>),
 }
 impl MetaKey {
     fn literal(&self) -> tg::Data {
         match self {
             Self::I64(v) => tg::Data::I64(v.clone()),
             Self::I32(v) => tg::Data::I32(v.clone()),
+            Self::F64(bits) => tg::Data::F64(
+                bits.iter()
+                    .map(|&v| tg::FloatScalar::from_value(f64::from_bits(v)))
+                    .collect(),
+            ),
             Self::F32(bits) => tg::Data::F32(
                 bits.iter()
                     .map(|&v| tg::FloatScalar::from_value(f64::from(f32::from_bits(v))))
@@ -435,8 +462,15 @@ impl TypedOnnxModel {
                         .nodes
                         .iter()
                         .any(|n| n.op == "OneHot" && n.inputs.get(1) == Some(&d.name));
+                    let range_scalar = self
+                        .model
+                        .nodes
+                        .iter()
+                        .any(|n| n.op == "Range" && n.inputs.contains(&d.name));
                     if dt != expected
-                        || (if one_hot_depth {
+                        || (if range_scalar {
+                            !shape.is_empty()
+                        } else if one_hot_depth {
                             !(shape.is_empty() || *shape == [1])
                         } else {
                             shape.len() != 1
@@ -463,6 +497,7 @@ impl TypedOnnxModel {
                             .max_elements
                             .min(self.limits.max_logical_bytes / 4),
                         tg::DType::F32 => add(self.limits.max_rank, self.limits.max_rank)?,
+                        tg::DType::F64 if range_scalar => 1,
                         _ => return Err(invalid("unsupported metadata dtype")),
                     };
                     count(metadata_len, max, "metadata vector length")?;
@@ -629,6 +664,9 @@ impl TypedOnnxSession {
             |name, len, _dt| match &external[name].data {
                 tg::Data::I64(v) if v.len() == len => Ok(MetaKey::I64(v.clone())),
                 tg::Data::I32(v) if v.len() == len => Ok(MetaKey::I32(v.clone())),
+                tg::Data::F64(v) if v.len() == len => Ok(MetaKey::F64(
+                    v.iter().map(|x| x.value().to_bits()).collect(),
+                )),
                 tg::Data::F32(v) if v.len() == len => Ok(MetaKey::F32(
                     v.iter().map(|x| (x.value() as f32).to_bits()).collect(),
                 )),
@@ -668,6 +706,13 @@ impl TypedOnnxSession {
                             .0
                             .iter()
                             .map(|x| i32::from_le_bytes(*x))
+                            .collect(),
+                    )),
+                    tg::DType::F64 => Ok(MetaKey::F64(
+                        b.as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|x| u64::from_le_bytes(*x))
                             .collect(),
                     )),
                     tg::DType::F32 => Ok(MetaKey::F32(
@@ -1428,6 +1473,76 @@ impl<'a> Compiler<'a> {
             }
             "ReduceSum" | "ReduceMean" | "ReduceMin" | "ReduceMax" | "ReduceProd" => {
                 self.reduce(&mut n, &a.shape, dt)?
+            }
+            "Range" => {
+                Self::arity(&n, 3, 3)?;
+                let scalar = |id: &str| -> Result<&tg::Data> {
+                    let v = self
+                        .constants
+                        .get(id)
+                        .ok_or_else(|| invalid("Range inputs require scalar specialization"))?;
+                    if !v.shape.is_empty() || v.data.dtype() != dt {
+                        return Err(invalid("Range input must be matching scalar dtype"));
+                    }
+                    Ok(&v.data)
+                };
+                let values = [
+                    scalar(&n.inputs[0])?,
+                    scalar(&n.inputs[1])?,
+                    scalar(&n.inputs[2])?,
+                ];
+                match values {
+                    [tg::Data::I32(a), tg::Data::I32(b), tg::Data::I32(d)]
+                        if a.len() == 1 && b.len() == 1 && d.len() == 1 =>
+                    {
+                        Op::IntegerRange {
+                            len: tg::integer_range_len(
+                                i64::from(a[0]),
+                                i64::from(b[0]),
+                                i64::from(d[0]),
+                                self.l.max_elements,
+                            )
+                            .map_err(|e| invalid(e.to_string()))?,
+                        }
+                    }
+                    [tg::Data::I64(a), tg::Data::I64(b), tg::Data::I64(d)]
+                        if a.len() == 1 && b.len() == 1 && d.len() == 1 =>
+                    {
+                        Op::IntegerRange {
+                            len: tg::integer_range_len(a[0], b[0], d[0], self.l.max_elements)
+                                .map_err(|e| invalid(e.to_string()))?,
+                        }
+                    }
+                    [tg::Data::F32(a), tg::Data::F32(b), tg::Data::F32(d)]
+                        if a.len() == 1 && b.len() == 1 && d.len() == 1 =>
+                    {
+                        let [a, b, d] = [
+                            a[0].value() as f32,
+                            b[0].value() as f32,
+                            d[0].value() as f32,
+                        ];
+                        Op::FloatRange {
+                            len: tg::f32_range_len(a, b, d, self.l.max_elements)
+                                .map_err(|e| invalid(e.to_string()))?,
+                            bits: [a, b, d].map(|v| u64::from(v.to_bits())),
+                        }
+                    }
+                    [tg::Data::F64(a), tg::Data::F64(b), tg::Data::F64(d)]
+                        if a.len() == 1 && b.len() == 1 && d.len() == 1 =>
+                    {
+                        let [a, b, d] = [a[0].value(), b[0].value(), d[0].value()];
+                        Op::FloatRange {
+                            len: tg::f64_range_len(a, b, d, self.l.max_elements)
+                                .map_err(|e| invalid(e.to_string()))?,
+                            bits: [a, b, d].map(f64::to_bits),
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "native Range profile requires matching I32/I64/F32/F64 inputs",
+                        ))
+                    }
+                }
             }
             "OneHot" => {
                 Self::arity(&n, 3, 3)?;

@@ -21,6 +21,9 @@ impl TypedOnnxModel {
             |name, len, _| match &external[name].data {
                 tg::Data::I64(v) if v.len() == len => Ok(MetaKey::I64(v.clone())),
                 tg::Data::I32(v) if v.len() == len => Ok(MetaKey::I32(v.clone())),
+                tg::Data::F64(v) if v.len() == len => Ok(MetaKey::F64(
+                    v.iter().map(|x| x.value().to_bits()).collect(),
+                )),
                 tg::Data::F32(v) if v.len() == len => Ok(MetaKey::F32(
                     v.iter().map(|x| (x.value() as f32).to_bits()).collect(),
                 )),

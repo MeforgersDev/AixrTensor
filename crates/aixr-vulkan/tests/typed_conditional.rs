@@ -381,3 +381,100 @@ fn resident_one_hot_all_axes_and_raw_payload() {
     assert!(g.typed_one_hot(&input, &values, 0, 0).is_err());
     println!("{checks} native one-hot bit-exact independent output values");
 }
+
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn resident_integer_range_exact_extremes_and_length_guard() {
+    let gpu = backend();
+    for (a, b, d, want) in [
+        (3, 9, 3, vec![3, 6]),
+        (10, 4, -2, vec![10, 8, 6]),
+        (
+            i64::MIN,
+            i64::MAX,
+            i64::MAX,
+            vec![i64::MIN, -1, i64::MAX - 1],
+        ),
+        (i64::MAX, i64::MIN, i64::MIN, vec![i64::MAX, -1]),
+        (0, 2, 1, vec![0, 1]),
+        (4, 4, 1, vec![]),
+        (4, 2, 1, vec![]),
+        (2, 4, -1, vec![]),
+    ] {
+        let x = gpu.upload_typed(H::I64(&[a]), &[]).unwrap();
+        let y = gpu.upload_typed(H::I64(&[b]), &[]).unwrap();
+        let step = gpu.upload_typed(H::I64(&[d]), &[]).unwrap();
+        let before = gpu.stats();
+        let out = gpu.typed_integer_range(&x, &y, &step, want.len()).unwrap();
+        let after = gpu.stats();
+        assert_eq!(after.dispatches - before.dispatches, 1);
+        assert_eq!(after.download_bytes - before.download_bytes, 4);
+        assert_eq!(after.tensor_upload_bytes, before.tensor_upload_bytes);
+        assert_eq!(gpu.download_typed(&out).unwrap(), V::I64(want.clone()));
+        assert!(gpu
+            .typed_integer_range(&x, &y, &step, want.len() + 1)
+            .is_err());
+        if !want.is_empty() {
+            assert!(gpu
+                .typed_integer_range(&x, &y, &step, want.len() - 1)
+                .is_err());
+        }
+    }
+    let a = gpu.upload_typed(H::I32(&[i32::MIN]), &[]).unwrap();
+    let b = gpu.upload_typed(H::I32(&[i32::MAX]), &[]).unwrap();
+    let step = gpu.upload_typed(H::I32(&[i32::MAX]), &[]).unwrap();
+    let out = gpu.typed_integer_range(&a, &b, &step, 3).unwrap();
+    assert_eq!(
+        gpu.download_typed(&out).unwrap(),
+        V::I32(vec![i32::MIN, -1, i32::MAX - 1])
+    );
+    let zero = gpu.upload_typed(H::I32(&[0]), &[]).unwrap();
+    assert!(gpu.typed_integer_range(&a, &b, &zero, 0).is_err());
+}
+
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn resident_float_range_shape_guard_and_ordered_add() {
+    let gpu = backend();
+    let (a, b, d) = (0.1f32, 1.1f32, 0.1f32);
+    let bits = [a, b, d].map(|v| u64::from(v.to_bits()));
+    let len = aixr_core::ops::f32_range_len(a, b, d, 100).unwrap();
+    let x = gpu.upload_typed(H::F32Bits(&[a.to_bits()]), &[]).unwrap();
+    let y = gpu.upload_typed(H::F32Bits(&[b.to_bits()]), &[]).unwrap();
+    let step = gpu.upload_typed(H::F32Bits(&[d.to_bits()]), &[]).unwrap();
+    let expect = aixr_core::ops::f32_range(a, b, d, 100)
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let out = gpu.typed_float_range(&x, &y, &step, len, bits).unwrap();
+    assert_eq!(gpu.download_typed(&out).unwrap(), V::F32Bits(expect));
+    assert!(gpu.typed_float_range(&x, &y, &step, len + 1, bits).is_err());
+    let changed = gpu
+        .upload_typed(H::F32Bits(&[0.2f32.to_bits()]), &[])
+        .unwrap();
+    assert!(gpu
+        .typed_float_range(&changed, &y, &step, len, bits)
+        .is_err());
+    if gpu.info().shader_float64 {
+        let (a, b, d) = (0.1f64, 1.1f64, 0.1f64);
+        let bits = [a, b, d].map(f64::to_bits);
+        let len = aixr_core::ops::f64_range_len(a, b, d, 100).unwrap();
+        let x = gpu.upload_typed(H::F64Bits(&[bits[0]]), &[]).unwrap();
+        let y = gpu.upload_typed(H::F64Bits(&[bits[1]]), &[]).unwrap();
+        let step = gpu.upload_typed(H::F64Bits(&[bits[2]]), &[]).unwrap();
+        let expected = aixr_core::ops::f64_range(a, b, d, 100)
+            .unwrap()
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
+        let out = gpu.typed_float_range(&x, &y, &step, len, bits).unwrap();
+        assert_eq!(gpu.download_typed(&out).unwrap(), V::F64Bits(expected));
+        let changed = gpu
+            .upload_typed(H::F64Bits(&[0.2f64.to_bits()]), &[])
+            .unwrap();
+        assert!(gpu
+            .typed_float_range(&changed, &y, &step, len, bits)
+            .is_err());
+    }
+}

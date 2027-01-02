@@ -1198,3 +1198,46 @@ fn mapped_one_hot_preserves_leading_batch_and_shared_payload() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn mapped_integer_range_shared_scalars_broadcast_exactly() {
+    let g = tg::Graph {
+        version: 1,
+        inputs: vec![
+            input("start", &[], tg::DType::I64),
+            input("limit", &[], tg::DType::I64),
+            input("step", &[], tg::DType::I64),
+        ],
+        nodes: vec![node(
+            "range",
+            &["start", "limit", "step"],
+            tg::Op::IntegerRange { len: 3 },
+        )],
+        outputs: vec!["range".into()],
+    };
+    let spec = VmapSpec {
+        batch: 2,
+        input_axes: BTreeMap::from([
+            ("start".into(), None),
+            ("limit".into(), None),
+            ("step".into(), None),
+        ]),
+        output_axes: BTreeMap::from([("range".into(), 0)]),
+    };
+    let p = lower(&g, &spec, &tg::Limits::default()).unwrap();
+    let f = BTreeMap::from([
+        ("start".into(), i64lit(&[], &[1])),
+        ("limit".into(), i64lit(&[], &[7])),
+        ("step".into(), i64lit(&[], &[2])),
+    ]);
+    let out = tg::execute_binary(&p.graph, &f, &tg::Limits::default()).unwrap();
+    let got = &out[&p.outputs["range"]];
+    assert_eq!(got.shape, vec![2, 3]);
+    assert_eq!(
+        got.bytes,
+        [1i64, 3, 5, 1, 3, 5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+}

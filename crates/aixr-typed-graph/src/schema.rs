@@ -257,6 +257,15 @@ pub enum Op {
         depth: usize,
         axis: usize,
     },
+    /// Value-specialized integer range; runtime scalar values must reproduce len.
+    IntegerRange {
+        len: usize,
+    },
+    /// Float scalar bits are shape guards, not substituted tensor inputs.
+    FloatRange {
+        len: usize,
+        bits: [u64; 3],
+    },
     FloatReduce {
         op: FloatReduce,
         axis: Option<usize>,

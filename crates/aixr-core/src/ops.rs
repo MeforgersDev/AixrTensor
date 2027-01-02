@@ -15,7 +15,10 @@ mod scan;
 
 pub use attention::{scaled_dot_product_attention, AttentionMask, AttentionOptions};
 pub use convolution::{avg_pool2d, conv2d, max_pool2d, Conv2dOptions, Pool2dOptions};
-pub use encoding::{one_hot, one_hot_shape, one_hot_values};
+pub use encoding::{
+    f32_range, f32_range_len, f64_range, f64_range_len, integer_range, integer_range_len, one_hot,
+    one_hot_shape, one_hot_values,
+};
 pub use indexing::{concat, gather, index_select, scatter_add, stack};
 pub use math::{
     abs, add, clamp, cos, div, equal, exp, greater, log, matmul, maximum, minimum, mul, neg, powi,

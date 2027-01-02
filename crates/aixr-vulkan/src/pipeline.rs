@@ -32,6 +32,7 @@ pub(crate) enum Kernel {
     TypedFusedF32,
     TypedI64,
     TypedF64,
+    TypedRangeF64,
     TypedReduce,
     TypedScatter,
     TypedParallelReduce,
@@ -88,6 +89,7 @@ impl Kernel {
             Self::TypedFusedF32 => "TypedFusedF32",
             Self::TypedI64 => "TypedI64",
             Self::TypedF64 => "TypedF64",
+            Self::TypedRangeF64 => "TypedRangeF64",
             Self::TypedReduce => "TypedReduce",
             Self::TypedScatter => "TypedScatter",
             Self::TypedParallelReduce => "TypedParallelReduce",
@@ -145,6 +147,7 @@ impl Kernel {
             Self::TypedFusedF32,
             Self::TypedI64,
             Self::TypedF64,
+            Self::TypedRangeF64,
             Self::TypedReduce,
             Self::TypedScatter,
             Self::TypedParallelReduce,
@@ -215,6 +218,7 @@ impl Kernel {
             Self::TypedFusedF32 => include_bytes!("../shaders/spv/typed_fused_f32.comp.spv"),
             Self::TypedI64 => include_bytes!("../shaders/spv/typed_i64.comp.spv"),
             Self::TypedF64 => include_bytes!("../shaders/spv/typed_f64.comp.spv"),
+            Self::TypedRangeF64 => include_bytes!("../shaders/spv/typed_range_f64.comp.spv"),
             Self::TypedReduce => include_bytes!("../shaders/spv/typed_reduce.comp.spv"),
             Self::TypedScatter => include_bytes!("../shaders/spv/typed_scatter.comp.spv"),
             Self::TypedParallelReduce => {
@@ -258,6 +262,7 @@ impl Kernel {
             | Self::AttentionPartitionTiled
             | Self::TypedScatter
             | Self::TypedConditional
+            | Self::TypedRangeF64
             | Self::TypedFusedF32
             | Self::SparseMatmul => 6,
             Self::QuantizedMatmul | Self::PackedKvAttention | Self::PackedArenaAttention => 5,

@@ -56,3 +56,6 @@ fn bad(s: impl Into<String>) -> GraphError {
 
 #[cfg(feature = "vulkan")]
 pub mod resident;
+
+// Exact shape metadata shared by importers and native range execution.
+pub use aixr_core::ops::{f32_range_len, f64_range_len, integer_range_len};

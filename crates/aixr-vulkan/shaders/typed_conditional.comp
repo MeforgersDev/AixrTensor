@@ -107,6 +107,51 @@ void scan_lane(uint i,uint dt,uint rank){
     }
     if(failure!=0u)atomicOr(status.flags,failure);
 }
+uvec2 signed_scalar(uvec2 v,uint dt){
+    if(dt==0u)v.y=(v.x&SIGN)!=0u?0xffffffffu:0u;
+    return v;
+}
+uvec2 sub_words(uvec2 a,uvec2 b){
+    return uvec2(a.x-b.x,a.y-b.y-uint(a.x<b.x));
+}
+uvec2 add_words(uvec2 a,uvec2 b){
+    uint lo=a.x+b.x;
+    return uvec2(lo,a.y+b.y+uint(lo<a.x));
+}
+uvec2 mul_word_index(uvec2 a,uint i,out bool overflow){
+    uint carry,lo,extra,hi;
+    umulExtended(a.x,i,carry,lo);
+    umulExtended(a.y,i,extra,hi);
+    uint sum=hi+carry;
+    overflow=extra!=0u||sum<hi;
+    return uvec2(lo,sum);
+}
+// Compare the exact unsigned distance to adjacent step products. The
+// overflow bit represents a product >= 2^64, so even opposite signed
+// endpoints can be validated without floating point or 64-bit division.
+void integer_range_lane(uint i,uint dt){
+    uint len=p.words[5];
+    uvec2 start=signed_scalar(read_x(0u,dt),dt),limit=signed_scalar(read_y(0u,dt),dt);
+    uvec2 step=uvec2(c.words[0],0u);
+    if(dt==3u)step.y=c.words[1];
+    step=signed_scalar(step,dt);
+    bool negative=(step.y&SIGN)!=0u;
+    bool forward=negative?signed_lt_words(limit,start):signed_lt_words(start,limit);
+    bool valid=any(notEqual(step,uvec2(0u)));
+    if(len==0u)valid=valid&&!forward;
+    else{
+        uvec2 dist=negative?sub_words(start,limit):sub_words(limit,start);
+        uvec2 magnitude=negative?sub_words(uvec2(0u),step):step;
+        bool over_pre,over_end;
+        uvec2 pre=mul_word_index(magnitude,len-1u,over_pre);
+        uvec2 end=mul_word_index(magnitude,len,over_end);
+        valid=valid&&forward&&!over_pre&&unsigned_lt(pre,dist)&&(over_end||!unsigned_lt(end,dist));
+    }
+    if(!valid){if(i==0u)atomicOr(status.flags,4u);return;}
+    if(len==0u){z.words[0]=0u;return;}
+    bool ignored;
+    store_value(i,add_words(start,mul_word_index(step,i,ignored)),dt);
+}
 void main(){
     uint i=gl_GlobalInvocationID.x;
     if(i>=p.words[0])return;
@@ -122,6 +167,22 @@ void main(){
     if(op==3u){scan_lane(i,dt,rank);return;}
     // Empty tensors still require validating the resident scalar axis.
     // This one-word scratch output is not part of the returned tensor.
+    if(op==7u){
+        if(i!=0u)return;
+        uint len=p.words[5];
+        if(x.words[0]!=p.words[6]||y.words[0]!=p.words[8]||c.words[0]!=p.words[10]){
+            atomicOr(status.flags,4u);return;
+        }
+        if(len==0u){z.words[0]=0u;return;}
+        precise float cursor=uintBitsToFloat(x.words[0]);
+        float delta=uintBitsToFloat(c.words[0]);
+        for(uint j=0u;j<len;j++){
+            z.words[j]=floatBitsToUint(cursor);
+            if(j+1u<len)cursor+=delta;
+        }
+        return;
+    }
+    if(op==6u){integer_range_lane(i,dt);return;}
     if(op==5u){
         uint depth=p.words[5],inner=p.words[6],ixdt=p.words[2];
         uint cls=(i/inner)%depth,at=(i/(depth*inner))*inner+i%inner;

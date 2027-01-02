@@ -117,6 +117,7 @@ pub(crate) fn node_work(op: &Op, args: &[&ValueInfo], out: &ValueInfo) -> Result
         }
         Select => charge(&mut w, 4, out.elements)?,
         CumulativeSum { .. } | Triangular { .. } => charge(&mut w, 2, out.elements)?,
+        IntegerRange { .. } | FloatRange { .. } => charge(&mut w, 2, out.elements)?,
         OneHot { .. } => {
             charge(&mut w, 2, a.elements)?;
             charge(&mut w, 1, out.elements)?;

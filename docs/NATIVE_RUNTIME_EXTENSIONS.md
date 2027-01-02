@@ -562,3 +562,29 @@ Other ONNX numeric index/depth types and string/complex payloads are not
 admitted by this profile. Strict Vulkan runs one native dispatch with
 resident indices and payload, bounded address geometry, and exact payload
 bit selection; there is no CPU mask or host tensor readback.
+
+## Native scalar range generation
+
+The bounded signed integer Range profile computes the element count in
+wide integer arithmetic, including opposite I64 extrema and a minimum
+negative step. It generates I32/I64 values without intermediate overflow.
+The typed graph checks the actual scalar-derived length against the
+specialized output. Native Vulkan independently validates the length using
+two-word distance and product arithmetic before writing resident values.
+Zero-length ranges still issue a small device validation dispatch.
+
+The finite F32/F64 profile uses source-precision subtraction, widened
+shape division, and ordered source-precision additions matching the
+ONNX Runtime 1.22 CPU reference profile. Nonfinite endpoints, zero delta,
+unrepresentable counts, and over-budget output are rejected before
+allocation. All three scalar bit patterns guard shape specialization in
+both native CPU and Vulkan execution. The device implementation uses a
+bounded serial recurrence (up to 65,536 elements); binary64 requires
+advertised shaderFloat64. It uses the device scalar values after validating
+their exact bits, without host tensor generation. The reference arithmetic
+is intentionally not a parallel approximate range kernel.
+
+ONNX Range supports scalar I32/I64/F32/F64 inputs in this typed dialect,
+and caches plans by the scalar metadata, not solely their shapes. Shared
+scalar Range can be broadcast through vmap without per-sample graph
+execution. ONNX I16 Range is not admitted by this typed graph dialect.

@@ -264,6 +264,8 @@ pub fn validate_vulkan(
                 | Op::Select
                 | Op::Triangular { .. }
                 | Op::OneHot { .. }
+                | Op::IntegerRange { .. }
+                | Op::FloatRange { .. }
                 | Op::CumulativeSum { .. }
                 | Op::Concat { .. }
                 | Op::Stack { .. }
@@ -307,6 +309,7 @@ pub fn validate_vulkan(
                     | Op::Compare { .. }
                     | Op::Triangular { .. }
                     | Op::CumulativeSum { .. }
+                    | Op::FloatRange { .. }
                     | Op::Concat { .. }
                     | Op::Stack { .. }
             )
@@ -396,6 +399,31 @@ pub fn validate_vulkan(
                     &input.shape,
                     &rhs.shape,
                     dtype(input.dtype)?,
+                ))?)
+            }
+            Op::FloatRange { len, bits } => {
+                if *len == 0 {
+                    bridge_extra = bridge_extra
+                        .checked_add(4)
+                        .ok_or_else(|| bad("empty range validation budget overflow"))?;
+                }
+                Some(vk(gpu.validate_typed_float_range(
+                    &input.shape,
+                    dtype(input.dtype)?,
+                    *len,
+                    *bits,
+                ))?)
+            }
+            Op::IntegerRange { len } => {
+                if *len == 0 {
+                    bridge_extra = bridge_extra
+                        .checked_add(4)
+                        .ok_or_else(|| bad("empty range validation budget overflow"))?;
+                }
+                Some(vk(gpu.validate_typed_integer_range(
+                    &input.shape,
+                    dtype(input.dtype)?,
+                    *len,
                 ))?)
             }
             Op::OneHot { depth, axis } => {
@@ -839,6 +867,8 @@ pub(crate) fn dispatch(
         ),
         Op::Triangular { upper } => gpu.typed_triangular(a, args[1], upper),
         Op::OneHot { depth, axis } => gpu.typed_one_hot(a, args[1], depth, axis),
+        Op::IntegerRange { len } => gpu.typed_integer_range(a, args[1], args[2], len),
+        Op::FloatRange { len, bits } => gpu.typed_float_range(a, args[1], args[2], len, bits),
         Op::CumulativeSum {
             leading_axes,
             exclusive,

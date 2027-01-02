@@ -7408,3 +7408,242 @@ fn actual_ort_one_hot_same_input_integer_profile() {
     }
     println!("{total} exact I64 scalars against official ORT 1.22");
 }
+
+fn range_fixture(dt: i64) -> Vec<u8> {
+    w22_model(
+        vec![
+            value(11, "start", dt, &[]),
+            value(11, "limit", dt, &[]),
+            value(11, "delta", dt, &[]),
+            node("Range", &["start", "limit", "delta"], "Y", vec![]),
+            value(12, "Y", dt, &[D::Any]),
+        ],
+        13,
+    )
+}
+fn range_feed(dt: i64, start: i64, limit: i64, delta: i64) -> tg::TensorSet {
+    [("start", start), ("limit", limit), ("delta", delta)]
+        .into_iter()
+        .map(|(name, v)| {
+            (
+                name.to_owned(),
+                tg::Literal {
+                    shape: vec![],
+                    data: if dt == 6 {
+                        tg::Data::I32(vec![v as i32])
+                    } else {
+                        tg::Data::I64(vec![v])
+                    },
+                },
+            )
+        })
+        .collect()
+}
+#[test]
+fn native_range_dynamic_integer_specialization_and_extremes() {
+    for dt in [6, 7] {
+        let raw = range_fixture(dt);
+        let model = import_typed(&raw, &tg::Limits::default()).unwrap();
+        let mut session =
+            TypedOnnxSession::new(model, Default::default(), Default::default()).unwrap();
+        let cases = [
+            (3, 9, 3, vec![3, 6]),
+            (10, 4, -2, vec![10, 8, 6]),
+            (2, 5, -1, vec![]),
+            (4, 4, 1, vec![]),
+            (0, 3, 2, vec![0, 2]),
+            (3, 9, 3, vec![3, 6]),
+        ];
+        for (a, b, d, expected) in cases {
+            let actual = session.run(&range_feed(dt, a, b, d)).unwrap();
+            assert_eq!(actual.outputs["Y"].shape, &[expected.len()]);
+            let v = match &actual.outputs["Y"].data {
+                tg::Data::I32(v) => v.iter().map(|&v| i64::from(v)).collect::<Vec<_>>(),
+                tg::Data::I64(v) => v.clone(),
+                _ => panic!(),
+            };
+            assert_eq!(v, expected);
+        }
+        assert!(session.run(&range_feed(dt, 0, 1, 0)).is_err());
+        assert_eq!(session.stats().resident_plans, 5);
+        let (a, b, d) = if dt == 6 {
+            (
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                i64::from(i32::MAX),
+            )
+        } else {
+            (i64::MIN, i64::MAX, i64::MAX)
+        };
+        let actual = session.run(&range_feed(dt, a, b, d)).unwrap();
+        let v = match &actual.outputs["Y"].data {
+            tg::Data::I32(v) => v.iter().map(|&v| i64::from(v)).collect::<Vec<_>>(),
+            tg::Data::I64(v) => v.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(v, vec![a, -1, b - 1]);
+    }
+}
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn native_vulkan_integer_range_dynamic_graph() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let d = enumerate_devices().unwrap().remove(0);
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        assert_eq!(gpu.info().kind, AdapterKind::SoftwareCpu);
+    }
+    for dt in [6, 7] {
+        let raw = range_fixture(dt);
+        let model = import_typed(&raw, &tg::Limits::default()).unwrap();
+        let mut cpu = TypedOnnxSession::new(
+            import_typed(&raw, &tg::Limits::default()).unwrap(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        for (a, b, d) in [(3, 9, 3), (10, 4, -2), (2, 5, -1), (4, 4, 1), (0, 3, 2)] {
+            let feed = range_feed(dt, a, b, d);
+            let expected = cpu.run(&feed).unwrap();
+            let actual = model
+                .run_vulkan_graph(&feed, &BTreeMap::new(), &gpu, 1 << 20)
+                .unwrap();
+            assert_eq!(actual.stats.dispatches, 1);
+            assert!(!actual.fallback_used);
+            assert_eq!(
+                serde_json::to_value(actual.outputs).unwrap(),
+                serde_json::to_value(expected.outputs).unwrap()
+            );
+        }
+    }
+}
+#[test]
+#[ignore = "requires official ONNX Runtime 1.22 artifact adapter"]
+fn actual_ort_native_integer_range_profile() {
+    let driver = std::env::var("AIXR_TYPED_DYNAMIC_ORT").expect("set official ORT adapter");
+    for dt in [tg::DType::I32, tg::DType::I64] {
+        let raw = range_fixture(if dt == tg::DType::I32 { 6 } else { 7 });
+        for (a, b, d) in [
+            (3, 9, 3),
+            (10, 4, -2),
+            (2, 5, -1),
+            (4, 4, 1),
+            (0, 3, 2),
+            (-11, 14, 3),
+            (7, -10, -3),
+        ] {
+            let f = BTreeMap::from([
+                ("start".into(), tensor_nums(dt, vec![], &[a])),
+                ("limit".into(), tensor_nums(dt, vec![], &[b])),
+                ("delta".into(), tensor_nums(dt, vec![], &[d])),
+            ]);
+            assert_eq!(w22_run(&raw, &f), reference_case(&driver, &raw, &f));
+        }
+    }
+}
+
+fn float_range_binary(dt: tg::DType, a: f64, b: f64, d: f64) -> tg::BinaryTensorSet {
+    [("start", a), ("limit", b), ("delta", d)]
+        .into_iter()
+        .map(|(name, v)| {
+            let bytes = if dt == tg::DType::F32 {
+                (v as f32).to_le_bytes().to_vec()
+            } else {
+                v.to_le_bytes().to_vec()
+            };
+            (
+                name.to_owned(),
+                tg::BinaryLiteral {
+                    dtype: dt,
+                    shape: vec![],
+                    bytes,
+                },
+            )
+        })
+        .collect()
+}
+#[test]
+#[ignore = "requires official ORT artifact adapter"]
+fn actual_ort_native_float_range_profile() {
+    let driver = std::env::var("AIXR_TYPED_DYNAMIC_ORT").expect("set ORT adapter");
+    let mut count = 0;
+    for dt in [tg::DType::F32, tg::DType::F64] {
+        let raw = range_fixture(if dt == tg::DType::F32 { 1 } else { 11 });
+        for (a, b, d) in [
+            (0.1, 1.1, 0.1),
+            (1.25, -0.5, -0.125),
+            (-2.5, 3.2, 0.3),
+            (2., 1., 1.),
+            (0., 0., 1.),
+            (-0., 2., 0.5),
+        ] {
+            let f = float_range_binary(dt, a, b, d);
+            let actual = w22_run(&raw, &f);
+            assert_eq!(actual, reference_case(&driver, &raw, &f));
+            count += actual["Y"].shape[0];
+        }
+    }
+    println!("{count} bit-exact float range values vs official ORT");
+}
+#[cfg(feature = "vulkan-coverage")]
+#[test]
+#[ignore = "actual Vulkan ICD"]
+fn native_vulkan_float_range_dynamic_graph() {
+    use aixr_vulkan::{enumerate_devices, AdapterKind, AdapterPolicy, VulkanBackend};
+    let d = enumerate_devices().unwrap().remove(0);
+    let gpu = VulkanBackend::new_expected_uuid(d.index, d.uuid, AdapterPolicy::AnyVulkan).unwrap();
+    if std::env::var_os("AIXR_TEST_REQUIRE_SOFTWARE").is_some() {
+        assert_eq!(gpu.info().kind, AdapterKind::SoftwareCpu);
+    }
+    for dt in [tg::DType::F32, tg::DType::F64] {
+        if dt == tg::DType::F64 && !gpu.info().shader_float64 {
+            continue;
+        }
+        let raw = range_fixture(if dt == tg::DType::F32 { 1 } else { 11 });
+        let model = import_typed(&raw, &tg::Limits::default()).unwrap();
+        let mut session = TypedOnnxSession::new(
+            import_typed(&raw, &tg::Limits::default()).unwrap(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        for (a, b, d) in [
+            (0.1, 1.1, 0.1),
+            (1.25, -0.5, -0.125),
+            (-2.5, 3.2, 0.3),
+            (2., 1., 1.),
+            (0., 0., 1.),
+            (-0., 2., 0.5),
+        ] {
+            let feed: BTreeMap<_, _> = [("start", a), ("limit", b), ("delta", d)]
+                .into_iter()
+                .map(|(name, v)| {
+                    (
+                        name.to_owned(),
+                        tg::Literal {
+                            shape: vec![],
+                            data: if dt == tg::DType::F32 {
+                                tg::Data::F32(vec![tg::FloatScalar::from_value(f64::from(
+                                    v as f32,
+                                ))])
+                            } else {
+                                tg::Data::F64(vec![tg::FloatScalar::from_value(v)])
+                            },
+                        },
+                    )
+                })
+                .collect();
+            let want = session.run(&feed).unwrap();
+            let got = model
+                .run_vulkan_graph(&feed, &BTreeMap::new(), &gpu, 1 << 20)
+                .unwrap();
+            assert!(!got.fallback_used);
+            assert_eq!(got.stats.dispatches, 1);
+            assert_eq!(
+                serde_json::to_value(got.outputs).unwrap(),
+                serde_json::to_value(want.outputs).unwrap()
+            );
+        }
+    }
+}

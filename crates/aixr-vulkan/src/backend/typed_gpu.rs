@@ -1025,7 +1025,9 @@ impl VulkanBackend {
                 "native I64 requires advertised shaderInt64".into(),
             ));
         }
-        if plan.kernel == Kernel::TypedF64 && !self.info().shader_float64 {
+        if matches!(plan.kernel, Kernel::TypedF64 | Kernel::TypedRangeF64)
+            && !self.info().shader_float64
+        {
             return Err(Error::Unsupported(
                 "native F64 requires advertised shaderFloat64".into(),
             ));
@@ -1147,7 +1149,7 @@ impl VulkanBackend {
                     [2 | 3] => return Err(Error::TypedZeroDivisor),
                     [4..=7] => {
                         return Err(Error::InvalidShape(
-                            "typed Vulkan index or scan axis outside bounds".into(),
+                            "typed Vulkan index, scan axis or range length outside bounds".into(),
                         ))
                     }
                     _ => return Err(Error::Internal("invalid typed arithmetic status".into())),

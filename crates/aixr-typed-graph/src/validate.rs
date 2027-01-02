@@ -113,6 +113,8 @@ fn arity(op: &Op) -> usize {
         | Triangular { .. }
         | OneHot { .. } => 2,
         Select
+        | IntegerRange { .. }
+        | FloatRange { .. }
         | QuantizeLinearU8 { .. }
         | DequantizeLinearU8 { .. }
         | IntegerScatterAdd { .. }
@@ -195,6 +197,37 @@ fn infer(op: &Op, args: &[&ValueInfo], l: &Limits) -> Result<ValueInfo> {
                 return Err(bad("cumulative sum data or scalar axis contract"));
             }
             (a.shape.clone(), dt)
+        }
+        FloatRange { len, bits } => {
+            if args.iter().any(|v| v.dtype != dt || !v.shape.is_empty()) {
+                return Err(bad("float range requires matching scalar inputs"));
+            }
+            let actual = match dt {
+                DType::F32 if bits.iter().all(|&v| u32::try_from(v).is_ok()) => {
+                    let [a, b, d] = bits.map(|v| f32::from_bits(v as u32));
+                    crate::f32_range_len(a, b, d, l.max_elements)?
+                }
+                DType::F64 => {
+                    let [a, b, d] = bits.map(f64::from_bits);
+                    crate::f64_range_len(a, b, d, l.max_elements)?
+                }
+                _ => return Err(bad("invalid float range dtype or bit guard")),
+            };
+            if actual != *len {
+                return Err(bad("float range specialized length mismatch"));
+            }
+            (vec![*len], dt)
+        }
+        IntegerRange { len } => {
+            if !matches!(dt, DType::I32 | DType::I64)
+                || *len > l.max_elements
+                || args.iter().any(|v| v.dtype != dt || !v.shape.is_empty())
+            {
+                return Err(bad(
+                    "integer range requires matching scalar I32/I64 values and admitted length",
+                ));
+            }
+            (vec![*len], dt)
         }
         OneHot { depth, axis } => {
             let payload = args[1];

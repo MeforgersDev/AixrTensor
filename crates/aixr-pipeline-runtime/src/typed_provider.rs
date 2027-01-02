@@ -58,7 +58,9 @@ fn effect(op: &tg::Op) -> Effect {
         | IntegerScatterNdAdd { .. }
         | FloatScatterNdAdd { .. }
         | ScatterNdSet { .. } => Effect::CheckedIndex,
-        CumulativeSum { .. }
+        IntegerRange { .. }
+        | FloatRange { .. }
+        | CumulativeSum { .. }
         | IntegerBinary { .. }
         | IntegerUnary { .. }
         | IntegerReduce { .. }

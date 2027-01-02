@@ -371,6 +371,17 @@ pub fn lower_with_invariants(
                         vec![args[0].clone(), n.inputs[1].clone()],
                     )?
                 }
+                IntegerRange { .. } | FloatRange { .. } => {
+                    if n.inputs.iter().any(|id| !shared.contains(id)) {
+                        return Err(bad(format!(
+                            "vmap node {} requires shared range scalars",
+                            n.id
+                        )));
+                    }
+                    let raw = builder.emit(n.op.clone(), n.inputs.clone())?;
+                    let r = builder.reshape(&raw, prefixed(1, &meta.shape))?;
+                    builder.broadcast(&r, prefixed(spec.batch, &meta.shape))?
+                }
                 OneHot { depth, axis } => {
                     if !shared.contains(&n.inputs[1]) {
                         return Err(bad(format!(

@@ -88,3 +88,108 @@ pub fn one_hot(
         }
     }
 }
+
+/// Checked exact signed integer range length. Compute in i128 so the
+/// distance between opposite I64 extremes and abs(I64::MIN) are representable.
+pub fn integer_range_len(start: i64, limit: i64, delta: i64, max_elements: usize) -> Result<usize> {
+    if delta == 0 {
+        return Err(Error::InvalidArgument(
+            "range requires nonzero delta".into(),
+        ));
+    }
+    let (a, b, d) = (i128::from(start), i128::from(limit), i128::from(delta));
+    let distance = if d > 0 { b - a } else { a - b };
+    if distance <= 0 {
+        return Ok(0);
+    }
+    let step = d.abs();
+    let len = usize::try_from(distance / step + i128::from(distance % step != 0))
+        .map_err(|_| Error::Overflow)?;
+    if len > max_elements {
+        return Err(Error::InvalidArgument(
+            "range element budget exceeded".into(),
+        ));
+    }
+    Ok(len)
+}
+
+/// Native exact integer range. Each element is calculated with a wide
+/// intermediate; no intermediate modular overflow or floating shape math.
+pub fn integer_range(start: i64, limit: i64, delta: i64, max_elements: usize) -> Result<Vec<i64>> {
+    let len = integer_range_len(start, limit, delta, max_elements)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|e| Error::Allocation(e.to_string()))?;
+    for i in 0..len {
+        let n = i128::from(start) + i as i128 * i128::from(delta);
+        out.push(i64::try_from(n).map_err(|_| Error::Overflow)?);
+    }
+    Ok(out)
+}
+
+fn bounded_float_count(distance: f64, delta: f64, max_elements: usize) -> Result<usize> {
+    if !distance.is_finite() || !delta.is_finite() || delta == 0.0 {
+        return Err(Error::InvalidArgument(
+            "floating range requires finite distance and nonzero finite delta".into(),
+        ));
+    }
+    let count = (distance / delta).ceil().max(0.0);
+    if !count.is_finite() || count >= 2.0f64.powi(usize::BITS as i32) {
+        return Err(Error::Overflow);
+    }
+    let n = count as usize;
+    if n > max_elements {
+        return Err(Error::InvalidArgument(
+            "range element budget exceeded".into(),
+        ));
+    }
+    Ok(n)
+}
+
+/// F32 range shape follows source-precision subtraction and widened
+/// division, then a checked ceil. This matches the ORT CPU float profile.
+pub fn f32_range_len(start: f32, limit: f32, delta: f32, max_elements: usize) -> Result<usize> {
+    if !start.is_finite() || !limit.is_finite() {
+        return Err(Error::InvalidArgument("nonfinite range endpoint".into()));
+    }
+    bounded_float_count(f64::from(limit - start), f64::from(delta), max_elements)
+}
+/// Binary64 range shape, rejecting nonfinite or unbounded geometry.
+pub fn f64_range_len(start: f64, limit: f64, delta: f64, max_elements: usize) -> Result<usize> {
+    if !start.is_finite() || !limit.is_finite() {
+        return Err(Error::InvalidArgument("nonfinite range endpoint".into()));
+    }
+    bounded_float_count(limit - start, delta, max_elements)
+}
+/// Source-precision sequential additions (not a fused multiplication),
+/// matching the ONNX Runtime 1.22 CPU arithmetic order.
+pub fn f32_range(start: f32, limit: f32, delta: f32, max_elements: usize) -> Result<Vec<f32>> {
+    let count = f32_range_len(start, limit, delta, max_elements)?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|e| Error::Allocation(e.to_string()))?;
+    let mut cursor = start;
+    for i in 0..count {
+        values.push(cursor);
+        if i + 1 < count {
+            cursor += delta;
+        }
+    }
+    Ok(values)
+}
+pub fn f64_range(start: f64, limit: f64, delta: f64, max_elements: usize) -> Result<Vec<f64>> {
+    let count = f64_range_len(start, limit, delta, max_elements)?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|e| Error::Allocation(e.to_string()))?;
+    let mut cursor = start;
+    for i in 0..count {
+        values.push(cursor);
+        if i + 1 < count {
+            cursor += delta;
+        }
+    }
+    Ok(values)
+}

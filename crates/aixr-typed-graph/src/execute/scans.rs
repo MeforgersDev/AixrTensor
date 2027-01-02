@@ -88,3 +88,63 @@ pub(super) fn one_hot(indices: &Value, values: &Value, depth: usize, axis: usize
         Value::Bool(t) => Value::Bool(t.one_hot(&idx, s, depth, axis, limit)?),
     })
 }
+
+pub(super) fn integer_range(
+    start: &Value,
+    limit: &Value,
+    delta: &Value,
+    len: usize,
+) -> Result<Value> {
+    let (a, b, d) = (
+        scalar_axis(start)?,
+        scalar_axis(limit)?,
+        scalar_axis(delta)?,
+    );
+    let actual = aixr_core::ops::integer_range_len(a, b, d, len)?;
+    if actual != len {
+        return Err(bad("integer range specialized length mismatch"));
+    }
+    let values = aixr_core::ops::integer_range(a, b, d, len)?;
+    Ok(match start {
+        Value::I32(_) => Value::I32(aixr_integer::TypedTensor::from_vec(
+            values
+                .into_iter()
+                .map(|v| i32::try_from(v).map_err(|_| bad("I32 range overflow")))
+                .collect::<Result<Vec<_>>>()?,
+            &[len],
+        )?),
+        Value::I64(_) => Value::I64(aixr_integer::TypedTensor::from_vec(values, &[len])?),
+        _ => return Err(mismatch()),
+    })
+}
+
+pub(super) fn float_range(
+    start: &Value,
+    limit: &Value,
+    delta: &Value,
+    len: usize,
+    bits: [u64; 3],
+) -> Result<Value> {
+    let (Value::Float(a), Value::Float(b), Value::Float(d)) = (start, limit, delta) else {
+        return Err(mismatch());
+    };
+    let out = match a.dtype() {
+        aixr_core::DType::F32 => {
+            let actual = [a.to_vec_f32()?[0], b.to_vec_f32()?[0], d.to_vec_f32()?[0]];
+            if actual.map(|v| u64::from(v.to_bits())) != bits {
+                return Err(bad("float range scalar guard mismatch"));
+            }
+            let [s, l, d] = actual;
+            aixr_core::Tensor::from_f32(aixr_core::ops::f32_range(s, l, d, len)?, &[len])?
+        }
+        aixr_core::DType::F64 => {
+            let actual = [a.to_vec_f64()?[0], b.to_vec_f64()?[0], d.to_vec_f64()?[0]];
+            if actual.map(f64::to_bits) != bits {
+                return Err(bad("float range scalar guard mismatch"));
+            }
+            let [s, l, d] = actual;
+            aixr_core::Tensor::from_f64(aixr_core::ops::f64_range(s, l, d, len)?, &[len])?
+        }
+    };
+    Ok(Value::Float(out))
+}

@@ -105,3 +105,36 @@ fn bounded_one_hot_payload_and_geometry() {
     assert_eq!(scalar, vec![false, false, true]);
     assert_eq!(s, vec![3]);
 }
+
+#[test]
+fn integer_range_exact_extremes_and_admission() {
+    assert_eq!(ops::integer_range(3, 9, 3, 3).unwrap(), [3, 6]);
+    assert_eq!(ops::integer_range(10, 4, -2, 3).unwrap(), [10, 8, 6]);
+    assert_eq!(
+        ops::integer_range(i64::MIN, i64::MAX, i64::MAX, 4).unwrap(),
+        [i64::MIN, -1, i64::MAX - 1]
+    );
+    assert_eq!(
+        ops::integer_range(i64::MAX, i64::MIN, i64::MIN, 4).unwrap(),
+        [i64::MAX, -1]
+    );
+    assert!(ops::integer_range(2, 1, 1, 0).unwrap().is_empty());
+    assert!(ops::integer_range(1, 2, -1, 0).unwrap().is_empty());
+    assert!(ops::integer_range(5, 5, 0, 0).is_err());
+    assert!(ops::integer_range(i64::MIN, i64::MAX, 1, 16).is_err());
+    assert!(ops::integer_range_len(0, 9, 2, 4).is_err());
+}
+
+#[test]
+fn floating_range_checked_shape_and_sequential_arithmetic() {
+    assert!(ops::f32_range_len(0., 1., 0., 100).is_err());
+    assert!(ops::f64_range_len(f64::NAN, 1., 1., 100).is_err());
+    assert!(ops::f64_range_len(-f64::MAX, f64::MAX, 1., 100).is_err());
+    assert!(ops::f32_range_len(0., 1., f32::MIN_POSITIVE, 100).is_err());
+    assert!(ops::f64_range(4., 2., 1., 0).unwrap().is_empty());
+    let result = ops::f32_range(-0., 1.1, 0.1, 20).unwrap();
+    assert_eq!(result[0].to_bits(), (-0.0f32).to_bits());
+    for i in 1..result.len() {
+        assert_eq!(result[i].to_bits(), (result[i - 1] + 0.1).to_bits());
+    }
+}
